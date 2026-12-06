@@ -140,6 +140,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         var args = new List<string>(6);
         string? literal = null;
+        int compatibilityDepth = 0;
         var marked=new Stack<bool>();
         void BeginMarked(object? layer)
         {
@@ -183,6 +184,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         for (string op = reader.Token(); op.Length > 0; op = reader.Token())
         {
             Spend(100);
+            if (compatibilityDepth > 0 && op is ("[" or "<<" or "(" or "<") && reader.SkipExtensionOperands(op))
+            {
+                args.Clear();
+                continue;
+            }
             if (op == "<<")
             {
                 if (args.Count != 1 || !args[0].StartsWith('/')) throw new InvalidDataException("Invalid marked content properties.");
@@ -224,7 +230,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 continue;
             }
             if (literal != null && op is not ("Tj" or "'" or "\"")) throw new NotSupportedException($"Unsupported PDF text operator '{op}'.");
-            if (op[0] is '/' or '+' or '-' or '.' || char.IsAsciiDigit(op[0]))
+            if ((compatibilityDepth > 0 && op is ("true" or "false" or "null")) || op[0] is '/' or '+' or '-' or '.' || char.IsAsciiDigit(op[0]))
             {
                 if (args.Count >= 33) throw new InvalidDataException("Too many graphics operands.");
                 args.Add(op);
@@ -232,6 +238,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             switch (op)
             {
+                case "BX":
+                    Count(0);
+                    if (++compatibilityDepth > 256) throw new InvalidDataException("Excessive compatibility section nesting.");
+                    break;
+                case "EX":
+                    Count(0);
+                    if (--compatibilityDepth < 0) throw new InvalidDataException("Unmatched compatibility section end.");
+                    break;
                 case "BMC":
                 case "BDC":
                 case "MP":
@@ -358,11 +372,12 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "gs": Count(1); SetGraphicsState(document.Dictionary(document.Dictionary(_resources["/ExtGState"])[args[0]])); break;
                 case "BI": Count(0); InlineImage(reader); break;
                 case "Do": Count(1); DrawObject(args[0]); break;
-                default: throw new NotSupportedException($"Unsupported PDF graphics operator '{op}'.");
+                default: if (compatibilityDepth > 0) break; throw new NotSupportedException($"Unsupported PDF graphics operator '{op}'.");
             }
             args.Clear();
         }
         Count(0);
+        if (compatibilityDepth != 0) throw new InvalidDataException("Unterminated compatibility section.");
         if (marked.Count != 0) throw new InvalidDataException("Unbalanced marked content.");
         if (literal != null) throw new InvalidDataException("Unconsumed text operand.");
     }

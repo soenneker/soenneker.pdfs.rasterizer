@@ -129,6 +129,27 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
         return result;
     }
 
+    // Composite operands need lookahead inside BX/EX: extension operators can
+    // take arbitrary PDF objects, while TJ and d have specialized readers.
+    internal bool SkipExtensionOperands(string first)
+    {
+        int start = Position;
+        string token = first;
+        while (true)
+        {
+            if (token.Length == 0) throw new EndOfStreamException();
+            if (token is "[" or "<<" or "(" or "<") Value(firstToken: token);
+            else if (token[0] is not ('/' or '+' or '-' or '.') && !char.IsAsciiDigit(token[0]) &&
+                     token is not ("null" or "true" or "false"))
+            {
+                if (token is not ("TJ" or "d" or "Tj" or "'" or "\"" or "BDC" or "DP")) return true;
+                Position = start;
+                return false;
+            }
+            token = Token();
+        }
+    }
+
     internal void Expect(string expected)
     {
         if (Token() != expected) throw new InvalidDataException($"Expected {expected}.");

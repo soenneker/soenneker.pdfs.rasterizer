@@ -344,6 +344,11 @@ def supplied_font_fixtures():
             del descriptor["/FontFile3"]
             doc.save(ROOT/("supplied-font-"+name+".pdf"),deterministic_id=True)
 
+def compatibility_section_fixture():
+    single("compatibility-section","BX 1 false /Private [1 (ignored)] << /Key (value) >> EXvendor "
+           "BX 1 0 0 rg 8 8 16 24 re f EX [4 2] 0 d 0 0 1 RG 2 w 8 40 m 80 40 l S EX "
+           "0 1 0 rg 40 8 16 24 re f")
+
 def reference_proxy_fixture():
     single("reference-form-proxy","q 2 0 0 2 8 16 cm /Proxy Do Q",
            extra="/Resources << /XObject << /Proxy 5 0 R >> >>",
@@ -1299,6 +1304,7 @@ def fixtures():
     supplied_font_fixtures()
     graphics_state_font_fixture()
     reference_proxy_fixture()
+    compatibility_section_fixture()
     image_matte_fixtures()
     jp2_color_fixtures()
     type3_fixtures()
