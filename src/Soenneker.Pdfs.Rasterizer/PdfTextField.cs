@@ -13,10 +13,19 @@ internal sealed class PdfTextField
     private readonly int _flags;
     internal bool Multiline => (_flags & (1 << 12)) != 0;
     private readonly bool _choice;
+    internal bool Button { get; }
+    internal bool Push => Button && (_flags & (1<<16)) != 0;
+    internal bool Radio => Button && !Push && (_flags & (1<<15)) != 0;
+    internal bool Checked(Dictionary<string,object> widget)
+    {
+        if (widget.TryGetValue("/AS",out var state)) return _document.Resolve(state) is string name && name != "/Off";
+        return !Radio && _fields.TryGetValue("/V",out var value) && _document.Resolve(value) is string v && v != "/Off";
+    }
+    internal string Label(object entry) => Decode(Bytes(entry));
     internal bool IsList => _choice && (_flags & (1 << 17)) == 0;
     internal int Cells { get; }
     internal int Alignment { get; }
-    internal Dictionary<string, object> Resources => _document.Dictionary(_form["/DR"]);
+    internal Dictionary<string, object> Resources => _form.TryGetValue("/DR", out var resources) ? _document.Dictionary(resources) : new();
 
     internal PdfTextField(PdfDocument document, Dictionary<string, object> widget)
     {
@@ -34,11 +43,12 @@ internal sealed class PdfTextField
         object type = document.Resolve(_fields["/FT"]);
         _flags = _fields.TryGetValue("/Ff", out var ff) ? checked((int)document.Number(ff)) : 0;
         _choice = Equals(type, "/Ch");
-        if (type is not ("/Tx" or "/Ch"))
+        Button = Equals(type,"/Btn");
+        if (type is not ("/Tx" or "/Ch" or "/Btn"))
             throw new NotSupportedException("Unsupported widget field type.");
-        if (!_choice && (_flags & (1 << 25)) != 0)
+        if (!Button && !_choice && (_flags & (1 << 25)) != 0)
             throw new NotSupportedException("Rich text widget appearance.");
-        if (!_choice && (_flags & (1 << 24)) != 0)
+        if (!Button && !_choice && (_flags & (1 << 24)) != 0)
         {
             Cells = checked((int)document.Number(_fields["/MaxLen"]));
             if (Cells < 1 || Multiline || (_flags & ((1 << 13) | (1 << 20))) != 0)
@@ -142,7 +152,12 @@ internal sealed class PdfTextField
 
     internal (string Font, float Size, float[] Color) Appearance()
     {
-        var defaults = _fields.GetValueOrDefault("/DA") ?? _form.GetValueOrDefault("/DA") ?? throw new InvalidDataException("Missing widget default appearance.");
+        var defaults = _fields.GetValueOrDefault("/DA") ?? _form.GetValueOrDefault("/DA");
+        if (defaults == null)
+        {
+            if (Button) return ("/Helv", 0, [0]);
+            throw new InvalidDataException("Missing widget default appearance.");
+        }
         var da = new PdfReader(Encoding.Latin1.GetBytes(Bytes(defaults)), _document.Budget);
         var operands = new List<string>(4);
         float[] color = [0];

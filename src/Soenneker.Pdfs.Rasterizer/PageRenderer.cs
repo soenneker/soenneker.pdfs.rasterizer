@@ -876,7 +876,40 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _clip = MakePendingClip();
         ClearPath();
         var mk = widget.TryGetValue("/MK", out var appearance) ? document.Dictionary(appearance) : new();
-        if (mk.TryGetValue("/R", out var rotation) && document.Number(rotation) != 0) throw new NotSupportedException("Rotated widget appearance.");
+        if (mk.TryGetValue("/R",out var rotation))
+        {
+            float angle=document.Number(rotation);
+            if (angle%90!=0) throw new InvalidDataException("Invalid widget rotation.");
+            int turn=((checked((int)angle)%360)+360)%360;
+            if (turn!=0)
+            {
+                var dimensions=hi-lo;
+                var local=turn switch
+                {
+                    90 => new Matrix3x2(0,1,-1,0,hi.X,lo.Y),
+                    180 => new Matrix3x2(-1,0,0,-1,hi.X,hi.Y),
+                    _ => new Matrix3x2(0,-1,1,0,lo.X,hi.Y)
+                };
+                _transform=local*pageTransform;
+                lo=Vector2.Zero;
+                hi=turn==180?dimensions:new(dimensions.Y,dimensions.X);
+            }
+        }
+        void Outline(Vector2 min,Vector2 max)
+        {
+            if (!field.Radio) { Rect(min,max); return; }
+            Circle((min+max)/2,Math.Min(max.X-min.X,max.Y-min.Y)/2);
+        }
+        void Circle(Vector2 center,float radius)
+        {
+            Vector2 At(float x,float y)=>Point(center.X+x*radius,center.Y+y*radius);
+            const float k=.55228475f;
+            AddSubpath([At(1,0)]);
+            Curve(Current[^1],At(1,k),At(k,1),At(0,1),0);
+            Curve(Current[^1],At(-k,1),At(-1,k),At(-1,0),0);
+            Curve(Current[^1],At(-1,-k),At(-k,-1),At(0,-1),0);
+            Curve(Current[^1],At(k,-1),At(1,-k),At(1,0),0);
+        }
         int Color(float[] values)
         {
             int B(int i) => (int)MathF.Round(Math.Clamp(values[i], 0, 1) * 255);
@@ -889,7 +922,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (mk.TryGetValue("/BG", out var background) && document.ArrayValue(background) is { Count: > 0 } bg)
         {
             _color = Color(bg.Select(document.Number).ToArray());
-            Rect(lo,hi); Fill(false); ClearPath();
+            Outline(lo,hi); Fill(false); ClearPath();
         }
         float border = 0;
         if (mk.TryGetValue("/BC", out var borderColor) && document.ArrayValue(borderColor) is { Count: > 0 } bc)
@@ -906,15 +939,43 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (border > 0)
             {
                 _stroke = new(Color(bc.Select(document.Number).ToArray()), border, 0, 0, 10);
-                Rect(lo + new Vector2(border / 2), hi - new Vector2(border / 2)); Stroke();
+                Outline(lo + new Vector2(border / 2), hi - new Vector2(border / 2)); Stroke();
             }
         }
-        string text = field.IsList ? "" : field.Text;
+        string text;
+        if (field.Button)
+        {
+            if (mk.ContainsKey("/I")) throw new NotSupportedException("Push-button icon appearance.");
+            string caption = mk.TryGetValue("/CA",out var label) ? field.Label(label) : "";
+            if (field.Push) text = caption;
+            else
+            {
+                if (!field.Checked(widget)) return;
+                if (field.Radio && caption.Length==0)
+                {
+                    _color=0;
+                    Circle((hi+lo)/2,Math.Max(0,Math.Min(hi.X-lo.X,hi.Y-lo.Y)/4-border/2));
+                    Fill(false); ClearPath(); return;
+                }
+                text=caption.Length==0?"3":caption;
+            }
+        }
+        else text=field.IsList?"":field.Text;
         if (text.Length == 0 && !field.IsList) return;
         var (fontName, size, color) = field.Appearance();
         _color = Color(color);
         var previousResources = _resources;
         _resources = field.Resources;
+        if (field.Button && !field.Push)
+        {
+            fontName="/ButtonMark";
+            _resources=new() { ["/Font"]=new Dictionary<string,object> { [fontName]=new Dictionary<string,object>
+                { ["/Type"]="/Font",["/Subtype"]="/Type1",["/BaseFont"]="/ZapfDingbats" } } };
+        }
+        if (field.Push && fontName=="/Helv" && (!_resources.TryGetValue("/Font",out var faces) ||
+            !document.Dictionary(faces).ContainsKey(fontName)))
+            _resources=new() { ["/Font"]=new Dictionary<string,object> { [fontName]=new Dictionary<string,object>
+                { ["/Type"]="/Font",["/Subtype"]="/Type1",["/BaseFont"]="/Helvetica" } } };
         var fontSettings = document.Dictionary(document.Dictionary(_resources["/Font"])[fontName]);
         if (Equals(fontSettings["/Subtype"], "/Type0")) throw new NotSupportedException("Composite widget font.");
         var encoding = PdfFontEncoding.Map(document, fontSettings.GetValueOrDefault("/Encoding"));
@@ -931,7 +992,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             return encoded;
         }
-        var codes = Encode(text);
+        var codes = field.Button && !field.Push ? text.ToCharArray() : Encode(text);
         _style = new(fontName, size, 0, 0, 0, 1, 0);
         _inText = true;
         var font = CurrentFont();
@@ -1011,7 +1072,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     width += advance;
                     end++;
                 }
-                float x = field.Alignment switch
+                float x = (field.Button ? 1 : field.Alignment) switch
                 {
                     0 => lo.X + margin, 1 => (hi.X + lo.X - width) / 2, 2 => hi.X - margin - width,
                     _ => throw new InvalidDataException("Invalid widget alignment.")
@@ -1031,7 +1092,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         _components = (new(1), new(1));
         var subtype = document.Resolve(annotation["/Subtype"]);
-        if (subtype is not ("/Square" or "/Circle" or "/Line" or "/Ink" or "/Polygon" or "/PolyLine" or "/Link"))
+        if (subtype is not ("/Square" or "/Circle" or "/Line" or "/Ink" or "/Polygon" or "/PolyLine" or "/Link" or "/Highlight" or "/Underline" or "/StrikeOut" or "/Squiggly"))
             throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
         PdfDocument.Reject(annotation, "/BE", "/LE", "/LL", "/LLE", "/Cap", "/Measure", "/RD");
         var (lo, hi) = Box(annotation["/Rect"]);
@@ -1090,6 +1151,58 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (closed) LineTo(Current[0]);
         }
 
+        if (subtype is "/Highlight" or "/Underline" or "/StrikeOut" or "/Squiggly")
+        {
+            var coords = document.ArrayValue(annotation["/QuadPoints"]);
+            if (coords.Count % 8 != 0) throw new InvalidDataException("Invalid markup quadrilaterals.");
+            if (line == null) return;
+            _color = line.Value;
+            if (Equals(subtype, "/Highlight")) _alpha.Blend = "/Multiply";
+            Vector2 Vertex(int n) => new(document.Number(coords[n]), document.Number(coords[n+1]));
+            Vector2 Map(Vector2 p) => Vector2.Transform(p, _transform);
+            for (int i=0; i<coords.Count; i+=8)
+            {
+                Vector2 a=Vertex(i), b=Vertex(i+2), c=Vertex(i+4), d=Vertex(i+6);
+                Vector2 axis=b-a;
+                // Accept both Acrobat's top-edge-first Z order and PDF's counterclockwise order.
+                if (axis.X*(c.Y-a.Y)-axis.Y*(c.X-a.X)>0) (a,b,c,d)=(d,c,a,b);
+                float length=Vector2.Distance(c,d), height=Vector2.Distance(a,c);
+                if (length==0 || height==0) continue;
+                Vector2 direction=(d-c)/length;
+                if (Equals(subtype,"/Highlight"))
+                {
+                    var cap=direction*(height*.25f);
+                    AddSubpath([Map(a),Map(b)]);
+                    Curve(Current[^1],Map(b+cap),Map(d+cap),Map(d),0);
+                    LineTo(Map(c));
+                    Curve(Current[^1],Map(c-cap),Map(a-cap),Map(a),0);
+                    Fill(false);
+                }
+                else if (Equals(subtype,"/Squiggly"))
+                {
+                    float step=height/8;
+                    if (step<=0 || length/step>100000) throw new InvalidDataException("Markup wave exceeds path limit.");
+                    int segments=(int)MathF.Ceiling(length/step);
+                    Vector2 up=(a-c)*.15f;
+                    AddSubpath([Map(c+up)]);
+                    for (int j=1; j<=segments; j++)
+                    {
+                        float position=Math.Min(j*step,length);
+                        float phase=(position-(j-1)*step)/step;
+                        LineTo(Map(c+direction*position+up*((j&1)==0?phase:1-phase)));
+                    }
+                    Stroke();
+                }
+                else
+                {
+                    bool middle=Equals(subtype,"/StrikeOut");
+                    AddSubpath([Map(middle?(a+c)/2:c), Map(middle?(b+d)/2:d)]);
+                    Stroke();
+                }
+                ClearPath();
+            }
+            return;
+        }
         if (subtype is "/Square" or "/Circle" or "/Link")
         {
             lo += new Vector2(_stroke.Width / 2);

@@ -300,6 +300,11 @@ def isolated_group_fixture():
                     stream("/Mix gs .2 .8 .3 rg 36 16 48 28 re f",group+"false >> /Resources << /ExtGState << /Mix << /ca .75 /BM /Multiply >> >> >>")])
 
 
+def markup_fixtures():
+    for kind in ("Highlight","Underline","StrikeOut","Squiggly"):
+        single("annotation-markup-"+kind.lower(),"",extra="/Annots [5 0 R]",
+               objects=[f"<< /Type /Annot /Subtype /{kind} /Rect [8 10 86 54] /C [0 0.5 1] /QuadPoints [14 48 74 48 14 32 74 32 22 29 82 29 22 13 82 13] >>"])
+
 def geometric_annotation_fixtures():
     widget = [
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /NeedAppearances true /DR << /Font << /Helv 7 0 R >> >> /DA (/Helv 16 Tf 0 g) >> >>",
@@ -309,6 +314,9 @@ def geometric_annotation_fixtures():
         "<< /FT /Tx /T (Company) /V (ACME) /Kids [5 0 R] /Q 1 >>",
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
     write("widget-text",widget)
+    case=widget.copy()
+    case[4]=case[4].replace("[6 16 90 48]","[30 4 62 60]").replace("/BG [","/R 90 /BG [")
+    write("widget-text-rotated",case)
     for name,field in [
         ("combo","/FT /Ch /Ff 131072 /Opt [[(X) (ACME)] (Other)] /V (X)"),
         ("combo-edit","/FT /Ch /Ff 393216 /Opt [(Other)] /V (ACME)"),
@@ -316,6 +324,15 @@ def geometric_annotation_fixtures():
         case=widget.copy()
         case[5]=f"<< {field} /T (Company) /Kids [5 0 R] /Q 1 >>"
         write("widget-text-"+name,case)
+    for name,flags,status,caption in [("push",65536,"Off","/CA (Send)"),("check",0,"Yes",""),("radio",32768,"Yes",""),("off",0,"Off","")]:
+        case=widget.copy()
+        case[4]=case[4].replace("/Parent",f"/AS /{status} /Parent").replace("/BG [1 1 1]",f"/BG [1 1 1] {caption}")
+        if name!="push": case[4]=case[4].replace("[6 16 90 48]","[24 16 52 44]")
+        if name=="check":
+            case[0]=case[0].replace("/Helv 7 0 R","/Helv 7 0 R /ZaDb 8 0 R")
+            case.append("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>")
+        case[5]=f"<< /FT /Btn /Ff {flags} /V /{status} /T (Button) /Kids [5 0 R] >>"
+        write("widget-text-button-"+name,case)
     case=widget.copy()
     case[4]=case[4].replace("[6 16 90 48]","[6 3 90 61]")
     case[5]="<< /FT /Ch /Ff 2097152 /TI 1 /Opt [(Hidden) [(B) (Bravo)] (Charlie) (Delta)] /V [(B) (Delta)] /I [1 3] /Kids [5 0 R] /Q 0 >>"
@@ -838,6 +855,7 @@ def fixtures():
     pattern_fixtures()
     for precision in (0,1,2): cmyk_profile_fixture(precision)
     triangle_mesh_fixtures()
+    markup_fixtures()
     geometric_annotation_fixtures()
     knockout_fixtures()
     isolated_group_fixture()
@@ -1066,6 +1084,7 @@ def standard_font_reference(pdf, destination):
     import pikepdf as q
     with q.open(pdf) as doc:
         font = doc.Root.AcroForm.DR.Font.Helv if pdf.stem.startswith("widget-text") else doc.pages[0].Resources.Font.F
+        if pdf.stem=="widget-text-button-check": font=doc.Root.AcroForm.DR.Font.ZaDb
         name = str(font.BaseFont)[1:]
         if name in ("Symbol", "ZapfDingbats"):
             from symbol_fonts import original
