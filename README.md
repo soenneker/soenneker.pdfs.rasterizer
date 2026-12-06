@@ -1,3 +1,7 @@
+[![NuGet](https://img.shields.io/nuget/v/soenneker.pdfs.rasterizer.svg?style=for-the-badge)](https://www.nuget.org/packages/soenneker.pdfs.rasterizer/)
+[![Build](https://img.shields.io/github/actions/workflow/status/soenneker/soenneker.pdfs.rasterizer/publish-package.yml?style=for-the-badge)](https://github.com/soenneker/soenneker.pdfs.rasterizer/actions/workflows/publish-package.yml)
+[![Downloads](https://img.shields.io/nuget/dt/soenneker.pdfs.rasterizer.svg?style=for-the-badge)](https://www.nuget.org/packages/soenneker.pdfs.rasterizer/)
+
 # Soenneker.Pdfs.Rasterizer
 
 Turn a PDF page into a PNG or read its RGB pixels directly from C#. The library targets .NET 11 and uses the .NET standard library, so there are no native PDF tools to install.
