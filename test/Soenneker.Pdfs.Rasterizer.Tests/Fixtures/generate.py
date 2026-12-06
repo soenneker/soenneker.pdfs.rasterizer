@@ -502,6 +502,38 @@ def print_state_fixture():
                  "/TR /Identity /UCR2 /Default /BG2 /Default >> >> >>")
 
 
+def jpx_quantization_fixtures():
+    import struct
+    source=Image.new("RGB",(32,24))
+    source.putdata([(128+((x+y)%16)-8,128+((x+2*y)%64)-32,(x*11+y*5)%256) for y in range(24) for x in range(32)])
+    for name in ("derived","component-quant","mixed-precision","extended-box"):
+        encoded=io.BytesIO()
+        source.save(encoded,format="JPEG2000",no_jp2=name!="extended-box",irreversible=name in ("derived","component-quant"),num_resolutions=3,mct=0)
+        raw=encoded.getvalue()
+        if name=="extended-box":
+            pos=raw.index(b"jp2c")-4
+            raw=raw[:pos]+struct.pack(">I4sQ",1,b"jp2c",len(raw)-pos+8)+raw[pos+8:]
+        elif name=="mixed-precision":
+            raw=bytearray(raw)
+            siz=raw.index(bytes.fromhex("ff51"))+40
+            raw[siz]=3
+            raw[siz+3]=5
+            raw=bytes(raw)
+        else:
+            pos=raw.index(bytes.fromhex("ff5c"))
+            length=int.from_bytes(raw[pos+2:pos+4],"big")
+            body=raw[pos+4:pos+2+length]
+            assert body[0]&31==2
+            if name=="derived":
+                raw=raw[:pos]+bytes.fromhex("ff5c0005")+bytes([(body[0]&224)|1])+body[1:3]+raw[pos+2+length:]
+            else:
+                component=bytearray(body)
+                component[2]^=64 # distinct LL mantissa on the green channel
+                qcc=bytes.fromhex("ff5d")+struct.pack(">HB",len(component)+3,1)+component
+                raw=raw[:pos+length+2]+qcc+raw[pos+length+2:]
+        single("jpx-"+name,"q 64 0 0 48 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(raw,"/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 32 /Height 24 /Filter /JPXDecode")])
+
 def jpeg2000_fixtures():
     for name, mode, levels, boxed, transform in [("gray","L",1,False,0),("rgb","RGB",1,True,0),("wavelet","RGB",4,True,1),("blocks","L",3,True,0),("lossy","RGB",4,True,1),("tiled","RGB",3,True,1)]+[(prefix+order,"RGB",3,True,1) for prefix in ("layers-","precinct-") for order in ("LRCP","RLCP","RPCL","PCRL","CPRL")]:
         w,h=(131,91) if name in ("blocks","tiled") or name.startswith("precinct-") else (31,23)
@@ -662,6 +694,7 @@ def fixtures():
     calculator_fixtures()
     simple_cff_fixtures()
     cid_cff_fixture()
+    jpx_quantization_fixtures()
     jpeg2000_fixtures()
     pattern_fixtures()
     for precision in (0,1,2): cmyk_profile_fixture(precision)
@@ -944,6 +977,19 @@ def references(pattern="*.pdf"):
                     pix = pymupdf.Pixmap(src,image.objgen[0])
                     assert (pix.width,pix.height,pix.n)==(32,22,1)
                     image.write(pix.samples)
+                    image.BitsPerComponent=8
+                    doc.save(reference_pdf)
+            if pdf.stem=="jpx-mixed-precision":
+                # Poppler left-shifts lower-precision channels. Use the known
+                # sample codes scaled over the full PDF DeviceRGB interval.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    samples=bytearray()
+                    for y in range(24):
+                        for x in range(32):
+                            samples.extend([17*((x+y)%16),round(255*((x+2*y)%64)/63),(x*11+y*5)%256])
+                    image.write(bytes(samples))
                     image.BitsPerComponent=8
                     doc.save(reference_pdf)
             if pdf.stem.startswith("jpx-packed-"):

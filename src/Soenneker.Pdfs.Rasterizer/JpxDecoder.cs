@@ -10,12 +10,14 @@ namespace Soenneker.Pdfs.Rasterizer;
 // JPEG 2000 Part 1 packet decoding and inverse discrete wavelet transforms.
 internal sealed class JpxDecoder(int width, int height, long budget, CancellationToken cancellation)
 {
-    private int _channels, _levels, _blockWidth, _blockHeight, _guard, _transform;
+    private int _channels, _levels, _blockWidth, _blockHeight, _transform;
     private int _layers, _progression;
     private bool _reversible, _sop, _eph;
     private byte[] _precincts = [];
-    private int[] _mantissas = [];
-    private int[] _exponents = [];
+    private JpxQuantization? _quantization;
+    private JpxQuantization?[] _componentQuantization = [];
+    private int[] _precision = [];
+    internal bool HasMixedPrecision { get; private set; }
     private static int U16(ReadOnlySpan<byte> data) => BinaryPrimitives.ReadUInt16BigEndian(data);
     private static int U32(ReadOnlySpan<byte> data) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(data));
     internal int Channels => _channels;
@@ -105,13 +107,16 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     _channels = U16(body[34..]);
                     if (_channels is not (1 or 3 or 4)) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
                     if ((long)width * height * _channels * 32 > budget) throw new InvalidDataException("JPEG 2000 working set exceeds budget.");
-                    Precision = (body[36] & 127) + 1;
-                    if (Precision > 16) throw new NotSupportedException("JPEG 2000 component precision above 16 bits.");
+                    _precision = new int[_channels];
+                    _componentQuantization = new JpxQuantization?[_channels];
                     for (int i = 0; i < _channels; i++)
                     {
                         var component = body.Slice(36 + 3 * i, 3);
-                        if (component[0] != body[36] || component[1] != 1 || component[2] != 1)
-                            throw new NotSupportedException("Mixed or subsampled JPEG 2000 components.");
+                        int bits = _precision[i] = (component[0] & 127) + 1;
+                        if (bits > 16) throw new NotSupportedException("JPEG 2000 precision above 16 bits.");
+                        Precision = Math.Max(Precision, bits);
+                        HasMixedPrecision |= bits != _precision[0];
+                        if (component[1] != 1 || component[2] != 1) throw new NotSupportedException("Subsampled JPEG 2000 components.");
                     }
                     result=count == 1 ? [] : new byte[checked(width*height*_channels*SampleBytes)];siz = true; break;
                 case 0xff52:
@@ -120,13 +125,26 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     cod = true; break;
                 case 0xff5c:
                     if (current?.Packets.Count > 0) throw new InvalidDataException("Late JPEG 2000 quantization.");
-                    (current?.Decoder ?? this).Quantization(body);
+                    var decoder = current?.Decoder ?? this;
+                    decoder._quantization = new JpxQuantization(body);
+                    if (current != null) Array.Clear(decoder._componentQuantization);
                     qcd = true; break;
+                case 0xff5d:
+                    if (!siz || body.IsEmpty || body[0] >= _channels || current?.Packets.Count > 0)
+                        throw new InvalidDataException("Invalid JPEG 2000 component quantization.");
+                    (current?.Decoder ?? this)._componentQuantization[body[0]] = new JpxQuantization(body[1..]);
+                    break;
                 case 0xff90:
                     tile=U16(body);
                     if(body.Length!=8 || !siz || !cod || !qcd || current!=null || (uint)tile>=tiles.Length)
                         throw new InvalidDataException("Invalid JPEG 2000 tile header.");
-                    current = tiles[tile] ??= new JpxTileParts((JpxDecoder)MemberwiseClone());
+                    if (tiles[tile] == null)
+                    {
+                        var tileDecoder = (JpxDecoder)MemberwiseClone();
+                        tileDecoder._componentQuantization = (JpxQuantization?[])_componentQuantization.Clone();
+                        tiles[tile] = new JpxTileParts(tileDecoder);
+                    }
+                    current = tiles[tile]!;
                     if (++totalParts > 262144 || current.Packets.Count != body[6] || body[6] == 255 ||
                         body[7] != 0 && (body[7] <= body[6] || current.Expected != 0 && current.Expected != body[7]))
                         throw new InvalidDataException("Invalid JPEG 2000 tile-part sequence.");
@@ -156,33 +174,31 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         _blockWidth = 1 << (body[6] + 2); _blockHeight = 1 << (body[7] + 2);
     }
 
-    private void Quantization(ReadOnlySpan<byte> body)
-    {
-        int style = body[0] & 31;
-        if (style is not (0 or 2)) throw new NotSupportedException("Derived JPEG 2000 quantization.");
-        int bytesPerBand = style == 0 ? 1 : 2;
-        if ((body.Length - 1) % bytesPerBand != 0) throw new InvalidDataException("Invalid quantization steps.");
-        _guard = body[0] >> 5; _exponents = new int[(body.Length - 1) / bytesPerBand]; _mantissas = new int[_exponents.Length];
-        for (int i = 0; i < _exponents.Length; i++)
-        {
-            int value = style == 0 ? body[1 + i] << 8 : U16(body[(1 + 2 * i)..]);
-            _exponents[i] = value >> 11; _mantissas[i] = value & 2047;
-        }
-    }
-
     private static ReadOnlyMemory<byte> Box(ReadOnlyMemory<byte> data, ref int pos, out int type)
     {
         int length = U32(data.Span[pos..]); type = U32(data.Span[(pos + 4)..]);
         if (length == 0) length = data.Length - pos;
-        if (length == 1) throw new NotSupportedException("Extended JP2 box length.");
-        var body = data.Slice(pos + 8, length - 8); pos += length; return body;
+        int header = 8;
+        if (length == 1)
+        {
+            length = checked((int)BinaryPrimitives.ReadUInt64BigEndian(data.Span[(pos + 8)..]));
+            header = 16;
+        }
+        if (length < header || length > data.Length - pos) throw new InvalidDataException("Invalid JP2 box length.");
+        var body = data.Slice(pos + header, length - header); pos += length; return body;
     }
 
     private static int Ceil(int value,int divisor) => (int)(((long)value+divisor-1)/divisor);
 
     private byte[] DecodeTile(List<ReadOnlyMemory<byte>> parts,int tx,int ty,int ex,int ey)
     {
-        if (_exponents.Length != 1 + 3 * _levels || _transform != 0 && _channels != 3) throw new InvalidDataException("Invalid JPEG 2000 component metadata.");
+        if (_transform != 0 && _channels != 3) throw new InvalidDataException("Invalid JPEG 2000 component metadata.");
+        var quant = new JpxQuantization[_channels];
+        for (int c = 0; c < _channels; c++)
+        {
+            quant[c] = _componentQuantization[c] ?? _quantization ?? throw new InvalidDataException("Missing quantization.");
+            quant[c].Validate(_levels);
+        }
         int part = 0, sequence = 0;
         var packets = new JpxPacketReader(parts[0]);
         var bands = new List<JpxPacketBand>[_levels+1,_channels];
@@ -220,7 +236,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         int cw=Math.Min(_blockWidth,r==0?pw:pw/2),ch=Math.Min(_blockHeight,r==0?ph:ph/2);
                         totalBlocks+=(long)Ceil(bw+sx%cw,cw)*Ceil(bh+sy%ch,ch);
                         if(totalBlocks>250000 || totalBlocks*128>budget) throw new InvalidDataException("JPEG 2000 packet state exceeds budget.");
-                        var state=new JpxPacketBand(sx,sy,bw,bh,cw,ch,band,_guard+_exponents[r==0?0:3*(r-1)+band]-2,Coord(rx,hx),Coord(ry,hy));
+                        var state=new JpxPacketBand(sx,sy,bw,bh,cw,ch,band,quant[c].Guard+quant[c].Exponent(r==0?0:3*(r-1)+band)-2,Coord(rx,hx),Coord(ry,hy));
                         list.Add(state);
                         precinct.Bands.Add(state);
                     }
@@ -286,7 +302,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if (b.Passes == 0) continue;
                     int bandIndex = r == 0 ? 0 : 3 * (r - 1) + b.Band;
                     int gain = b.Band == 0 ? 0 : b.Band == 3 ? 2 : 1;
-                    double step = _reversible ? 1 : Math.ScaleB(1 + _mantissas[bandIndex] / 2048d, Precision + gain - _exponents[bandIndex]);
+                    double step = _reversible ? 1 : Math.ScaleB(1 + quant[c].Mantissa(bandIndex) / 2048d, _precision[c] + gain - quant[c].Exponent(bandIndex));
                     var decoded = new JpxCodeBlock(b.W, b.H, b.Band, cancellation).Decode(b.Data(), b.Plane, b.Passes, step, _reversible);
                     if (r == 0) { for (int y = 0; y < b.H; y++) Array.Copy(decoded, y * b.W, samples, (y + b.Y) * w + b.X, b.W); continue; }
                     for (int y = 0; y < b.H; y++) for (int x = 0; x < b.W; x++) samples[(2 * (y + b.Y) + ((b.Band >> 1)^py)) * w + 2 * (x + b.X) + ((b.Band & 1)^px)] = decoded[y * b.W + x];
@@ -302,9 +318,10 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         if (packets.Position != parts[part].Length || parts.Skip(part+1).Any(bytes => !bytes.IsEmpty))
             throw new InvalidDataException("Unexpected remaining JPEG 2000 packet data.");
         var output = new byte[checked(w * h * _channels * SampleBytes)];
-        int center = 1 << (Precision - 1), max = 2*center - 1, outMax = (1 << SampleBits) - 1;
-        void Store(int index, double sample)
+        int outMax = (1 << SampleBits) - 1;
+        void Store(int index, int channel, double sample)
         {
+            int center = 1 << (_precision[channel] - 1), max = 2 * center - 1;
             int level = (int)Math.Clamp(Math.Floor(sample + center + .5), 0, max);
             if (outMax != max) level = (int)(((long)level * outMax + max / 2) / max);
             if (Precision <= 8) output[index] = (byte)level;
@@ -316,14 +333,14 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
             if (_transform != 0 && !_reversible)
             {
                 double l = planes[0][i], cb = planes[1][i], cr = planes[2][i];
-                Store(3 * i, l + 1.402 * cr); Store(3 * i + 1, l - .344136 * cb - .714136 * cr); Store(3 * i + 2, l + 1.772 * cb);
+                Store(3 * i, 0, l + 1.402 * cr); Store(3 * i + 1, 1, l - .344136 * cb - .714136 * cr); Store(3 * i + 2, 2, l + 1.772 * cb);
             }
             else if (_transform != 0)
             {
                 double g = planes[0][i] - Math.Floor((planes[1][i] + planes[2][i]) / 4);
-                Store(3 * i, g + planes[2][i]); Store(3 * i + 1, g); Store(3 * i + 2, g + planes[1][i]);
+                Store(3 * i, 0, g + planes[2][i]); Store(3 * i + 1, 1, g); Store(3 * i + 2, 2, g + planes[1][i]);
             }
-            else for (int c = 0; c < _channels; c++) Store(i * _channels + c, planes[c][i]);
+            else for (int c = 0; c < _channels; c++) Store(i * _channels + c, c, planes[c][i]);
         }
         return output;
     }

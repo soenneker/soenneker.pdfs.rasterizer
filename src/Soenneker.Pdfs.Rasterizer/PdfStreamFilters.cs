@@ -77,7 +77,7 @@ internal static class PdfStreamFilters
                     decoded = jpx.Decode(data);
                     if (!header.ContainsKey("/ColorSpace"))
                         header.Add("/ColorSpace",jpx.Channels switch {1 => "/DeviceGray", 3 => "/DeviceRGB", _ => throw new NotSupportedException("Four-channel JPEG 2000 requires a PDF color space.")});
-                    if (jpx.Precision != jpx.SampleBits && header.TryGetValue("/Mask", out var keyMask) && document.Resolve(keyMask) is List<object>)
+                    if ((jpx.HasMixedPrecision || jpx.Precision != jpx.SampleBits) && header.TryGetValue("/Mask", out var keyMask) && document.Resolve(keyMask) is List<object>)
                         throw new NotSupportedException("Color-key mask with scaled JPEG 2000 samples.");
                     if (PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"])) != jpx.Channels ||
                         header.TryGetValue("/BitsPerComponent", out var declared) && document.Number(declared) != jpx.Precision)
