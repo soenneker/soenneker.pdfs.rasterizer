@@ -1,63 +1,97 @@
 # Soenneker.Pdfs.Rasterizer
 
-Render supported PDF pages to top-down RGB pixels or lossless PNG using .NET 11 and the standard library.
+Turn a PDF page into a PNG or read its RGB pixels directly from C#. The library targets .NET 11 and uses the .NET standard library, so there are no native PDF tools to install.
+
+## Save the first page as a PNG
+
+Add the package to your .NET 11 project.
+
+```sh
+dotnet add package Soenneker.Pdfs.Rasterizer
+```
+
+Put `invoice.pdf` in your working directory and run this console example. It writes `invoice-page-1.png` next to the PDF.
 
 ```csharp
+using System.IO;
 using Soenneker.Pdfs.Rasterizer;
 
 using var input = File.OpenRead("invoice.pdf");
 var pdf = await PdfRasterizer.OpenAsync(input);
+
+RasterImage page = pdf.RenderPage(pageIndex: 0, dpi: 144);
+
+using var output = File.Create("invoice-page-1.png");
+await page.WritePngAsync(output);
+```
+
+Page indices start at **0**. The default resolution is **72 DPI**. At 144 DPI, a US Letter page (8.5 × 11 inches) renders at 1224 × 1584 pixels.
+
+## Save every page
+
+With the same `pdf`, use `Render()` to process pages in document order. Each image is rendered as the loop reaches it.
+
+```csharp
 int pageNumber = 1;
 foreach (RasterImage page in pdf.Render(dpi: 144))
 {
-    using var output = File.Create($"invoice-{pageNumber++}.png");
+    using var output = File.Create($"page-{pageNumber}.png");
     await page.WritePngAsync(output);
+    pageNumber++;
 }
 ```
 
-To render only page 3 of a document, call `pdf.RenderPage(pageIndex: 2, dpi: 144)`. To fit a thumbnail or preview to a pixel size, call `pdf.RenderPageToSize(pageIndex: 2, longestEdgePixels: 1600)`. It rounds the shorter edge to the nearest pixel and applies the page pixel limit before allocating the output. The default `pdf.Render()` yields one image per page at 72 DPI and renders each page on demand.
+## Choose an image size or get pixels
 
-The constructor reads from the current stream position and leaves the stream open. After construction, pages can be rendered repeatedly or concurrently. Page indices are zero-based. Each render returns an independent image. `Pixels` exposes packed RGB bytes with no row padding. Supply a cancellation token to `RenderPage` to cancel rendering.
+| If you need | Use |
+| --- | --- |
+| A specific page | `pdf.RenderPage(pageIndex: 2, dpi: 144)` renders the third page. `pdf.PageCount` gives the total. |
+| A thumbnail | `pdf.RenderPageToSize(pageIndex: 0, longestEdgePixels: 320)` makes the longer edge 320 pixels and preserves the aspect ratio. |
+| Smoother text and curves | `pdf.RenderAntialiasedPage(pageIndex: 0, dpi: 144, samplesPerAxis: 2)` samples four points per output pixel. The intermediate image also counts toward the pixel limit. |
+| Raw RGB data | `page.Pixels` returns a `ReadOnlyMemory<byte>` with three bytes per pixel in red, green, blue order. Rows run from top to bottom and each contains `page.Width * 3` bytes. |
 
-For smoother text and curves, call `RenderAntialiasedPage(pageIndex: 0, dpi: 144, samplesPerAxis: 2)`. This averages a higher-resolution render into the requested output size. Both operations return opaque RGB on a white background.
+## Show a preview when some pages may fail
 
-## Supported documents
+Use `RenderPagePreview` when you want to show the pages you can render and report a reason for each unavailable page.
 
-- Classic, stream-based, and hybrid cross-references, compressed objects, incremental revisions, inherited page boxes, rotation, scaling, and multiple content streams.
-- Colored and device-color uncolored tiling patterns, shading patterns, filled and stroked paths with solid or dashed strokes, cubic Béziers, clipping, form XObjects, and linear and radial gradients using linear or cubic sampled, exponential, stitched or PostScript calculator color functions. Free-form and lattice triangles, Coons patches and tensor-product patches support RGB or gray colors and scalar color functions.
-- Baseline and progressive Huffman JPEG images in grayscale or RGB, including chroma subsampling and restart markers. Four-channel JPEG supports Adobe CMYK and YCCK. JPEG 2000 supports tiled grayscale and RGB images with interleaved tile parts and tile-specific coding, component quantization overrides or scalar-derived quantization, reversible 5/3 or irreversible 9/7 wavelets, multiple quality layers, explicit precinct sizes, all five packet progression orders, and selective arithmetic bypass, context reset, per-pass termination, vertical causal coding, predictable termination, segmentation symbols, component-specific decomposition levels, precinct sizes, subsampling grids and mixed or equal precision up to 16 bits in JP2 boxes or raw codestreams. Four-component codestreams support an explicit PDF color space. Bilevel images support CCITT Group 3, Group 4, and embedded JBIG2 pages containing immediate MMR and arithmetic-coded generic regions, including the four standard templates and typical line prediction. Halftone regions support local and shared pattern dictionaries and MMR or arithmetic-coded gray planes. Generic refinement regions support both templates, typical prediction, and references to page content or intermediate bitmaps. Text regions can place or refine symbols from local, shared and aggregate dictionaries with retained bitmap contexts using arithmetic coding or predefined and user-supplied Huffman tables.
-- Grayscale, RGB, and device CMYK images with 1, 2, 4, 8, or 16 bits per component. Supports decode arrays, color-key masks, stencils, explicit masks, grayscale soft masks, and indexed palettes, grayscale tone curves, and RGB matrix/TRC ICC profiles. Device CMYK uses an unprofiled RGB preview. Embedded CMYK profiles support lut8/lut16 device-to-Lab or device-to-XYZ transforms, using the relative colorimetric table when available. Inline images support fixed-length raw samples and self-terminating ASCIIHex, ASCII85, and RunLength framing.
-- Flate, LZW, RunLength, ASCII85 and ASCIIHex stream filters. TIFF and PNG predictors support packed, eight-bit and sixteen-bit samples.
-- Embedded TrueType fonts including horizontal and vertical embedded CID character maps and Identity-H/V CIDFontType2, simple built-in Macintosh byte maps, and Unicode format 4 maps for supported single-byte encodings. Simple and CID-keyed CFF1 fonts can render cubic Type 2 charstrings with local and global subroutines. Simple CFF fonts support composite endchar glyphs and the predefined Expert encoding and charsets. Text can be filled, stroked, or invisible.
-- Unembedded Helvetica, Times, and Courier families in all twelve standard styles. The package includes unmodified Liberation 2.1.5 font data for deterministic substitution. Their SIL Open Font License is included under `licenses/` in the NuGet package. [Font distribution](https://deb.debian.org/debian/pool/main/f/fonts-liberation2/)
-- Tagged content, all sixteen standard RGB blend modes with fill and stroke opacity, isolated, non-isolated and knockout RGB transparency groups, normal annotation appearance streams, and synthesized square, circle, line, polygon, polyline, ink, and simple link borders.
+```csharp
+for (int i = 0; i < pdf.PageCount; i++)
+{
+    var preview = pdf.RenderPagePreview(pageIndex: i, dpi: 144);
+    if (preview.Image is not { } image)
+    {
+        Console.WriteLine($"Page {i + 1}: {preview.Failure}");
+        continue;
+    }
 
-### Compatibility limits
+    using var output = File.Create($"preview-{i + 1}.png");
+    await image.WritePngAsync(output);
+}
+```
 
-The renderer works with a subset of PDF. Remaining gaps include password encryption, Type 1 procedures requiring general PostScript dictionaries or operators beyond the numeric calculator subset, and advanced XHTML layout and specialized annotation appearances. Default layer rendering supports on/off groups, membership policies and visibility expressions. WithLayerView selects zoom, language and user-specific layer states independently of output DPI. Text rendering supports all eight PDF rendering modes, including glyph clipping at the end of a text object. Rich-text fields support inherited styles, mixed font sizes and colors, bold and italic faces, underlining, strike-through, subscript, superscript and paragraph alignment. Composite field fonts can use ToUnicode character and range mappings, including surrogate pairs. WithTrueTypeFont supplies a named TrueType font omitted from a PDF. Embedded OpenType streams can contain quadratic or CFF outlines. Identity-encoded TrueType fields can resolve Unicode from the embedded font and invert an explicit CID-to-glyph mapping. Additional limits include transparency blending spaces beyond DeviceRGB and DeviceGray and composite widget fonts without a usable Unicode mapping. CalGray, CalRGB, Lab, Separation, DeviceN and indexed colors are supported in common painting and image paths. Shadings support two-input function surfaces, CMYK gradients and clipped meshes. Annotations can preserve their orientation on rotated pages. Graphics-state soft masks support group alpha and luminosity, backdrop colors and transfer functions. Soft-masked images can undo matte preblending. Type 3 fonts execute glyph content streams with font resources. TrueType supports point-attached composite glyphs and grouped Unicode character maps. JP2 images can use embedded matrix/TRC ICC profiles or enumerated sYCC. Free-text annotations can generate plain and rich text with callout lines. Line and polyline annotations support endpoint symbols and line leaders. Widgets support dashed, underlined, inset and beveled borders. The renderer synthesizes text highlights, underlines, strikeouts and squiggles from annotation quadrilaterals. Images requesting interpolation use bilinear sampling with alpha-weighted colors and stencil coverage. JPEG 2000 images support region-of-interest shifts, signed and unsigned palette lookups through 38 bits, component reordering and embedded opacity. Button widgets support fitted form icons, text captions, check marks and radio selections. List boxes render display labels, selected rows and the initial scroll position. Text and combo-box widgets can generate single-line, multiline, comb and masked password appearances with a simple font, inherited field values and form default resources. Filled and stroked embedded Type 1 fonts support binary and hexadecimal eexec data, subroutines and relative outline operators. Gray, RGB and CMYK ICC input profiles support lookup tables. RGB profiles can also use curve-only multistage transforms. ICC v4 profiles can use multistage A-to-B transforms with input curves, nonuniform lookup grids, intermediate curves, a matrix and output curves. Embedded encoding CMaps can inherit embedded and predefined maps. The package includes numeric character mappings from Adobe�s CMap Resources for Japanese, Korean, Simplified Chinese and Traditional Chinese text, with their license under `licenses/`. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
+A successful preview can use substitute fonts, reduce the image size to fit the pixel limit, or approximate a transparency group's colors in RGB. Inspect `FontSubstitutions`, `ReducedPageSize`, and `UsesRgbGroupApproximation` if you need to report those adjustments. Opening a malformed document, passing an invalid argument, or cancelling an operation can still throw.
 
-Symbol and Zapf Dingbats use bundled quadratic outlines derived from PDFium’s Foxit symbol fonts. The package includes their copyright notices under `licenses/`.
+## Work with streams and uploads
 
-RGB output uses the composite screen appearance. The renderer accepts overprint flags, overprint mode, default halftones, stroke-adjustment hints and rendering-intent names. Press separations and halftone screens are outside its scope. Narrow Arial variants use horizontally scaled bundled outlines when the original font is unavailable.
+`OpenAsync` reads from the input stream's current position and leaves it open. Once it returns, you can close the stream and render pages repeatedly. `WritePngAsync` accepts a writable stream, including a memory stream or an HTTP response body.
 
-For customer previews, call `RenderPagePreview(pageIndex, dpi, cancellationToken)` for each page. An overload accepts one to four samples per pixel axis for antialiasing. Inspect `Image`, `Failure` and `FontSubstitutions` on the result. A known page-level rendering failure leaves the image empty and other pages can still be requested. Opening an invalid document, invalid caller arguments and cancellation still raise exceptions. Preview rendering can substitute bundled Latin fonts for simple unembedded fonts using the PDF font descriptor. Missing symbolic fonts and unsupported XFA features produce an unavailable preview. The strict rendering APIs retain their missing-font exceptions.
+For uploads, pass a `PdfRasterizerLimits` instance when opening the document. Here, `input` is the upload stream and `cancellationToken` comes from the request. Pass the token to each operation you want to cancel.
 
-### Dynamic XFA forms
+```csharp
+var limits = new PdfRasterizerLimits
+{
+    MaxInputBytes = 10 * 1024 * 1024,
+    MaxPages = 100
+};
 
-The library reads single-stream XDP and named XFA packet arrays. For supported dynamic forms it binds the saved datasets and lays out pages during opening. PageCount, page selection, previews and fitted renders use the generated pages. DPI changes only the raster scale.
+var pdf = await PdfRasterizer.OpenAsync(input, limits, cancellationToken);
+RasterImage page = pdf.RenderPageToSize(0, 800, cancellationToken);
+```
 
-Supported layouts include positioned and top-to-bottom subforms, tables with fixed column widths, repeating rows, page breaks, and a single repeating page master with a content area. Text supports wrapping, alignment, captions, bundled standard fonts and matching fonts from the AcroForm resources. The renderer also supports solid rectangular borders and fills, square check buttons and single-selection dropdown labels.
+The defaults allow 64 MiB of input, 25,000 pages, and 16,777,216 pixels per rendered image. Embedded images and masks have a separate limit of 67,108,864 pixels each.
 
-Scripts and calculations, saved form-state overrides, multiple page masters, arbitrary SOM expressions, rich XFA text and specialized widgets can produce an unsupported-layout diagnostic. When layout is unavailable, page indices refer to the PDF shell and preview requests report the failure. XML parsing prohibits DTDs and external entities. Layout observes the document's page, decoding and parsing budgets and caps generated instances and text lines.
+## PDF compatibility
 
-## Resource limits
+The renderer handles text, vector graphics, embedded images, layers, annotations, common form fields, and a subset of dynamic XFA forms. It bundles substitutes for standard PDF fonts. If a document omits a specific TrueType font, call `pdf.WithTrueTypeFont(baseFontName, fontData)` and render from the returned document view.
 
-The input and individual decoded streams are each limited to 64 MiB. `MaxImagePixels` limits each source image or mask before decoding, independently of output size. Its default is 67,108,864 pixels. Individual codecs may impose lower limits. A single render allows up to 16,777,216 output pixels, 128 MiB of decoded stream work, and a bounded drawing workload. Page trees, form recursion, and graphics state nesting have separate limits. Use `PdfRasterizerLimits` to lower the input, page count, pixel, decoded byte, parsed value, or drawing work ceiling. For uploads, `await PdfRasterizer.OpenAsync(input, limits, cancellationToken)` honors cancellation while reading and parsing. Pass a cancellation token separately for each render. Concurrent requests have independent budgets, so upload services should also bound worker concurrency and memory.
-
-## Verification
-
-CI consumes the packed NuGet on Linux x64, Windows x64, and macOS Arm64 using desktop Native AOT. A separate browser project uses WebAssembly AOT and runs in headless Chrome through Soenneker.Playwrights.Session. Each target compares its pixels against the same checked-in references. Browser callers can supply a memory stream and write PNG output to another stream.
-
-The corpus includes ReportLab invoices, MuPDF text, qpdf object-stream rewrites, and a tagged Chrome/Skia PDF containing an ICC-profiled JPEG, embedded text, and a hyperlink. The photograph in the Chrome fixture is NASA Apollo 11 image AS11-40-5875. [NASA image record](https://images.nasa.gov/details/as11-40-5875)
-
-Tests compare checked-in reference images at 72 and 144 DPI. Flat graphics and packed sample cases require byte equality. JPEG decoding, compositing, text edges, gradients, and fractional image placement have separate tolerances. For unembedded standard fonts, the reference generator pins the substitute face and gets advances independently from standard font metrics. For sixteen-bit TIFF prediction, it verifies the encoded and plain inputs with MuPDF before rendering their equivalent samples with Poppler. Tests run without external rendering tools. The fixture generator records the oracle settings.
+Password-encrypted PDFs, XFA scripts and calculations, and some specialized font and graphics features are unsupported. Strict rendering methods such as `RenderPage` throw `NotSupportedException` for unsupported features and `InvalidDataException` for malformed data or exceeded processing limits.
