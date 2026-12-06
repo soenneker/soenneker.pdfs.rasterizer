@@ -416,6 +416,10 @@ def type1_fixtures():
             "<< /Type /FontDescriptor /FontName /Fixture /Flags 32 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 7 0 R >>",
             stream(header+encrypted+trailer,f"/Length1 {len(header)} /Length2 {len(encrypted)} /Length3 {len(trailer)}")])
 
+def cubic_fixture():
+    single("gradient-cubic","/S sh",extra="/Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 96 0] /Function 5 0 R >> >> >>",
+           objects=[stream(bytes([0,255,128,64]),"/FunctionType 0 /Order 3 /Domain [0 1] /Range [0 1] /Size [4] /BitsPerSample 8")])
+
 def calculator_fixtures():
     functions={
         "branch": b"{ % two bands with nested conditions\n .5 lt { 1 0 0 } { true { 0 1 0 } if } ifelse }",
@@ -745,6 +749,7 @@ def fixtures():
     symbol_fixtures()
     print_state_fixture()
     type1_fixtures()
+    cubic_fixture()
     calculator_fixtures()
     simple_cff_fixtures()
     cid_cff_fixture()
@@ -1145,6 +1150,25 @@ def references(pattern="*.pdf"):
                 standard_font_reference(pdf,reference_pdf)
             for dpi in (72,144):
                 prefix = Path(temporary) / f"{pdf.stem}-{dpi}"
+                if pdf.stem=="gradient-cubic":
+                    # Sample Ghostscript's cubic function directly via a Separation tint at
+                    # each pixel center. This bypasses adaptive shading tessellation.
+                    import os
+                    scale=dpi//72
+                    width,height=96*scale,64*scale
+                    with pikepdf.open(pdf) as doc:
+                        page=doc.pages[0]
+                        fn=page.Resources.Shading.S.Function
+                        page.Resources.ColorSpace=pikepdf.Dictionary(C=pikepdf.Array([pikepdf.Name.Separation,pikepdf.Name.Test,pikepdf.Name.DeviceGray,fn]))
+                        bars=" ".join(f"{(x+.5)/width:.9f} scn {x/scale} 0 {1/scale} 64 re f" for x in range(width))
+                        page.Contents=doc.make_stream(("/C cs "+bars).encode())
+                        twin=Path(temporary)/"bars.pdf"
+                        doc.save(twin)
+                    raster=prefix.with_suffix(".pgm")
+                    subprocess.run([os.environ.get("GHOSTSCRIPT","gs"),"-q","-dBATCH","-dNOPAUSE","-sDEVICE=pgmraw",f"-r{dpi}",f"-sOutputFile={raster}",str(twin)],check=True)
+                    with Image.open(io.BytesIO(raster.read_bytes())) as image: pixels=image.convert("RGB").tobytes()
+                    (ROOT/(prefix.name+"-1.ppm.gz")).write_bytes(gzip.compress(f"P6\n{width} {height}\n255\n".encode()+pixels,mtime=0))
+                    continue
                 scale = 9 if pdf.stem == "chrome-photo-record" else 4
                 subprocess.run(["pdftoppm", "-r", str(dpi*scale), "-cropbox", "-aa", "no", "-aaVector", "no",
                                 str(reference_pdf), str(prefix)], check=True)

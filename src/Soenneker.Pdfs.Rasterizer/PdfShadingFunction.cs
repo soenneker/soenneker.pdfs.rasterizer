@@ -44,8 +44,8 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                 int bits = checked((int)doc.Number(data["/BitsPerSample"]));
                 if (size < 1 || bits is not (1 or 2 or 4 or 8 or 12 or 16 or 24 or 32))
                     throw new InvalidDataException("Invalid sampled function dimensions.");
-                if (data.TryGetValue("/Order", out var order) && doc.Number(order) != 1)
-                    throw new NotSupportedException("Cubic sampled function interpolation.");
+                float order = data.TryGetValue("/Order", out var interpolation) ? doc.Number(interpolation) : 1;
+                if (order is not (1 or 3)) throw new InvalidDataException("Invalid sampled function interpolation.");
                 var encoded = data.TryGetValue("/Encode", out var enc) ? Numbers(doc, enc, 2) : [0, size - 1d];
                 var decoded = data.TryGetValue("/Decode", out var dec) ? Numbers(doc, dec, channels * 2) : range;
                 var samples = readStream(reference);
@@ -74,6 +74,14 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                         double a = table == null ? Sample(left, i) : table[left * channels + i];
                         double b = table == null ? Sample(right, i) : table[right * channels + i];
                         double value = a * (1 - fraction) + b * fraction;
+                        if (order == 3 && size >= 4)
+                        {
+                            int before = Math.Max(0, left - 1), after = Math.Min(size - 1, right + 1);
+                            double p = table == null ? Sample(before, i) : table[before * channels + i];
+                            double q = table == null ? Sample(after, i) : table[after * channels + i];
+                            value = a + .5 * fraction * (b - p + fraction * (2*p - 5*a + 4*b - q +
+                                fraction * (3*a - 3*b + q - p)));
+                        }
                         result[i] = decoded[2*i] + value * (decoded[2*i+1] - decoded[2*i]);
                     }
                 };
