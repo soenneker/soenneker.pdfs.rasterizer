@@ -58,6 +58,12 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                         sample = sample << 1 | (uint)((samples[offset / 8] >> (7 - (int)(offset % 8))) & 1);
                     return sample / (double)((1UL << bits) - 1);
                 }
+                double[]? table = null;
+                if ((long)size * channels <= 1024)
+                {
+                    table = new double[size * channels];
+                    for (int j = 0; j < table.Length; j++) table[j] = Sample(j / channels, j % channels);
+                }
                 evaluate = (x, result) =>
                 {
                     double position = Math.Clamp(encoded[0] + (x - domain[0]) / (domain[1] - domain[0]) * (encoded[1] - encoded[0]), 0, size - 1);
@@ -65,7 +71,9 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                     double fraction = position - left;
                     for (int i = 0; i < channels; i++)
                     {
-                        double value = Sample(left, i) * (1 - fraction) + Sample(right, i) * fraction;
+                        double a = table == null ? Sample(left, i) : table[left * channels + i];
+                        double b = table == null ? Sample(right, i) : table[right * channels + i];
+                        double value = a * (1 - fraction) + b * fraction;
                         result[i] = decoded[2*i] + value * (decoded[2*i+1] - decoded[2*i]);
                     }
                 };

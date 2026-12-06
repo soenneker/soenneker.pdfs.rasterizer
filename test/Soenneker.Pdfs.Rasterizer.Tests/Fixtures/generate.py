@@ -328,6 +328,27 @@ def jpeg2000_fixtures():
 
 
 def triangle_mesh_fixtures():
+    for kind in (6,7):
+        # Two adjacent patches use a shared edge and continuous corner colors.
+        points = [(8,8),(8,24),(8,40),(8,56),(20,56),(32,56),(44,56),(44,40),(44,24),(44,8),(32,8),(20,8)]
+        inner = [(18,20),(17,44),(35,43),(34,21)] if kind==7 else []
+        payload = bytes([0])+bytes(v for point in points+inner for v in point)+bytes([32,72,144, 32,110,144, 86,110,144, 86,72,144])
+        first_patch = payload
+        # Flag 2 takes points 7..10 in order (top right down to bottom right).
+        points = [(56,8),(68,8),(80,8),(80,24),(80,40),(80,56),(68,56),(56,56)]
+        inner = [(56,40),(56,24),(68,24),(68,40)] if kind==7 else []
+        payload += bytes([2])+bytes(v for point in points+inner for v in point)+bytes([140,72,144, 140,110,144])
+        header=f"/ShadingType {kind} /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 1 0 1 0 1]"
+        if kind == 6:
+            def packed_patch(record):
+                value = "".join(f"{byte:08b}" for byte in record[1:])
+                return f"{record[0]:02b}"+value+"000000"
+            bits = packed_patch(first_patch)+packed_patch(payload[len(first_patch):])
+            packed = int(bits.ljust((len(bits)+7)//8*8,"0"),2).to_bytes((len(bits)+7)//8,"big")
+            single("mesh-patch-packed","/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",
+                objects=[stream(packed,header.replace("/BitsPerFlag 8","/BitsPerFlag 2"))])
+        single("mesh-patch-"+str(kind),"/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",objects=[stream(payload,header)])
+
     # Three RGB samples, four bits per channel, packed without padding between samples.
     single("gradient-sampled","/S sh",extra="/Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 96 0] /Function 5 0 R >> >> >>",
         objects=[stream(bytes.fromhex("f004c300f0"),"/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [3] /BitsPerSample 4 /Encode [2 0]")])

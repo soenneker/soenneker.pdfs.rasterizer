@@ -11,6 +11,7 @@ internal sealed class PdfTriangleMesh
     private readonly List<(Vector2 Point, Vector3 Color)> _vertices = [];
     private readonly List<(int A, int B, int C)> _triangles = [];
 
+    private readonly List<PdfMeshPatch> _patches = [];
     private readonly PdfColorFunction? _function;
     private readonly int _channels;
 
@@ -19,9 +20,9 @@ internal sealed class PdfTriangleMesh
         PdfDocument.Reject(settings, "/BBox");
         int Int(string key) => checked((int)doc.Number(settings[key]));
         int type = Int("/ShadingType"), coordinateBits = Int("/BitsPerCoordinate"), colorBits = Int("/BitsPerComponent");
-        int flagBits = type == 4 ? Int("/BitsPerFlag") : 0;
+        int flagBits = type != 5 ? Int("/BitsPerFlag") : 0;
         if (coordinateBits is not (1 or 2 or 4 or 8 or 12 or 16 or 24 or 32) ||
-            colorBits is not (1 or 2 or 4 or 8 or 12 or 16) || type == 4 && flagBits is not (2 or 4 or 8))
+            colorBits is not (1 or 2 or 4 or 8 or 12 or 16) || type != 5 && flagBits is not (2 or 4 or 8))
             throw new InvalidDataException("Invalid mesh bit depth.");
         int channels = doc.Resolve(settings["/ColorSpace"]) switch
         {
@@ -37,11 +38,6 @@ internal sealed class PdfTriangleMesh
         }
         var decode = doc.ArrayValue(settings["/Decode"]).Select(doc.Number).ToArray();
         if (decode.Length != 4 + channels * 2) throw new InvalidDataException("Invalid mesh decode ranges.");
-        int stride = (flagBits + 2 * coordinateBits + channels * colorBits + 7) / 8;
-        int count = data.Length / stride;
-        if (count > 250000 || data.Length % stride != 0) throw new InvalidDataException("Invalid mesh vertex stream size.");
-        int perRow = type == 5 ? Int("/VerticesPerRow") : 0;
-        if (type == 5 && (perRow < 2 || count / perRow < 2 || count % perRow != 0)) throw new InvalidDataException("Invalid lattice size.");
         int bit = 0;
         uint Read(int bits)
         {
@@ -50,6 +46,41 @@ internal sealed class PdfTriangleMesh
             return value;
         }
         float Decode(int bits, int offset) => (float)(decode[offset] + ((double)decode[offset + 1] - decode[offset]) * Read(bits) / ((1UL << bits) - 1));
+        Vector3 ReadColor()
+        {
+            float first = Decode(colorBits, 4);
+            return channels == 1 ? new Vector3(first) : new Vector3(first, Decode(colorBits, 6), Decode(colorBits, 8));
+        }
+        if (type >= 6)
+        {
+            while (bit / 8 < data.Length)
+            {
+                doc.Budget.Value();
+                if (_patches.Count >= 16000) throw new InvalidDataException("Mesh patch count exceeds limit.");
+                int flag = (int)Read(flagBits);
+                if (flag > 3 || flag != 0 && _patches.Count == 0) throw new InvalidDataException("Invalid patch continuation.");
+                var points = new Vector2[type == 6 ? 12 : 16];
+                var colors = new Vector3[4];
+                if (flag != 0)
+                {
+                    var previous = _patches[^1];
+                    for (int i = 0; i < 4; i++) points[i] = previous.Points[(3 * flag + i) % 12];
+                    colors[0] = previous.Colors[flag];
+                    colors[1] = previous.Colors[(flag + 1) % 4];
+                }
+                for (int i = flag == 0 ? 0 : 4; i < points.Length; i++)
+                    points[i] = new Vector2(Decode(coordinateBits, 0), Decode(coordinateBits, 2));
+                for (int i = flag == 0 ? 0 : 2; i < 4; i++) colors[i] = ReadColor();
+                bit = checked((bit + 7) & ~7);
+                _patches.Add(new(points, colors));
+            }
+            return;
+        }
+        int stride = (flagBits + 2 * coordinateBits + channels * colorBits + 7) / 8;
+        int count = data.Length / stride;
+        if (count > 250000 || data.Length % stride != 0) throw new InvalidDataException("Invalid mesh vertex stream size.");
+        int perRow = type == 5 ? Int("/VerticesPerRow") : 0;
+        if (type == 5 && (perRow < 2 || count / perRow < 2 || count % perRow != 0)) throw new InvalidDataException("Invalid lattice size.");
         int pending = 0;
         for (int i = 0; i < count; i++)
         {
@@ -57,9 +88,7 @@ internal sealed class PdfTriangleMesh
             bit = i * stride * 8;
             uint flag = Read(flagBits);
             var point = new Vector2(Decode(coordinateBits, 0), Decode(coordinateBits, 2));
-            float first = Decode(colorBits, 4);
-            var color = channels == 1 ? new Vector3(first) : new Vector3(first, Decode(colorBits, 6), Decode(colorBits, 8));
-            _vertices.Add((point, color));
+            _vertices.Add((point, ReadColor()));
             if (type == 5)
             {
                 if (i >= perRow && i % perRow > 0)
@@ -87,14 +116,39 @@ internal sealed class PdfTriangleMesh
     {
         static double Edge(Vector2 a, Vector2 b, Vector2 p) => ((double)b.X - a.X) * (p.Y - a.Y) - ((double)b.Y - a.Y) * (p.X - a.X);
         static bool Owns(Vector2 a, Vector2 b) => a.Y < b.Y || a.Y == b.Y && a.X > b.X;
-        Span<double> output = stackalloc double[_channels];
         foreach (var indices in _triangles)
+            Triangle(_vertices[indices.A], _vertices[indices.B], _vertices[indices.C]);
+        int steps = 1;
+        foreach (var patch in _patches) steps = Math.Max(steps, patch.Steps(matrix));
+        if (_patches.Count > 0)
         {
-            var (a, ca) = _vertices[indices.A]; var (b, cb) = _vertices[indices.B]; var (c, cc) = _vertices[indices.C];
+            var previous = new (Vector2, Vector3)[steps + 1];
+            var current = new (Vector2, Vector3)[steps + 1];
+            foreach (var patch in _patches)
+            {
+                for (int y = 0; y <= steps; y++)
+                {
+                    spend((steps + 1) * 12);
+                    for (int x = 0; x <= steps; x++)
+                        current[x] = patch.At((float)x / steps, (float)y / steps);
+                    if (y > 0) for (int x = 1; x <= steps; x++)
+                    {
+                        Triangle(previous[x - 1], previous[x], current[x - 1]);
+                        Triangle(previous[x], current[x], current[x - 1]);
+                    }
+                    (current, previous) = (previous, current);
+                }
+            }
+        }
+
+        void Triangle((Vector2, Vector3) first, (Vector2, Vector3) second, (Vector2, Vector3) third)
+        {
+            Span<double> output = stackalloc double[_channels];
+            var (a, ca) = first; var (b, cb) = second; var (c, cc) = third;
             a = Vector2.Transform(a, matrix); b = Vector2.Transform(b, matrix); c = Vector2.Transform(c, matrix);
             double area = Edge(a, b, c);
             if (!double.IsFinite(area)) throw new InvalidDataException("Invalid transformed mesh.");
-            if (area == 0) continue;
+            if (area == 0) return;
             if (area < 0) { (b, c) = (c, b); (cb, cc) = (cc, cb); area = -area; }
             var lo = Vector2.Clamp(Vector2.Min(a, Vector2.Min(b, c)), Vector2.Zero, new(width, height));
             var hi = Vector2.Clamp(Vector2.Max(a, Vector2.Max(b, c)), Vector2.Zero, new(width, height));

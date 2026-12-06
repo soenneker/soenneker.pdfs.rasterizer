@@ -257,14 +257,14 @@ internal sealed class PdfDocument
 
     internal static void CopyBounded(Stream input, MemoryStream output, CancellationToken cancellation = default, long limit = 64 * 1024 * 1024)
     {
-        byte[] buffer = new byte[81920];
+        Span<byte> buffer = stackalloc byte[8192];
         int count;
         cancellation.ThrowIfCancellationRequested();
         while ((count = input.Read(buffer)) > 0)
         {
             cancellation.ThrowIfCancellationRequested();
             if (output.Length + count > Math.Min(limit, 64 * 1024 * 1024)) throw new InvalidDataException("PDF input or decoded content exceeds the byte limit.");
-            output.Write(buffer, 0, count);
+            output.Write(buffer[..count]);
         }
     }
 }

@@ -68,16 +68,17 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
                     {
                         int i = y * width + x;
                         if (_visited[i]) continue;
-                        int context = Context(x, y);
                         if (pass == 1)
                         {
                             if (_values[i] == 0) continue;
-                            if (Bit(_refined[i] ? 16 : context != 0 ? 15 : 14) != 0) _values[i] += Math.Sign(_values[i]) * (1 << plane);
+                            if (Bit(_refined[i] ? 16 : Context(x, y) != 0 ? 15 : 14) != 0) _values[i] += Math.Sign(_values[i]) * (1 << plane);
                             _lastPlane[i] = (byte)plane;
                             _refined[i] = true;
                         }
-                        else if (_values[i] == 0 && (pass == 2 || context != 0))
+                        else if (_values[i] == 0)
                         {
+                            int context = Context(x, y);
+                            if (pass == 0 && context == 0) continue;
                             if (Bit(context) != 0) Significant(x, y, plane);
                             if (pass == 0) _visited[i] = true;
                         }

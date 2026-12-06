@@ -398,7 +398,15 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 if (evenOdd ? (winding & 1) != 0 : winding != 0)
                 {
                     Spend(stop - start);
-                    for (int x = start; x < stop; x++)
+                    if (_clip == null && coverage != null)
+                        coverage.AsSpan(row * _image.Width + start, stop - start).Fill(1);
+                    else if (_clip == null && coverage == null && _alpha is (255, _, "/Normal"))
+                    {
+                        int offset = row * _image.Width + start;
+                        FillRgb(_image.Buffer.AsSpan(offset * 3, (stop - start) * 3), _color);
+                        _groupOpacity?.AsSpan(offset, stop - start).Fill(255);
+                    }
+                    else for (int x = start; x < stop; x++)
                     {
                         int i = row * _image.Width + x;
                         if (_clip != null && _clip[i] == 0) continue;
@@ -410,6 +418,26 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 start = stop;
             }
         }
+    }
+
+    private static void FillRgb(Span<byte> destination, int color)
+    {
+        if (destination.IsEmpty) return;
+        byte red = (byte)(color >> 16), green = (byte)(color >> 8), blue = (byte)color;
+        if (red == green && green == blue)
+        {
+            destination.Fill(red);
+            return;
+        }
+        int seed = Math.Min(24, destination.Length);
+        for (int i = 0; i < seed; i += 3)
+        {
+            destination[i] = red;
+            destination[i + 1] = green;
+            destination[i + 2] = blue;
+        }
+        for (int filled = seed; filled < destination.Length; filled *= 2)
+            destination[..Math.Min(filled, destination.Length - filled)].CopyTo(destination[filled..]);
     }
 
     private byte[]? MakePendingClip()
@@ -430,7 +458,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private void ShadeObject(object reference)
     {
         var settings = document.Dictionary(reference);
-        if (document.Number(settings["/ShadingType"]) is 4 or 5)
+        if (document.Number(settings["/ShadingType"]) is 4 or 5 or 6 or 7)
         {
             var mesh = new PdfTriangleMesh(document, settings, ReadStream(reference).Bytes, f => ReadStream(f).Bytes);
             mesh.Draw(_transform, _image.Width, _image.Height, Spend, (x, y, color) =>
@@ -501,6 +529,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int i = (y * _image.Width + x) * 3;
         int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
         if (alpha == 0) return;
+        if (alpha == 255 && _alpha.Blend == "/Normal")
+        {
+            _image.Buffer[i] = (byte)(color >> 16);
+            _image.Buffer[i + 1] = (byte)(color >> 8);
+            _image.Buffer[i + 2] = (byte)color;
+            if (_groupOpacity != null) _groupOpacity[i / 3] = 255;
+            return;
+        }
         int backdropAlpha = _groupOpacity?[i / 3] ?? 255;
         int blended = _alpha.Blend == "/Normal" || backdropAlpha == 0 ? color :
             PdfBlendMode.Apply(_alpha.Blend, _image.Buffer.AsSpan(i, 3), color);
