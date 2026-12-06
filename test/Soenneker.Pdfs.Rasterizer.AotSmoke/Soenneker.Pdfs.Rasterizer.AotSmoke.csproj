@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <TargetFramework>net11.0</TargetFramework>
+        <PublishAot>true</PublishAot>
+        <IsPackable>false</IsPackable>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+        <ILLinkTreatWarningsAsErrors>true</ILLinkTreatWarningsAsErrors>
+    </PropertyGroup>
+    <ItemGroup>
+        <Compile Include="../Soenneker.Pdfs.Rasterizer.Tests/ReferenceRaster.cs" Link="ReferenceRaster.cs" />
+        <TrimmerRootAssembly Include="Soenneker.Pdfs.Rasterizer" />
+        <ProjectReference Include="../../src/Soenneker.Pdfs.Rasterizer/Soenneker.Pdfs.Rasterizer.csproj" Condition="'$(SmokePackageVersion)' == ''" />
+        <PackageReference Include="Soenneker.Pdfs.Rasterizer" Version="$(SmokePackageVersion)" Condition="'$(SmokePackageVersion)' != ''" />
+    </ItemGroup>
+</Project>

@@ -1,0 +1,89 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal sealed class PdfFont
+{
+    internal TrueTypeFont Outlines { get; }
+    internal bool TwoByte { get; }
+    private readonly byte[]? _glyphMap;
+    private readonly Dictionary<int, float> _widths = new();
+    private readonly float _defaultWidth;
+    private readonly int[]? _simpleGlyphs;
+    private readonly bool _standard;
+
+    internal PdfFont(PdfDocument document, Dictionary<string, object> font, Func<object, byte[]> readStream)
+    {
+        TwoByte = Equals(font["/Subtype"], "/Type0");
+        if (TwoByte)
+        {
+            if (!Equals(font["/Encoding"], "/Identity-H")) throw new NotSupportedException("Expected an Identity-H composite font.");
+            var descendants = document.ArrayValue(font["/DescendantFonts"]);
+            if (descendants.Count != 1) throw new InvalidDataException("Invalid composite font descendant count.");
+            font = document.Dictionary(descendants[0]);
+            if (!Equals(font["/Subtype"], "/CIDFontType2")) throw new NotSupportedException("Expected a CIDFontType2 descendant.");
+            if (font.TryGetValue("/CIDToGIDMap", out var map) && !Equals(map, "/Identity"))
+                _glyphMap = readStream(map);
+            _defaultWidth = font.TryGetValue("/DW", out var dw) ? document.Number(dw) : 1000;
+            if (font.TryGetValue("/W", out var w))
+            {
+                var entries = document.ArrayValue(w);
+                for (int i = 0; i < entries.Count;)
+                {
+                    int first = Code(document.Number(entries[i++]));
+                    var item = document.Resolve(entries[i++]);
+                    if (item is List<object> run)
+                    {
+                        foreach (var width in run) _widths.Add(Code(first++), document.Number(width));
+                    }
+                    else
+                    {
+                        int end = Code(document.Number(item));
+                        float width = document.Number(entries[i++]);
+                        if (end < first) throw new InvalidDataException("Invalid CID width range.");
+                        for (int code = first; code <= end; code++) _widths.Add(code, width);
+                    }
+                }
+            }
+        }
+        else
+        {
+            _standard = (font["/Subtype"] is "/Type1" or "/TrueType") &&
+                (!font.TryGetValue("/FontDescriptor", out var fd) || !HasFontFile(document.Dictionary(fd)));
+            if (!_standard && !Equals(font["/Subtype"], "/TrueType")) throw new NotSupportedException("Unsupported font outline format.");
+            if (font.TryGetValue("/Widths", out var widths))
+            {
+                int first = Code(document.Number(font["/FirstChar"]));
+                foreach (var width in document.ArrayValue(widths)) _widths.Add(first++, document.Number(width));
+            }
+            if (_standard)
+            {
+                Outlines = StandardPdfFonts.Get((string)font["/BaseFont"]);
+                _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font.GetValueOrDefault("/Encoding")));
+                return;
+            }
+        }
+        if (!font.TryGetValue("/FontDescriptor", out var descriptor)) throw new NotSupportedException("Missing font descriptor.");
+        if (!document.Dictionary(descriptor).TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");
+        bool explicitEncoding = !TwoByte && font.ContainsKey("/Encoding");
+        Outlines = new TrueTypeFont(readStream(file), !TwoByte && !explicitEncoding);
+        if (explicitEncoding) _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font["/Encoding"]));
+    }
+
+    private static bool HasFontFile(Dictionary<string, object> descriptor) => descriptor.ContainsKey("/FontFile") || descriptor.ContainsKey("/FontFile2") || descriptor.ContainsKey("/FontFile3");
+
+    internal float Width(int code) => _widths.TryGetValue(code, out var width) ? width :
+        TwoByte ? _defaultWidth : _standard ? Outlines.Advance(Glyph(code)) : throw new NotSupportedException("Missing simple font width.");
+
+    internal int Glyph(int code)
+    {
+        if (!TwoByte) return _simpleGlyphs?[code] ?? Outlines.GlyphForByte((byte)code);
+        return _glyphMap == null ? code : BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * code));
+    }
+
+    private static int Code(float value) => value is >= 0 and <= 65535 && value == MathF.Truncate(value)
+        ? (int)value : throw new InvalidDataException("Invalid character identifier.");
+}

@@ -1,0 +1,240 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position = 0, int? end = null)
+{
+    internal int Position { get; private set; } = position;
+
+    private readonly int _end = end ?? data.Length;
+    private int _objectsRead;
+
+    private static bool Space(byte c) => c is 0 or 9 or 10 or 12 or 13 or 32;
+    private static bool Delimiter(byte c) => Space(c) || "()<>[]{}/%".Contains((char)c);
+
+    internal string Token()
+    {
+        int entry = Position;
+        while (Position < _end)
+        {
+            if ((Position & 16383) == 0) budget.Cancellation.ThrowIfCancellationRequested();
+            if (Space(data[Position])) { Position++; continue; }
+            if (data[Position] != '%') break;
+            while (Position < _end && data[Position] is not (10 or 13))
+            {
+                Position++;
+                if ((Position & 16383) == 0) budget.Cancellation.ThrowIfCancellationRequested();
+            }
+        }
+        if (Position == _end) { budget.Scan(Position - entry); return ""; }
+        int start = Position;
+        byte first = data[Position++];
+        if ((first is 60 or 62) && Position < _end && data[Position] == first) Position++;
+        else if (first == '/' || !Delimiter(first))
+            while (Position < _end && !Delimiter(data[Position]))
+            {
+                if (++Position - start > 65536) throw new InvalidDataException("PDF token exceeds 64 KiB.");
+            }
+        budget.Scan(Position - entry);
+        string token = Encoding.Latin1.GetString(data, start, Position - start);
+        return first == '/' && token.Contains('#') ? DecodeName(token) : token;
+    }
+
+    private static string DecodeName(string value)
+    {
+        var decoded = new StringBuilder(value.Length);
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (value[i] != '#') { decoded.Append(value[i]); continue; }
+            if (i + 2 >= value.Length || !byte.TryParse(value.AsSpan(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte escaped))
+                throw new InvalidDataException("Invalid escape in PDF name.");
+            decoded.Append((char)escaped);
+            i += 2;
+        }
+        return decoded.ToString();
+    }
+
+    internal string ReadString(string token)
+    {
+        int start = Position;
+        using var bytes = new MemoryStream();
+        if (token == "<")
+        {
+            int high = -1;
+            while (Position < _end)
+            {
+                if (Position - start > 4 * 1024 * 1024) throw new InvalidDataException("PDF text operand exceeds 4 MiB.");
+                if ((Position & 4095) == 0) budget.Scan(4096);
+                byte c = data[Position++];
+                if (c == '>')
+                {
+                    if (high >= 0) bytes.WriteByte((byte)(high << 4));
+                    return Encoding.Latin1.GetString(bytes.ToArray());
+                }
+                if (Space(c)) continue;
+                int digit = System.Uri.FromHex((char)c);
+                if (high < 0) high = digit;
+                else { bytes.WriteByte((byte)(high * 16 + digit)); high = -1; }
+            }
+        }
+        else
+        {
+            int level = 1;
+            while (Position < _end)
+            {
+                if (Position - start > 4 * 1024 * 1024) throw new InvalidDataException("PDF text operand exceeds 4 MiB.");
+                if ((Position & 4095) == 0) budget.Scan(4096);
+                byte c = data[Position++];
+                if (c == '(') level++;
+                else if (c == ')' && --level == 0) return Encoding.Latin1.GetString(bytes.ToArray());
+                if (c == '\\')
+                {
+                    if (Position == _end) break;
+                    c = data[Position++];
+                    if (c is 10 or 13)
+                    {
+                        if (c == 13 && Position < _end && data[Position] == 10) Position++;
+                        continue;
+                    }
+                    if (c is >= 48 and <= 55)
+                    {
+                        int value = c - 48;
+                        for (int i = 1; i < 3 && Position < _end && data[Position] is >= 48 and <= 55; i++)
+                            value = value * 8 + data[Position++] - 48;
+                        c = (byte)value;
+                    }
+                    else c = c switch { 110 => 10, 114 => 13, 116 => 9, 98 => 8, 102 => 12, _ => c };
+                }
+                else if (c == 13)
+                {
+                    if (Position < _end && data[Position] == 10) Position++;
+                    c = 10;
+                }
+                bytes.WriteByte(c);
+            }
+        }
+        throw new InvalidDataException("Unterminated PDF text string.");
+    }
+
+    internal void Expect(string expected)
+    {
+        if (Token() != expected) throw new InvalidDataException($"Expected {expected}.");
+    }
+
+    internal int Integer() => int.Parse(Token(), NumberStyles.None, CultureInfo.InvariantCulture);
+
+    internal object Value(int depth = 0, string? firstToken = null)
+    {
+        budget.Value();
+        if (++_objectsRead > 250_000) throw new InvalidDataException("PDF object exceeds the item limit.");
+        if (depth > 64) throw new InvalidDataException("PDF object nesting limit exceeded.");
+        string token = firstToken ?? Token();
+        if (token == "<<")
+        {
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            for (string key = Token(); key != ">>"; key = Token())
+            {
+                if (!key.StartsWith('/')) throw new InvalidDataException("Expected dictionary key.");
+                dict.Add(key, Value(depth + 1));
+            }
+            return dict;
+        }
+        if (token == "[")
+        {
+            var items = new List<object>();
+            while (true)
+            {
+                int mark = Position;
+                if (Token() == "]") return items;
+                Position = mark;
+                items.Add(Value(depth + 1));
+            }
+        }
+        if (token is "(" or "<")
+        {
+            int start = Position - 1, level = 1;
+            while (Position < _end)
+            {
+                if ((Position & 4095) == 0) budget.Scan(4096);
+                byte c = data[Position++];
+                if (token == "<")
+                {
+                    if (c != '>') continue;
+                }
+                else
+                {
+                    if (c == 92 && Position < _end) { Position++; continue; }
+                    if (c == '(') level++;
+                    if (c != ')' || --level != 0) continue;
+                }
+                return data.AsMemory(start, Position - start);
+            }
+            throw new InvalidDataException("Unterminated PDF string.");
+        }
+        if (int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int number))
+        {
+            int mark = Position;
+            if (int.TryParse(Token(), NumberStyles.None, CultureInfo.InvariantCulture, out int generation) && Token() == "R")
+                return new PdfReference(number, generation);
+            Position = mark;
+        }
+        if (token.Length == 0) throw new EndOfStreamException();
+        return token;
+    }
+
+    internal ReadOnlyMemory<byte> InlineSamples(int? declaredLength, string? filter)
+    {
+        if (Position >= _end || !Space(data[Position])) throw new InvalidDataException("Missing inline image separator.");
+        if (data[Position++] == 13 && Position < _end && data[Position] == 10) Position++;
+        var rest = data.AsSpan(Position, _end - Position);
+        int length = declaredLength ?? InlineEncodedLength(rest, filter);
+        if (length < 0 || length > rest.Length) throw new InvalidDataException("Truncated inline image.");
+        var samples = data.AsMemory(Position, length);
+        Position += length;
+        if (Position >= _end || !Space(data[Position])) throw new InvalidDataException("Missing inline image terminator.");
+        Expect("EI");
+        return samples;
+    }
+
+    private int InlineEncodedLength(ReadOnlySpan<byte> bytes, string? filter)
+    {
+        // Use the codec terminator. Binary samples and compressed payloads may legally contain EI.
+        if (filter == "/ASCII85Decode" || filter == "/ASCIIHexDecode")
+        {
+            ReadOnlySpan<byte> end = filter == "/ASCII85Decode" ? "~>"u8 : ">"u8;
+            int pos = bytes.IndexOf(end);
+            if (pos < 0) throw new InvalidDataException("Missing inline ASCII filter terminator.");
+            budget.Scan(pos + end.Length);
+            return pos + end.Length;
+        }
+        if (filter == "/RunLengthDecode")
+        {
+            for (int pos = 0; pos < bytes.Length;)
+            {
+                int n = bytes[pos++];
+                if (n == 128) return pos;
+                int length = n < 128 ? n + 1 : 1;
+                budget.Scan(length + 1);
+                pos += length;
+            }
+            throw new InvalidDataException("Truncated inline RunLength image.");
+        }
+        throw new NotSupportedException("Inline image filter has no supported framing or explicit length.");
+    }
+
+    internal ReadOnlyMemory<byte> Stream(int length)
+    {
+        Expect("stream");
+        if (Position < _end && data[Position] == 13) Position++;
+        if (Position >= _end || data[Position++] != 10 || length < 0 || length > _end - Position)
+            throw new InvalidDataException("Invalid PDF stream boundary.");
+        var bytes = data.AsMemory(Position, length);
+        Position += length;
+        Expect("endstream");
+        return bytes;
+    }
+}

@@ -1,0 +1,97 @@
+name: build-and-test
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+  PipelineEnvironment: true
+  NUGET_XMLDOC_MODE: skip
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.100
+
+      - name: Restore tests
+        run: dotnet restore test/Soenneker.Pdfs.Rasterizer.Tests/Soenneker.Pdfs.Rasterizer.Tests.csproj --verbosity minimal
+
+      - name: Build tests
+        run: dotnet build test/Soenneker.Pdfs.Rasterizer.Tests/Soenneker.Pdfs.Rasterizer.Tests.csproj --configuration Release --no-restore --verbosity minimal
+
+      - name: Test
+        run: dotnet test --project test/Soenneker.Pdfs.Rasterizer.Tests/Soenneker.Pdfs.Rasterizer.Tests.csproj --configuration Release --no-build --no-restore --verbosity minimal
+
+      - name: Pack
+        run: dotnet pack src/Soenneker.Pdfs.Rasterizer/Soenneker.Pdfs.Rasterizer.csproj --configuration Release --no-build --no-restore --output artifacts/packages --verbosity minimal -p:BUILD_VERSION=11.0.0-smoke
+
+      - name: Publish and run the Native AOT package consumer
+        run: |
+          dotnet publish test/Soenneker.Pdfs.Rasterizer.AotSmoke -c Release -r linux-x64 -p:SmokePackageVersion=11.0.0-smoke -p:RestoreAdditionalProjectSources="$GITHUB_WORKSPACE/artifacts/packages" -o artifacts/native
+          ./artifacts/native/Soenneker.Pdfs.Rasterizer.AotSmoke test/Soenneker.Pdfs.Rasterizer.Tests/Fixtures
+
+  native-aot:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            extension: .exe
+          - os: macos-15
+            rid: osx-arm64
+            extension: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.100
+      - name: Pack library
+        run: dotnet pack src/Soenneker.Pdfs.Rasterizer -c Release -p:BUILD_VERSION=11.0.0-smoke -o artifacts/packages
+      - name: Publish Native AOT consumer
+        shell: pwsh
+        run: dotnet publish test/Soenneker.Pdfs.Rasterizer.AotSmoke -c Release -r ${{ matrix.rid }} -p:SmokePackageVersion=11.0.0-smoke "-p:RestoreAdditionalProjectSources=$pwd/artifacts/packages" -o artifacts/native
+      - name: Verify reference rasters
+        run: ./artifacts/native/Soenneker.Pdfs.Rasterizer.AotSmoke${{ matrix.extension }} test/Soenneker.Pdfs.Rasterizer.Tests/Fixtures
+
+  browser-wasm-aot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.100
+      - name: Install browser build tools
+        run: dotnet workload install wasm-tools
+      - name: Pack library
+        run: dotnet pack src/Soenneker.Pdfs.Rasterizer -c Release -p:BUILD_VERSION=11.0.0-smoke -o artifacts/packages
+      - name: Publish WebAssembly AOT consumer
+        run: dotnet publish test/Soenneker.Pdfs.Rasterizer.BrowserSmoke -c Release -p:SmokePackageVersion=11.0.0-smoke -p:RestoreAdditionalProjectSources="$GITHUB_WORKSPACE/artifacts/packages" -o artifacts/browser
+      - name: Verify reference rasters in Chrome
+        run: python3 test/Soenneker.Pdfs.Rasterizer.BrowserSmoke/run-browser.py artifacts/browser/wwwroot

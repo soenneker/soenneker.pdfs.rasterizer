@@ -1,0 +1,213 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Threading;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal static class PdfStreamFilters
+{
+    internal static byte[] Decode(PdfDocument document, Dictionary<string, object> header, ReadOnlyMemory<byte> data, CancellationToken cancellation, ref long remaining)
+    {
+        if (!header.TryGetValue("/Filter", out var entry))
+        {
+            Charge(ref remaining, data.Length);
+            return data.ToArray();
+        }
+        var filters = document.Resolve(entry) as List<object> ?? [entry];
+        if (filters.Count is 0 or > 4) throw new NotSupportedException("Unsupported PDF filter chain length.");
+        var parameters = new List<object>();
+        if (header.TryGetValue("/DecodeParms", out var options))
+        {
+            parameters = document.Resolve(options) as List<object> ?? [options];
+            if (parameters.Count != filters.Count) throw new InvalidDataException("Filter parameter count mismatch.");
+        }
+
+        byte[] decoded = [];
+        foreach (var (index, filter) in System.Linq.Enumerable.Index(filters))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            switch (document.Resolve(filter))
+            {
+                case "/ASCIIHexDecode": decoded = PdfLegacyFilters.Hex(data.Span, remaining, cancellation); break;
+                case "/RunLengthDecode": decoded = PdfLegacyFilters.RunLength(data.Span, remaining, cancellation); break;
+                case "/LZWDecode":
+                    int earlyChange = 1;
+                    if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
+                        document.Dictionary(parameters[index]).TryGetValue("/EarlyChange", out var early))
+                        earlyChange = int.Parse((string)document.Resolve(early), System.Globalization.CultureInfo.InvariantCulture);
+                    decoded = PdfLegacyFilters.Lzw(data.Span, earlyChange, remaining, cancellation);
+                    break;
+                case "/FlateDecode":
+                    System.Runtime.InteropServices.MemoryMarshal.TryGetArray(data, out ArraySegment<byte> segment);
+                    using (var source = new MemoryStream(segment.Array!, segment.Offset, segment.Count, false))
+                    using (var inflater = new ZLibStream(source, CompressionMode.Decompress))
+                    using (var output = new MemoryStream())
+                    {
+                        PdfDocument.CopyBounded(inflater, output, cancellation, remaining);
+                        decoded = output.ToArray();
+                    }
+                    break;
+                case "/CCITTFaxDecode":
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                        throw new NotSupportedException("Fax decoding requires an image XObject.");
+                    var faxOptions = parameters.Count == 0 || document.Resolve(parameters[index]) is "null"
+                        ? new Dictionary<string, object>() : document.Dictionary(parameters[index]);
+                    decoded = new FaxDecoder(data, cancellation).Decode(document, header, faxOptions, remaining);
+                    break;
+                case "/DCTDecode":
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                        throw new NotSupportedException("DCTDecode is supported as the final image filter.");
+                    int width = checked((int)document.Number(header["/Width"])), height = checked((int)document.Number(header["/Height"]));
+                    int channels = PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"]));
+                    int? transform = null;
+                    if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
+                        document.Dictionary(parameters[index]).TryGetValue("/ColorTransform", out var colorTransform))
+                        transform = checked((int)document.Number(colorTransform));
+                    decoded = new JpegDecoder(data, width, height, channels, remaining, cancellation).Decode(transform);
+                    break;
+                case "/ASCII85Decode":
+                    decoded = Ascii85(data.Span, remaining, cancellation);
+                    break;
+                default: throw new NotSupportedException($"Unsupported PDF stream filter {filter}.");
+            }
+            Charge(ref remaining, decoded.Length);
+            if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null")
+                decoded = Predictor(document, document.Dictionary(parameters[index]), decoded, cancellation);
+            data = decoded;
+        }
+        return decoded;
+    }
+
+    private static void Charge(ref long remaining, int amount)
+    {
+        remaining -= amount;
+        if (remaining < 0) throw new InvalidDataException("Page exceeds the decoded stream budget.");
+    }
+
+    private static byte[] Ascii85(ReadOnlySpan<byte> data, long limit, CancellationToken cancellation)
+    {
+        using var output = new MemoryStream();
+        ulong value = 0;
+        int digits = 0;
+        for (int i = 0; i < data.Length; i++)
+        {
+            if ((i & 4095) == 0) cancellation.ThrowIfCancellationRequested();
+            if (output.Length > limit || output.Length > 64 * 1024 * 1024) throw new InvalidDataException("ASCII85 stream exceeds limit.");
+            byte c = data[i];
+            if (c is 0 or 9 or 10 or 12 or 13 or 32) continue;
+            if (c == '~' && i + 1 < data.Length && data[i + 1] == '>')
+            {
+                if (digits == 1) throw new InvalidDataException("Invalid final ASCII85 group.");
+                if (digits > 1)
+                {
+                    for (int j = digits; j < 5; j++) value = value * 85 + 84;
+                    WriteGroup(output, value, digits - 1);
+                }
+                return output.ToArray();
+            }
+            if (c == 'z' && digits == 0) { WriteGroup(output, 0, 4); continue; }
+            if (c < '!' || c > 'u') throw new InvalidDataException("Invalid ASCII85 character.");
+            value = value * 85 + c - 33u;
+            if (++digits == 5)
+            {
+                WriteGroup(output, value, 4);
+                value = 0;
+                digits = 0;
+            }
+        }
+        throw new InvalidDataException("Missing ASCII85 end marker.");
+    }
+
+    private static void WriteGroup(Stream output, ulong value, int count)
+    {
+        if (value > uint.MaxValue) throw new InvalidDataException("Invalid ASCII85 group.");
+        for (int i = 0; i < count; i++) output.WriteByte((byte)(value >> (24 - i * 8)));
+    }
+
+    private static byte[] Predictor(PdfDocument document, Dictionary<string, object> values, byte[] input, CancellationToken cancellation)
+    {
+        int Get(string key, int fallback) => values.TryGetValue(key, out var value) ? checked((int)document.Number(value)) : fallback;
+        int predictor = Get("/Predictor", 1);
+        if (predictor == 1) return input;
+        int colors = Get("/Colors", 1), columns = Get("/Columns", 1);
+        int bits = Get("/BitsPerComponent", 8);
+        if (bits is not (1 or 2 or 4 or 8 or 16) || colors is < 1 or > 4)
+            throw new NotSupportedException("Unsupported predictor bit depth or component count.");
+        if (columns <= 0) throw new InvalidDataException("Invalid predictor columns.");
+        int rowSamples = checked(columns * colors);
+        int stride = checked((int)(((long)rowSamples * bits + 7) / 8));
+        int bytesPerPixel = (colors * bits + 7) / 8;
+        if (predictor == 2)
+        {
+            if (input.Length % stride != 0) throw new InvalidDataException("Invalid TIFF predictor rows.");
+            for (int row = 0; row < input.Length; row += stride)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (bits == 8)
+                {
+                    for (int x = colors; x < stride; x++) input[row + x] += input[row + x - colors];
+                }
+                else
+                {
+                    for (int x = colors; x < rowSamples; x++)
+                    {
+                        int current = ReadSample(input.AsSpan(row, stride), x, bits);
+                        int previous = ReadSample(input.AsSpan(row, stride), x - colors, bits);
+                        WriteSample(input.AsSpan(row, stride), x, bits, current + previous);
+                    }
+                }
+            }
+            return input;
+        }
+        if (predictor is < 10 or > 15) throw new NotSupportedException("Unknown PDF predictor.");
+        int encodedStride = checked(stride + 1);
+        if (input.Length % encodedStride != 0) throw new InvalidDataException("Invalid PNG predictor rows.");
+        var output = new byte[input.Length / encodedStride * stride];
+        int pos = 0;
+        for (int row = 0; row < output.Length; row += stride)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int filter = input[pos++];
+            for (int x = 0; x < stride; x++)
+            {
+                int left = x >= bytesPerPixel ? output[row + x - bytesPerPixel] : 0;
+                int up = row > 0 ? output[row + x - stride] : 0;
+                int corner = row > 0 && x >= bytesPerPixel ? output[row + x - stride - bytesPerPixel] : 0;
+                int prediction = filter switch
+                {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => (left + up) / 2,
+                    4 => Paeth(left, up, corner),
+                    _ => throw new InvalidDataException("Invalid PNG predictor filter.")
+                };
+                output[row + x] = (byte)(input[pos++] + prediction);
+            }
+        }
+        return output;
+    }
+
+    private static int ReadSample(ReadOnlySpan<byte> row, int index, int bits)
+    {
+        if (bits == 16) return row[index * 2] * 256 + row[index * 2 + 1];
+        int perByte = 8 / bits, shift = (perByte - 1 - index % perByte) * bits;
+        return (row[index / perByte] >> shift) & ((1 << bits) - 1);
+    }
+
+    private static void WriteSample(Span<byte> row, int index, int bits, int value)
+    {
+        if (bits == 16) { row[index * 2] = (byte)(value >> 8); row[index * 2 + 1] = (byte)value; return; }
+        int perByte = 8 / bits, shift = (perByte - 1 - index % perByte) * bits, mask = (1 << bits) - 1;
+        row[index / perByte] = (byte)((row[index / perByte] & ~(mask << shift)) | ((value & mask) << shift));
+    }
+
+    private static int Paeth(int left, int up, int corner)
+    {
+        int p = left + up - corner;
+        int a = Math.Abs(p - left), b = Math.Abs(p - up), c = Math.Abs(p - corner);
+        return a <= b && a <= c ? left : b <= c ? up : corner;
+    }
+}

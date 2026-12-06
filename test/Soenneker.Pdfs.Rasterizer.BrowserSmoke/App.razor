@@ -1,0 +1,37 @@
+@using System
+@using System.IO
+@using System.Linq
+@using Microsoft.JSInterop
+@using Soenneker.Pdfs.Rasterizer.Tests
+@inject IJSRuntime JavaScript
+
+@code {
+    protected override async System.Threading.Tasks.Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        string result;
+        try
+        {
+            var assembly = typeof(App).Assembly;
+            var references = assembly.GetManifestResourceNames().Where(name => name.EndsWith(".ppm.gz", StringComparison.Ordinal)).ToArray();
+            if (references.Length == 0) throw new InvalidDataException("Missing reference images.");
+            foreach (string reference in references)
+            {
+                try
+                {
+                    ReferenceRaster.Verify(name => assembly.GetManifestResourceStream(name) ?? throw new FileNotFoundException(name), reference);
+                }
+                catch (Exception error)
+                {
+                    throw new InvalidDataException(reference, error);
+                }
+            }
+            result = $"PASS {references.Length} reference rasters in browser WebAssembly";
+        }
+        catch (Exception error)
+        {
+            result = error.ToString();
+        }
+        await JavaScript.InvokeVoidAsync("reportResult", result);
+    }
+}

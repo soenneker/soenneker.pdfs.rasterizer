@@ -1,1 +1,44 @@
-Initializing...
+# Soenneker.Pdfs.Rasterizer
+
+Render supported PDF pages to top-down RGB pixels or lossless PNG using .NET 11 and the standard library.
+
+```csharp
+using Soenneker.Pdfs.Rasterizer;
+
+using var input = File.OpenRead("invoice.pdf");
+var pdf = new PdfRasterizer(input);
+RasterImage page = pdf.RenderPage(pageIndex: 0, dpi: 144);
+using var output = File.Create("invoice.png");
+page.WritePng(output);
+```
+
+The constructor reads from the current stream position and leaves the stream open. After construction, pages can be rendered repeatedly or concurrently. Page indices are zero-based. Each render returns an independent image. `Pixels` exposes packed RGB bytes with no row padding. Supply a cancellation token to `RenderPage` to cancel rendering.
+
+For smoother text and curves, call `RenderAntialiasedPage(pageIndex: 0, dpi: 144, samplesPerAxis: 2)`. This averages a higher-resolution render into the requested output size. Both operations return opaque RGB on a white background.
+
+## Supported documents
+
+- Classic, stream-based, and hybrid cross-references, compressed objects, incremental revisions, inherited page boxes, rotation, scaling, and multiple content streams.
+- Filled, solid or dashed stroked paths, cubic Béziers, clipping, form XObjects, and linear and radial gradients using exponential or stitched color functions.
+- Baseline and progressive Huffman JPEG images in grayscale or RGB, including chroma subsampling and restart markers. Bilevel fax images support CCITT Group 3 and Group 4.
+- Grayscale, RGB, and device CMYK images with 1, 2, 4, 8, or 16 bits per component. Supports decode arrays, color-key masks, stencils, explicit masks, grayscale soft masks, and indexed palettes, grayscale tone curves, and RGB matrix/TRC ICC profiles. Device CMYK uses an unprofiled RGB preview. Inline images support fixed-length raw samples and self-terminating ASCIIHex, ASCII85, and RunLength framing.
+- Flate, LZW, RunLength, ASCII85 and ASCIIHex stream filters. TIFF and PNG predictors support packed, eight-bit and sixteen-bit samples.
+- Embedded TrueType fonts including Identity-H CIDFontType2, simple built-in Macintosh byte maps, and Unicode format 4 maps for supported single-byte encodings. Text can be filled, stroked, or invisible.
+- Unembedded Helvetica, Times, and Courier families in all twelve standard styles. The package includes unmodified Liberation 2.1.5 font data for deterministic substitution. Their SIL Open Font License is included under `licenses/` in the NuGet package. [Font distribution](https://deb.debian.org/debian/pool/main/f/fonts-liberation2/)
+- Tagged content, normal-blend fill and stroke opacity, normal annotation appearance streams, selected appearance states, and borderless link annotations.
+
+### Compatibility limits
+
+The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2, profiled CMYK and YCCK JPEGs, embedded Type 1/CFF outlines, Symbol and Zapf Dingbats substitution, arbitrary CMaps, patterns and mesh shading, transparency groups in forms, non-normal blend modes, and annotations that require synthesized appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
+
+## Resource limits
+
+The input and individual decoded streams are each limited to 64 MiB. A single render allows up to 16,777,216 output pixels, 128 MiB of decoded stream work, and a bounded drawing workload. Page trees, form recursion, and graphics state nesting have separate limits. Use `PdfRasterizerLimits` to lower the input, page count, pixel, decoded byte, or parsed value ceiling. For uploads, `await PdfRasterizer.OpenAsync(input, limits, cancellationToken)` honors cancellation while reading and parsing. Pass a cancellation token separately for each render. Concurrent requests have independent budgets, so upload services should also bound worker concurrency and memory.
+
+## Verification
+
+CI consumes the packed NuGet on Linux x64, Windows x64, and macOS Arm64 using desktop Native AOT. A separate browser project uses WebAssembly AOT and runs in headless Chrome. Each target compares its pixels against the same checked-in references. Browser callers can supply a memory stream and write PNG output to another stream.
+
+The corpus includes ReportLab invoices, MuPDF text, qpdf object-stream rewrites, and a tagged Chrome/Skia PDF containing an ICC-profiled JPEG, embedded text, and a hyperlink. The photograph in the Chrome fixture is NASA Apollo 11 image AS11-40-5875. [NASA image record](https://images.nasa.gov/details/as11-40-5875)
+
+Tests compare checked-in reference images at 72 and 144 DPI. Flat graphics and packed sample cases require byte equality. JPEG decoding, compositing, text edges, gradients, and fractional image placement have separate tolerances. For unembedded standard fonts, the reference generator pins the substitute face and gets advances independently from standard font metrics. For sixteen-bit TIFF prediction, it verifies the encoded and plain inputs with MuPDF before rendering their equivalent samples with Poppler. Tests run without external rendering tools. The fixture generator records the oracle settings.

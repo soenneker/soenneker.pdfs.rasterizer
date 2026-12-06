@@ -1,0 +1,119 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+// ICC matrix/TRC RGB profiles have a D50 XYZ profile connection space.
+internal sealed class PdfRgbProfile
+{
+    private readonly double[,,] _linear = new double[3, 256, 3];
+    private static readonly double[,] ToSrgb = { { 3.1338561, -1.6168667, -.4906146 }, { -.9787684, 1.9161415, .0334540 }, { .0719453, -.2289914, 1.4052427 } };
+
+    internal PdfRgbProfile(byte[] profile, int channels = 3)
+    {
+        var data = profile.AsSpan();
+        if (U32(data, 0) != data.Length || !data.Slice(36, 4).SequenceEqual("acsp"u8)) throw new InvalidDataException("Invalid ICC header.");
+        if (!data.Slice(16, 8).SequenceEqual(channels == 1 ? "GRAYXYZ "u8 : "RGB XYZ "u8)) throw new NotSupportedException("Unsupported ICC input or connection space.");
+        int count = U32(data, 128);
+        if (count > 1024) throw new InvalidDataException("Too many ICC profile tags.");
+        var tags = new Dictionary<string, ReadOnlyMemory<byte>>();
+        for (int i = 0; i < count; i++)
+        {
+            int pos = 132 + 12 * i;
+            string id = Encoding.ASCII.GetString(data.Slice(pos, 4));
+            if (id is "A2B0" or "A2B1" or "A2B2" or "D2B0" or "D2B1" or "D2B2" or "D2B3")
+                throw new NotSupportedException("ICC lookup-table transforms are unsupported.");
+            tags.Add(id, profile.AsMemory(U32(data, pos + 4), U32(data, pos + 8)));
+        }
+        if (channels == 1)
+        {
+            if (!tags.TryGetValue("kTRC", out var curve)) throw new NotSupportedException("Missing gray ICC tone response.");
+            for (int sample = 0; sample < 256; sample++)
+            {
+                double light = Curve(curve.Span, sample / 255d);
+                if (!double.IsFinite(light)) throw new InvalidDataException("Invalid gray tone response.");
+                for (int c = 0; c < 3; c++) _linear[0, sample, c] = light;
+            }
+            return;
+        }
+        for (int c = 0; c < 3; c++)
+        {
+            string key = "rgb"[c].ToString();
+            if (!tags.TryGetValue(key + "TRC", out var trc) || !tags.TryGetValue(key + "XYZ", out var xyz))
+                throw new NotSupportedException("Expected an ICC matrix/TRC profile.");
+            if (!xyz.Span.StartsWith("XYZ "u8)) throw new InvalidDataException("Invalid ICC colorant.");
+            for (int sample = 0; sample < 256; sample++)
+            {
+                double light = Curve(trc.Span, sample / 255d);
+                if (!double.IsFinite(light)) throw new InvalidDataException("Invalid ICC tone response.");
+                for (int to = 0; to < 3; to++)
+                {
+                    double gain = 0;
+                    for (int axis = 0; axis < 3; axis++) gain += ToSrgb[to, axis] * Fixed(xyz.Span, 8 + axis * 4);
+                    _linear[c, sample, to] = light * gain;
+                }
+            }
+        }
+    }
+
+    internal static PdfRgbProfile Load(PdfDocument document, object reference, int channels, Func<object, byte[]> readStream)
+    {
+        var settings = document.Dictionary(reference);
+        if (settings.TryGetValue("/Range", out var range))
+        {
+            var values = document.ArrayValue(range);
+            if (values.Count != 2 * channels) throw new InvalidDataException("Invalid ICC component range.");
+            for (int i = 0; i < values.Count; i++)
+                if (document.Number(values[i]) != i % 2) throw new NotSupportedException("Non-default ICC component ranges are unsupported.");
+        }
+        return new PdfRgbProfile(readStream(reference), channels);
+    }
+
+    private static int U32(ReadOnlySpan<byte> data, int pos) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(data[pos..]));
+    private static int U16(ReadOnlySpan<byte> data, int pos) => BinaryPrimitives.ReadUInt16BigEndian(data[pos..]);
+    private static double Fixed(ReadOnlySpan<byte> data, int pos) => BinaryPrimitives.ReadInt32BigEndian(data[pos..]) / 65536d;
+
+    private static double Curve(ReadOnlySpan<byte> data, double x)
+    {
+        if (data.StartsWith("curv"u8))
+        {
+            int n = U32(data, 8);
+            if (n == 0) return x;
+            if (n == 1) return Math.Pow(x, U16(data, 12) / 256d);
+            if (n > (data.Length - 12) / 2) throw new InvalidDataException("Invalid ICC sampled curve.");
+            double position = x * (n - 1);
+            int left = (int)position, right = Math.Min(left + 1, n - 1);
+            return ((right == left ? 1 : right - position) * U16(data, 12 + 2 * left) + (position - left) * U16(data, 12 + 2 * right)) / 65535d;
+        }
+        if (!data.StartsWith("para"u8)) throw new NotSupportedException("Unsupported ICC tone curve.");
+        int type = U16(data, 8);
+        double g = Fixed(data, 12);
+        if (type == 0) return Math.Pow(x, g);
+        double a = Fixed(data, 16), b = Fixed(data, 20);
+        if (type == 1) return x >= -b / a ? Math.Pow(a * x + b, g) : 0;
+        double c = Fixed(data, 24);
+        if (type == 2) return x >= -b / a ? Math.Pow(a * x + b, g) + c : c;
+        double d = Fixed(data, 28);
+        return type switch
+        {
+            3 => x >= d ? Math.Pow(a * x + b, g) : c * x,
+            4 => x >= d ? Math.Pow(a * x + b, g) + Fixed(data, 32) : c * x + Fixed(data, 36),
+            _ => throw new NotSupportedException("Unsupported ICC parametric curve.")
+        };
+    }
+
+    internal int Convert(int color)
+    {
+        int result = 0;
+        for (int c = 0; c < 3; c++)
+        {
+            double value = _linear[0, (color >> 16) & 255, c] + _linear[1, (color >> 8) & 255, c] + _linear[2, color & 255, c];
+            double encoded = value <= .0031308 ? 12.92 * value : 1.055 * Math.Pow(value, 1 / 2.4) - .055;
+            result = result * 256 + (int)Math.Floor(255 * Math.Clamp(encoded, 0, 1) + .5);
+        }
+        return result;
+    }
+}

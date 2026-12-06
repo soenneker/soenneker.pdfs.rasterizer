@@ -1,0 +1,84 @@
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Globalization;
+using System.Text;
+
+namespace Soenneker.Pdfs.Rasterizer.Tests;
+
+internal static class ReferenceRaster
+{
+    internal static void Verify(string fixtures, string reference) => Verify(name => File.OpenRead(Path.Combine(fixtures, name)), reference);
+
+    internal static void Verify(Func<string, Stream> open, string reference)
+    {
+        string[] parts = reference[..^7].Split('-');
+        string name = string.Join('-', parts[..^2]);
+        int dpi = int.Parse(parts[^2], CultureInfo.InvariantCulture);
+        int page = int.Parse(parts[^1], CultureInfo.InvariantCulture) - 1;
+        using var file = open(name + ".pdf");
+        var pdf = new PdfRasterizer(file);
+        var rendered = pdf.RenderPage(page, dpi);
+        using var golden = open(reference);
+        using var unzip = new GZipStream(golden, CompressionMode.Decompress);
+        using var ppm = new MemoryStream();
+        unzip.CopyTo(ppm);
+        var bytes = ppm.ToArray();
+        byte[] header = Encoding.ASCII.GetBytes($"P6\n{rendered.Width} {rendered.Height}\n255\n");
+        if (!bytes.AsSpan().StartsWith(header)) throw new Exception("Page dimensions differ from Poppler.");
+        var expected = bytes.AsSpan(header.Length).ToArray();
+        var actual = rendered.Pixels.ToArray();
+        if (expected.Length != actual.Length) throw new Exception("Invalid reference raster.");
+        bool shapes = name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name == "triangle";
+        bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
+        bool chrome = name == "chrome-photo-record";
+        bool text = chrome || standardFont || name == "mupdf-unicode" || name.StartsWith("reportlab-", StringComparison.Ordinal);
+        int different = 0;
+        long photoError = 0;
+        int photoSamples = 0;
+        int radius = text ? 2 : shapes ? 1 : 0;
+        for (int i = 0; i < actual.Length; i += 3)
+        {
+            if (chrome)
+            {
+                double x = (i / 3 % rendered.Width + .5) * 72 / dpi, y = (i / 3 / rendered.Width + .5) * 72 / dpi;
+                if (x >= 21 && x < 131 && y >= 58 && y < 168)
+                {
+                    // The fractional image placement makes a supersampled oracle select
+                    // adjacent source samples near some pixel boundaries.
+                    photoError += Math.Abs(actual[i] - expected[i]) + Math.Abs(actual[i + 1] - expected[i + 1]) + Math.Abs(actual[i + 2] - expected[i + 2]);
+                    photoSamples += 3;
+                    continue;
+                }
+            }
+            if (Same(expected, i, actual, i)) continue;
+            if ((name == "alpha-state" || name.StartsWith("gradient-", StringComparison.Ordinal)) && Math.Abs(actual[i] - expected[i]) <= 1 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 1 &&
+                Math.Abs(actual[i + 2] - expected[i + 2]) <= 1) continue;
+            // Independent IDCT and YCbCr rounding can differ by a few sample levels.
+            if ((name.StartsWith("jpeg-", StringComparison.Ordinal) || name == "device-cmyk-jpeg") &&
+                Math.Abs(actual[i] - expected[i]) <= 3 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 3 &&
+                Math.Abs(actual[i + 2] - expected[i + 2]) <= 3) continue;
+            different++;
+            if (!Nearby(expected, i, actual, rendered.Width, rendered.Height, radius) ||
+                !Nearby(actual, i, expected, rendered.Width, rendered.Height, radius))
+                throw new Exception($"Pixel at ({i / 3 % rendered.Width},{i / 3 / rendered.Width}) differs beyond the {radius}-pixel edge allowance.");
+        }
+        if (chrome && (photoSamples == 0 || photoError > 4L * photoSamples)) throw new Exception($"Photograph mean channel error: {photoError / (double)photoSamples}.");
+        double fraction = different / (double)(rendered.Width * rendered.Height);
+        if (fraction > (text ? .04 : shapes ? .045 : 0))
+            throw new Exception($"Too many differing pixels: {fraction:P2}.");
+    }
+
+    private static bool Same(byte[] a, int i, byte[] b, int j) =>
+        a[i] == b[j] && a[i + 1] == b[j + 1] && a[i + 2] == b[j + 2];
+
+    private static bool Nearby(byte[] source, int i, byte[] target, int width, int height, int radius)
+    {
+        int x = i / 3 % width, y = i / 3 / width;
+        for (int row = Math.Max(0, y - radius); row <= Math.Min(height - 1, y + radius); row++)
+            for (int col = Math.Max(0, x - radius); col <= Math.Min(width - 1, x + radius); col++)
+                if (Same(source, i, target, (row * width + col) * 3)) return true;
+        return false;
+    }
+
+}

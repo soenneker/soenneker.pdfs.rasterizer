@@ -1,0 +1,859 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Threading;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal sealed class PageRenderer(PdfDocument document, CancellationToken cancellation)
+{
+    private RasterImage _image = null!;
+    private Matrix3x2 _transform;
+    private int _color;
+    private (PdfPaintSpace Fill, PdfPaintSpace Stroke) _components = (new(1), new(1));
+    private readonly Dictionary<object, PdfRgbProfile> _profiles = new();
+    private (int Fill, int Stroke) _alpha = (255, 255);
+    private PdfTextStyle _style = new(null, 0, 0, 0, 0, 1, 0);
+    private Matrix3x2 _textMatrix, _lineMatrix;
+    private bool _inText;
+    private readonly Dictionary<object, PdfFont> _fonts = new();
+    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int) Alpha, (PdfPaintSpace, PdfPaintSpace) Components)> _states = new();
+    private int _pathPoints;
+    private readonly List<List<Vector2>> _paths = new();
+    private Dictionary<string, object> _resources = new();
+    private byte[]? _clip;
+    private bool? _clipRule;
+    private int _formDepth;
+    private int _stateFloor;
+    private PdfStrokeStyle _stroke = new(0, 1, 0, 0, 10);
+    private long _streamBudget = document.Limits.MaxDecodedBytes;
+    private (Dictionary<string, object> Header, byte[] Bytes) ReadStream(object value) => document.ReadStream(value, cancellation, ref _streamBudget, ResolveColorSpace);
+    private long _budget = 100_000_000;
+
+    internal RasterImage Render(int index, int dpi)
+    {
+        var page = document.Page(index);
+        if (page.TryGetValue("/Group", out var group))
+        {
+            var settings = document.Dictionary(group);
+            if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
+                settings.TryGetValue("/K", out var knockout) && !Equals(document.Resolve(knockout), "false") ||
+                settings.TryGetValue("/CS", out var space) && document.Resolve(space) is not "/DeviceRGB")
+                throw new NotSupportedException("Unsupported page group blending space or knockout.");
+        }
+        var media = Box(page["/MediaBox"]);
+        var crop = page.TryGetValue("/CropBox", out var box) ? Box(box) : media;
+        var origin = Vector2.Max(media.Min, crop.Min);
+        var size = Vector2.Min(media.Max, crop.Max) - origin;
+        float scale = dpi / 72f;
+        int rotation = page.TryGetValue("/Rotate", out var angle) ? int.Parse((string)document.Resolve(angle), CultureInfo.InvariantCulture) : 0;
+        rotation = (rotation % 360 + 360) % 360;
+        if (page.TryGetValue("/UserUnit", out var unit)) scale *= document.Number(unit);
+        if (size.X <= 0 || size.Y <= 0 || !(scale > 0)) throw new InvalidDataException("Invalid page geometry.");
+        Matrix3x2 orient = rotation switch
+        {
+            0 => new(1, 0, 0, -1, 0, size.Y),
+            90 => new(0, 1, 1, 0, 0, 0),
+            180 => new(-1, 0, 0, 1, size.X, 0),
+            270 => new(0, -1, -1, 0, size.Y, size.X),
+            _ => throw new InvalidDataException("Invalid page rotation.")
+        };
+        _transform = Matrix3x2.CreateTranslation(-origin) * orient * Matrix3x2.CreateScale(scale);
+        if (rotation is 90 or 270) size = new(size.Y, size.X);
+        int width = checked((int)Math.Ceiling(size.X * scale)), height = checked((int)Math.Ceiling(size.Y * scale));
+        if ((long)width * height > document.Limits.MaxPixels) throw new InvalidDataException("Page pixel limit exceeded.");
+        _image = new RasterImage(width, height);
+        if (page.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
+        if (_resources.TryGetValue("/ColorSpace", out var spaces))
+            PdfDocument.Reject(document.Dictionary(spaces), "/DefaultRGB", "/DefaultGray", "/DefaultCMYK");
+        var pageTransform = _transform;
+        if (page.TryGetValue("/Contents", out var content))
+        {
+            using var bytes = new MemoryStream();
+            var parts = document.Resolve(content) as List<object> ?? [content];
+            foreach (var part in parts)
+            {
+                var decoded = ReadStream(part).Bytes;
+                if (bytes.Length + decoded.Length + 1 > 64 * 1024 * 1024) throw new InvalidDataException("Page content exceeds 64 MiB.");
+                bytes.Write(decoded);
+                bytes.WriteByte(10);
+            }
+            Execute(new PdfReader(bytes.ToArray(), document.Budget));
+        }
+        if (_inText || _clipRule != null || _states.Count != 0) throw new InvalidDataException("Unbalanced graphics state.");
+        if (page.TryGetValue("/Annots", out var annotations))
+        {
+            foreach (var annotation in document.ArrayValue(annotations))
+                DrawAnnotation(document.Dictionary(annotation), pageTransform);
+        }
+        return _image;
+    }
+
+    private (Vector2 Min, Vector2 Max) Box(object value)
+    {
+        var numbers = document.ArrayValue(value);
+        if (numbers.Count != 4) throw new InvalidDataException("Expected a four-number page box.");
+        Vector2 a = new(document.Number(numbers[0]), document.Number(numbers[1]));
+        Vector2 b = new(document.Number(numbers[2]), document.Number(numbers[3]));
+        return (Vector2.Min(a, b), Vector2.Max(a, b));
+    }
+
+    private void Spend(long amount)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        _budget -= amount;
+        if (_budget < 0) throw new InvalidDataException("Page drawing complexity limit exceeded.");
+    }
+
+    private Vector2 Point(float x, float y)
+    {
+        var result = Vector2.Transform(new(x, y), _transform);
+        if (!float.IsFinite(result.X) || !float.IsFinite(result.Y)) throw new InvalidDataException("Invalid drawing coordinate.");
+        return result;
+    }
+
+    private void Execute(PdfReader reader)
+    {
+        var args = new List<string>(6);
+        string? literal = null;
+        int markedDepth = 0;
+        float N(int i) => PdfDocument.ParseNumber(args[i]);
+        int Component(int i) => (int)MathF.Round(Math.Clamp(N(i), 0, 1) * 255);
+        int Color(PdfPaintSpace space)
+        {
+            Count(space.Channels);
+            int color = space.Channels switch
+            {
+                1 => Component(0) * 0x010101,
+                3 => Component(0) << 16 | Component(1) << 8 | Component(2),
+                4 => DeviceCmyk.ToRgb(Component(0), Component(1), Component(2), Component(3)),
+                _ => throw new NotSupportedException("Unsupported painting color space.")
+            };
+            return space.Profile?.Convert(color) ?? color;
+        }
+        Vector2 P(int i) => Point(N(i), N(i + 1));
+        void Count(int count)
+        {
+            if (args.Count != count) throw new InvalidDataException("Invalid graphics operands.");
+        }
+        for (string op = reader.Token(); op.Length > 0; op = reader.Token())
+        {
+            Spend(100);
+            if (op == "<<")
+            {
+                if (args.Count != 1 || !args[0].StartsWith('/')) throw new InvalidDataException("Invalid marked content properties.");
+                if (args[0] == "/OC") throw new NotSupportedException("Optional content is unsupported.");
+                reader.Value(firstToken: op);
+                string next = reader.Token();
+                if (next == "BDC") markedDepth++;
+                else if (next != "DP") throw new NotSupportedException("Unsupported dictionary operand.");
+                args.Clear();
+                continue;
+            }
+            if (op == "[")
+            {
+                Count(0);
+                if (!_inText)
+                {
+                    var items = (List<object>)reader.Value(firstToken: "[");
+                    float phase = PdfDocument.ParseNumber(reader.Token());
+                    reader.Expect("d");
+                    SetDash(items, phase);
+                    continue;
+                }
+                for (string entry = reader.Token(); entry != "]"; entry = reader.Token())
+                {
+                    Spend(10);
+                    if (entry is "(" or "<") ShowText(reader.ReadString(entry));
+                    else
+                    {
+                        float shift = -PdfDocument.ParseNumber(entry) / 1000 * _style.Size * _style.HorizontalScale;
+                        _textMatrix = Matrix3x2.CreateTranslation(shift, 0) * _textMatrix;
+                    }
+                }
+                reader.Expect("TJ");
+                continue;
+            }
+            if (op is "(" or "<")
+            {
+                if (literal != null) throw new InvalidDataException("Unexpected text operand.");
+                literal = reader.ReadString(op);
+                continue;
+            }
+            if (literal != null && op is not ("Tj" or "'" or "\"")) throw new NotSupportedException($"Unsupported PDF text operator '{op}'.");
+            if (op[0] is '/' or '+' or '-' or '.' || char.IsAsciiDigit(op[0]))
+            {
+                if (args.Count >= 6) throw new InvalidDataException("Too many graphics operands.");
+                args.Add(op);
+                continue;
+            }
+            switch (op)
+            {
+                case "BMC":
+                case "BDC":
+                case "MP":
+                case "DP":
+                    Count(op is "BDC" or "DP" ? 2 : 1);
+                    if (args[0] == "/OC") throw new NotSupportedException("Optional content is unsupported.");
+                    if (op is "BDC" or "BMC") markedDepth++;
+                    break;
+                case "EMC": Count(0); if (--markedDepth < 0) throw new InvalidDataException("Unbalanced marked content."); break;
+                case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _alpha, _components)); break;
+                case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _alpha, _components) = state; break;
+                case "cm": Count(6); _transform = new Matrix3x2(N(0), N(1), N(2), N(3), N(4), N(5)) * _transform; break;
+                case "cs":
+                case "CS":
+                    Count(1);
+                    var components = PaintSpace(args[0]);
+                    if (op == "cs") { _components.Fill = components; _color = 0; }
+                    else { _components.Stroke = components; _stroke = _stroke with { Color = 0 }; }
+                    break;
+                case "g": _components.Fill = new(1); goto case "sc";
+                case "rg": _components.Fill = new(3); goto case "sc";
+                case "k": _components.Fill = new(4); goto case "sc";
+                case "scn": case "sc": _color = Color(_components.Fill); break;
+                case "G": _components.Stroke = new(1); goto case "SC";
+                case "RG": _components.Stroke = new(3); goto case "SC";
+                case "K": _components.Stroke = new(4); goto case "SC";
+                case "SCN": case "SC": _stroke = _stroke with { Color = Color(_components.Stroke) }; break;
+                case "w": Count(1); _stroke = _stroke with { Width = N(0) }; break;
+                case "J": Count(1); _stroke = _stroke with { Cap = int.Parse(args[0], CultureInfo.InvariantCulture) }; break;
+                case "j": Count(1); _stroke = _stroke with { Join = int.Parse(args[0], CultureInfo.InvariantCulture) }; break;
+                case "M": Count(1); _stroke = _stroke with { MiterLimit = N(0) }; break;
+                case "s": case "b": case "b*": LineTo(Current[0]); goto case "S";
+                case "S":
+                case "B":
+                case "B*":
+                    Count(0);
+                    var strokeClip = MakePendingClip();
+                    if (op is "B" or "B*" or "b" or "b*") Fill(op.EndsWith('*'));
+                    Stroke();
+                    if (strokeClip != null) _clip = strokeClip;
+                    break;
+                case "re":
+                    Count(4);
+                    float x = N(0), y = N(1), right = x + N(2), top = y + N(3);
+                    AddSubpath([Point(x, y), Point(right, y), Point(right, top), Point(x, top), Point(x, y)]);
+                    break;
+                case "m": Count(2); AddSubpath([P(0)]); break;
+                case "l": Count(2); LineTo(P(0)); break;
+                case "h": Count(0); LineTo(Current[0]); break;
+                case "c": Count(6); Curve(Current[^1], P(0), P(2), P(4), 0); break;
+                case "v": Count(4); Curve(Current[^1], Current[^1], P(0), P(2), 0); break;
+                case "y": Count(4); Curve(Current[^1], P(0), P(2), P(2), 0); break;
+                case "W": case "W*": Count(0); _clipRule = op == "W*"; break;
+                case "f":
+                case "F":
+                case "f*":
+                case "n":
+                    Count(0);
+                    if (op != "n") Fill(op == "f*");
+                    _clip = MakePendingClip() ?? _clip;
+                    ClearPath();
+                    break;
+                case "BT": Count(0); if (_inText) throw new InvalidDataException("Nested text object."); _inText = true; _textMatrix = _lineMatrix = Matrix3x2.Identity; break;
+                case "ET": Count(0); if (!_inText) throw new InvalidDataException("Unexpected ET."); _inText = false; break;
+                case "Tf": Count(2); _style = _style with { Font = args[0], Size = N(1) }; break;
+                case "TL": Count(1); _style = _style with { Leading = N(0) }; break;
+                case "Ts": Count(1); _style = _style with { Rise = N(0) }; break;
+                case "Tc": Count(1); _style = _style with { CharacterSpacing = N(0) }; break;
+                case "Tw": Count(1); _style = _style with { WordSpacing = N(0) }; break;
+                case "Tz": Count(1); _style = _style with { HorizontalScale = N(0) / 100 }; break;
+                case "Tr":
+                    Count(1);
+                    int mode = int.Parse(args[0], CultureInfo.InvariantCulture);
+                    if (mode is < 0 or > 3) throw new NotSupportedException("Text clipping is unsupported.");
+                    _style = _style with { Mode = mode };
+                    break;
+                case "Tm": Count(6); _textMatrix = _lineMatrix = new(N(0), N(1), N(2), N(3), N(4), N(5)); break;
+                case "Td":
+                case "TD":
+                    Count(2);
+                    if (op == "TD") _style = _style with { Leading = -N(1) };
+                    _textMatrix = _lineMatrix = Matrix3x2.CreateTranslation(N(0), N(1)) * _lineMatrix;
+                    break;
+                case "T*": Count(0); _textMatrix = _lineMatrix = Matrix3x2.CreateTranslation(0, -_style.Leading) * _lineMatrix; break;
+                case "\"":
+                case "'":
+                    Count(op == "'" ? 0 : 2);
+                    if (op != "'") _style = _style with { WordSpacing = N(0), CharacterSpacing = N(1) };
+                    _textMatrix = _lineMatrix = Matrix3x2.CreateTranslation(0, -_style.Leading) * _lineMatrix;
+                    ShowText(literal ?? throw new InvalidDataException("Missing text string."));
+                    literal = null;
+                    break;
+                case "Tj": Count(0); ShowText(literal ?? throw new InvalidDataException("Missing text string.")); literal = null; break;
+                case "sh": Count(1); Shade(args[0]); break;
+                case "gs": Count(1); SetGraphicsState(args[0]); break;
+                case "BI": Count(0); InlineImage(reader); break;
+                case "Do": Count(1); DrawObject(args[0]); break;
+                default: throw new NotSupportedException($"Unsupported PDF graphics operator '{op}'.");
+            }
+            args.Clear();
+        }
+        Count(0);
+        if (markedDepth != 0) throw new InvalidDataException("Unbalanced marked content.");
+        if (literal != null) throw new InvalidDataException("Unconsumed text operand.");
+    }
+
+    private List<Vector2> Current => _paths.Count > 0 ? _paths[^1] : throw new InvalidDataException("Missing current path.");
+
+    private void ReservePoints(int count)
+    {
+        _pathPoints += count;
+        if (_pathPoints > 250_000) throw new InvalidDataException("Path geometry exceeds the vertex limit.");
+    }
+
+    private void AddSubpath(List<Vector2> vertices)
+    {
+        ReservePoints(vertices.Count);
+        _paths.Add(vertices);
+    }
+
+    private void LineTo(Vector2 point)
+    {
+        ReservePoints(1);
+        Current.Add(point);
+    }
+
+    private void ClearPath()
+    {
+        _paths.Clear();
+        _pathPoints = 0;
+    }
+
+    private void Curve(Vector2 a, Vector2 b, Vector2 c, Vector2 d, int depth)
+    {
+        Spend(20);
+        if (depth == 12 || (Vector2.DistanceSquared(b, Vector2.Lerp(a, d, 1f / 3)) <= .0625f &&
+                            Vector2.DistanceSquared(c, Vector2.Lerp(a, d, 2f / 3)) <= .0625f))
+        {
+            LineTo(d);
+            return;
+        }
+        var ab = (a + b) / 2; var bc = (b + c) / 2; var cd = (c + d) / 2;
+        var left = (ab + bc) / 2; var right = (bc + cd) / 2; var mid = (left + right) / 2;
+        Curve(a, ab, left, mid, depth + 1);
+        Curve(mid, right, cd, d, depth + 1);
+    }
+
+    private static int Boundary(float coordinate, int limit) => (int)Math.Clamp(MathF.Ceiling(coordinate - .5f), 0, limit);
+
+    private void Fill(bool evenOdd, byte[]? coverage = null)
+    {
+        if (_paths.Count == 0) return;
+        var hits = new List<(float X, int Direction)>();
+        int first = Boundary(_paths.Min(p => p.Min(v => v.Y)), _image.Height);
+        int end = Boundary(_paths.Max(p => p.Max(v => v.Y)), _image.Height);
+        Spend((long)_pathPoints * (end - first));
+        for (int row = first; row < end; row++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            float y = row + .5f;
+            hits.Clear();
+            foreach (var path in _paths)
+            {
+                var a = path[^1];
+                foreach (var b in path)
+                {
+                    if ((a.Y <= y && b.Y > y) || (b.Y <= y && a.Y > y))
+                        hits.Add((a.X + (y - a.Y) / (b.Y - a.Y) * (b.X - a.X), b.Y > a.Y ? 1 : -1));
+                    a = b;
+                }
+            }
+            hits.Sort();
+            int winding = 0, start = 0;
+            foreach (var hit in hits)
+            {
+                int stop = Boundary(hit.X, _image.Width);
+                if (evenOdd ? (winding & 1) != 0 : winding != 0)
+                {
+                    Spend(stop - start);
+                    for (int x = start; x < stop; x++)
+                    {
+                        int i = row * _image.Width + x;
+                        if (_clip != null && _clip[i] == 0) continue;
+                        if (coverage != null) coverage[i] = 1;
+                        else Pixel(x, row, _color);
+                    }
+                }
+                winding += hit.Direction;
+                start = stop;
+            }
+        }
+    }
+
+    private byte[]? MakePendingClip()
+    {
+        if (_clipRule is not bool rule) return null;
+        _clipRule = null;
+        Spend((long)_image.Width * _image.Height);
+        var mask = new byte[_image.Width * _image.Height];
+        Fill(rule, mask);
+        return mask;
+    }
+
+    private void Shade(string name)
+    {
+        var shading = new PdfShading(document, document.Dictionary(document.Dictionary(_resources["/Shading"])[name]));
+        if (!Matrix3x2.Invert(_transform, out var inverse)) return;
+        for (int y = 0; y < _image.Height; y++)
+        {
+            Spend(_image.Width);
+            for (int x = 0; x < _image.Width; x++)
+            {
+                if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
+                var point = Vector2.Transform(new(x + .5f, y + .5f), inverse);
+                if (shading.At(point) is int color) Pixel(x, y, color);
+            }
+        }
+    }
+
+    private void SetGraphicsState(string name)
+    {
+        var state = document.Dictionary(document.Dictionary(_resources["/ExtGState"])[name]);
+        int Alpha(object value) => (int)MathF.Round(Math.Clamp(document.Number(value), 0, 1) * 255);
+        foreach (var (key, value) in state)
+        {
+            switch (key)
+            {
+                case "/Type": break;
+                case "/ca": _alpha.Fill = Alpha(value); break;
+                case "/CA": _alpha.Stroke = Alpha(value); break;
+                case "/D":
+                    var dash = document.ArrayValue(value);
+                    if (dash.Count != 2) throw new InvalidDataException("Invalid graphics state dash.");
+                    SetDash(document.ArrayValue(dash[0]), document.Number(dash[1]));
+                    break;
+                case "/LW": _stroke = _stroke with { Width = document.Number(value) }; break;
+                case "/ML": _stroke = _stroke with { MiterLimit = document.Number(value) }; break;
+                case "/LC": _stroke = _stroke with { Cap = checked((int)document.Number(value)) }; break;
+                case "/LJ": _stroke = _stroke with { Join = checked((int)document.Number(value)) }; break;
+                case "/BM" when document.Resolve(value) is "/Normal" or "/Compatible": break;
+                case "/SMask" when Equals(document.Resolve(value), "/None"): break;
+                case "/AIS" when Equals(document.Resolve(value), "false"): break;
+                case "/TK" when Equals(document.Resolve(value), "true"): break;
+                default: throw new NotSupportedException($"Unsupported graphics state parameter {key}.");
+            }
+        }
+    }
+
+    private void Pixel(int x, int y, int color, int maskAlpha = 255)
+    {
+        int i = (y * _image.Width + x) * 3;
+        int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
+        for (int channel = 0; channel < 3; channel++)
+        {
+            byte source = (byte)(color >> (16 - channel * 8));
+            byte previous = _image.Buffer[i + channel];
+            _image.Buffer[i + channel] = (byte)((source * alpha + previous * (255 - alpha) + 127) / 255);
+        }
+    }
+
+    private void SetDash(List<object> items, float phase)
+    {
+        var pattern = items.Select(document.Number).ToArray();
+        if (pattern.Length > 256 || phase < 0 || pattern.Any(x => x < 0) || pattern.Length > 0 && pattern.All(x => x == 0))
+            throw new InvalidDataException("Invalid PDF dash pattern.");
+        if ((pattern.Length & 1) != 0) pattern = [.. pattern, .. pattern];
+        _stroke = _stroke with { Dash = pattern, Phase = phase };
+    }
+
+    private IEnumerable<List<Vector2>> DashedPaths(List<Vector2> path, float[] pattern, Matrix3x2 inverse)
+    {
+        if (path.Count < 2) return [];
+        var pieces = new List<List<Vector2>>();
+        double phase = _stroke.Phase % pattern.Sum(x => (double)x);
+        int index = 0;
+        while (phase > 0 && phase >= pattern[index]) { phase -= pattern[index]; index = (index + 1) % pattern.Length; }
+        double remaining = pattern[index] - phase;
+        List<Vector2>? piece = null;
+        for (int i = 1; i < path.Count; i++)
+        {
+            var delta = path[i] - path[i - 1];
+            double length = Vector2.TransformNormal(delta, inverse).Length();
+            if (!double.IsFinite(length)) throw new InvalidDataException("Invalid dashed segment length.");
+            double position = 0;
+            while (position < length)
+            {
+                Spend(1000);
+                double end = Math.Min(length, position + remaining);
+                if (remaining > 0 && end == position) throw new InvalidDataException("Dash length below drawing precision.");
+                if ((index & 1) == 0)
+                {
+                    if (piece == null)
+                    {
+                        piece = [Vector2.Lerp(path[i - 1], path[i], (float)(position / length))];
+                        pieces.Add(piece);
+                    }
+                    piece.Add(end == length ? path[i] : Vector2.Lerp(path[i - 1], path[i], (float)(end / length)));
+                }
+                remaining -= end - position;
+                position = end;
+                if (remaining <= 0)
+                {
+                    index = (index + 1) % pattern.Length;
+                    remaining = pattern[index];
+                    if ((index & 1) != 0 && remaining > 0) piece = null;
+                }
+            }
+        }
+        return pieces;
+    }
+
+    private void Stroke()
+    {
+        if (_stroke.Width < 0 || _stroke.MiterLimit < 1 || _stroke.Cap is < 0 or > 2 || _stroke.Join is < 0 or > 2)
+            throw new InvalidDataException("Invalid line style.");
+        var outlines = _paths.ToArray();
+        ClearPath();
+        // A zero-width hairline occupies one device pixel even under a scaled CTM.
+        Matrix3x2 matrix = _stroke.Width == 0 ? Matrix3x2.Identity : _transform;
+        if (!Matrix3x2.Invert(matrix, out var inverse)) return;
+        float radius = _stroke.Width == 0 ? .5f : _stroke.Width / 2;
+
+        void Polygon(params Vector2[] points)
+        {
+            Spend(points.Length);
+            double area = 0;
+            for (int i = 0; i < points.Length; i++)
+            {
+                Vector2 a = points[i], b = points[(i + 1) % points.Length];
+                area += (double)a.X * b.Y - (double)a.Y * b.X;
+            }
+            if (area < 0) Array.Reverse(points);
+            AddSubpath(points.Select(p => Vector2.Transform(p, matrix)).ToList());
+        }
+
+        void Disk(Vector2 center)
+        {
+            float deviceRadius = radius * (new Vector2(matrix.M11, matrix.M12).Length() + new Vector2(matrix.M21, matrix.M22).Length());
+            int steps = (int)Math.Clamp(MathF.Ceiling(MathF.PI * MathF.Sqrt(deviceRadius * 2)), 12, 512);
+            var vertices = new Vector2[steps];
+            for (int i = 0; i < steps; i++)
+            {
+                var (sine, cosine) = MathF.SinCos(2 * MathF.PI * i / steps);
+                vertices[i] = center + radius * new Vector2(cosine, sine);
+            }
+            Polygon(vertices);
+        }
+
+        IEnumerable<List<Vector2>> strokes = outlines;
+        if (_stroke.Dash is { Length: > 0 } pattern)
+        {
+            if (!Matrix3x2.Invert(_transform, out var userSpace)) return;
+            strokes = outlines.SelectMany(path => DashedPaths(path, pattern, userSpace));
+        }
+        foreach (var path in strokes)
+        {
+            if (path.Count < 2) continue;
+            var points = new List<Vector2>(path.Count);
+            foreach (var device in path)
+            {
+                var p = Vector2.Transform(device, inverse);
+                if (points.Count == 0 || p != points[^1]) points.Add(p);
+            }
+            if (points.Count == 1)
+            {
+                if (_stroke.Cap == 1) Disk(points[0]);
+                continue;
+            }
+            bool closed = points[0] == points[^1];
+            int segments = points.Count - 1;
+            var normals = new Vector2[segments];
+            for (int i = 0; i < segments; i++)
+            {
+                var a = points[i];
+                var b = points[i + 1];
+                var dir = Vector2.Normalize(b - a);
+                var n = radius * new Vector2(-dir.Y, dir.X);
+                normals[i] = n;
+                if (!closed && _stroke.Cap == 2)
+                {
+                    if (i == 0) a -= radius * dir;
+                    if (i == segments - 1) b += radius * dir;
+                }
+                Polygon(a + n, b + n, b - n, a - n);
+            }
+            if (!closed && _stroke.Cap == 1) { Disk(points[0]); Disk(points[^1]); }
+            for (int i = closed ? 0 : 1; i < segments; i++)
+            {
+                var p = points[i];
+                var before = normals[(i + segments - 1) % segments];
+                var after = normals[i];
+                if (before == after) continue;
+                if (_stroke.Join == 1) { Disk(p); continue; }
+                if (before.X * after.Y - before.Y * after.X > 0) { before = -before; after = -after; }
+                var mid = (before + after) / 2;
+                float squared = mid.LengthSquared();
+                if (_stroke.Join == 0 && squared > 0 && radius / MathF.Sqrt(squared) <= _stroke.MiterLimit)
+                    Polygon(p, p + before, p + mid * (radius * radius / squared), p + after);
+                else Polygon(p, p + before, p + after);
+            }
+        }
+        int fillColor = _color;
+        int fillAlpha = _alpha.Fill;
+        _alpha.Fill = _alpha.Stroke;
+        _color = _stroke.Color;
+        Fill(false);
+        _alpha.Fill = fillAlpha;
+        _color = fillColor;
+        ClearPath();
+    }
+
+    private void ShowText(string text)
+    {
+        if (!_inText || _style.Font is not string name) throw new InvalidDataException("Missing PDF text state.");
+        if (_paths.Count > 0) throw new NotSupportedException("Text inside an unfinished vector path is unsupported.");
+        var fontObject = document.Dictionary(_resources["/Font"])[name];
+        if (!_fonts.TryGetValue(fontObject, out var font))
+        {
+            font = new PdfFont(document, document.Dictionary(fontObject), value => ReadStream(value).Bytes);
+            _fonts.Add(fontObject, font);
+        }
+        if (font.TwoByte && (text.Length & 1) != 0) throw new InvalidDataException("Incomplete Identity-H character code.");
+        for (int i = 0; i < text.Length; i++)
+        {
+            Spend(50);
+            int code = font.TwoByte ? (text[i] << 8) | text[++i] : text[i];
+            float scale = _style.Size / font.Outlines.UnitsPerEm;
+            var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale, scale) * Matrix3x2.CreateTranslation(0, _style.Rise) * _textMatrix * _transform;
+            Vector2 Map(Vector2 p) => Vector2.Transform(p, matrix);
+            if (_style.Mode != 3) font.Outlines.Draw(font.Glyph(code), p => { Spend(1); AddSubpath([Map(p)]); }, p => { Spend(1); LineTo(Map(p)); }, (control, end) =>
+            {
+                var a = Current[^1]; var b = Map(control); var d = Map(end);
+                Curve(a, Vector2.Lerp(a, b, 2f / 3), Vector2.Lerp(d, b, 2f / 3), d, 0);
+            });
+            if (_style.Mode is 0 or 2) Fill(false);
+            if (_style.Mode is 1 or 2) Stroke();
+            ClearPath();
+            float advance = font.Width(code) / 1000 * _style.Size + _style.CharacterSpacing;
+            if (!font.TwoByte && code == 32) advance += _style.WordSpacing;
+            _textMatrix = Matrix3x2.CreateTranslation(advance * _style.HorizontalScale, 0) * _textMatrix;
+        }
+    }
+
+    private void DrawAnnotation(Dictionary<string, object> annotation, Matrix3x2 pageTransform)
+    {
+        int flags = annotation.TryGetValue("/F", out var f) ? checked((int)document.Number(f)) : 0;
+        if ((flags & (2 | 32)) != 0 || Equals(annotation.GetValueOrDefault("/Subtype"), "/Popup")) return;
+        PdfDocument.Reject(annotation, "/OC");
+        if ((flags & (8 | 16)) != 0) throw new NotSupportedException("Fixed zoom or rotation annotations are unsupported.");
+        if (!annotation.TryGetValue("/AP", out var appearance))
+        {
+            if (Equals(annotation.GetValueOrDefault("/Subtype"), "/Link"))
+            {
+                if (annotation.TryGetValue("/BS", out var style))
+                {
+                    var borderStyle = document.Dictionary(style);
+                    if (borderStyle.TryGetValue("/W", out var width) && document.Number(width) == 0) return;
+                }
+                else if (annotation.TryGetValue("/Border", out var border) && document.ArrayValue(border) is { Count: >= 3 } values && document.Number(values[2]) == 0) return;
+            }
+            throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
+        }
+        object normal = document.Dictionary(appearance)["/N"];
+        var dictionary = document.Dictionary(normal);
+        if (!Equals(dictionary.GetValueOrDefault("/Subtype"), "/Form"))
+        {
+            if (!annotation.TryGetValue("/AS", out var state) || !dictionary.TryGetValue((string)document.Resolve(state), out var selected))
+                throw new NotSupportedException("Missing selected annotation appearance.");
+            normal = selected;
+        }
+        var (header, bytes) = ReadStream(normal);
+        if (!Equals(header.GetValueOrDefault("/Subtype"), "/Form")) throw new InvalidDataException("Invalid appearance stream.");
+        var (a, b) = Box(header["/BBox"]);
+        var matrix = FormMatrix(header);
+        Vector2[] corners = [Vector2.Transform(a,matrix),Vector2.Transform(b,matrix),
+            Vector2.Transform(new(a.X,b.Y),matrix),Vector2.Transform(new(b.X,a.Y),matrix)];
+        Vector2 min = new(corners.Min(p => p.X), corners.Min(p => p.Y)), max = new(corners.Max(p => p.X), corners.Max(p => p.Y));
+        var (lower, upper) = Box(annotation["/Rect"]);
+        if (max.X == min.X || max.Y == min.Y || lower.X == upper.X || lower.Y == upper.Y) return;
+        ClearPath();
+        _clip = null;
+        _color = 0;
+        _alpha = (255, 255);
+        _components = (new(1), new(1));
+        _style = new(null, 0, 0, 0, 0, 1, 0);
+        _stroke = new(0, 1, 0, 0, 10);
+        _transform = Matrix3x2.CreateTranslation(-min) * Matrix3x2.CreateScale((upper - lower) / (max - min)) *
+            Matrix3x2.CreateTranslation(lower) * pageTransform;
+        DrawForm(header, bytes);
+    }
+
+    private Matrix3x2 FormMatrix(Dictionary<string, object> header)
+    {
+        if (!header.TryGetValue("/Matrix", out var matrix)) return Matrix3x2.Identity;
+        var m = document.ArrayValue(matrix);
+        if (m.Count != 6) throw new InvalidDataException("Invalid form matrix.");
+        return new Matrix3x2(document.Number(m[0]), document.Number(m[1]), document.Number(m[2]),
+            document.Number(m[3]), document.Number(m[4]), document.Number(m[5]));
+    }
+
+    private void DrawForm(Dictionary<string, object> header, byte[] contents)
+    {
+        PdfDocument.Reject(header, "/Group", "/OC", "/Ref");
+        if (++_formDepth > 32) throw new InvalidDataException("Form nesting limit exceeded.");
+        if (_inText || _paths.Count > 0 || _clipRule != null) throw new NotSupportedException("Form inside an unfinished drawing operation.");
+        var saved = (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components);
+        _stateFloor = _states.Count;
+        if (header.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
+        if (_resources.TryGetValue("/ColorSpace", out var spaces))
+            PdfDocument.Reject(document.Dictionary(spaces), "/DefaultGray", "/DefaultRGB", "/DefaultCMYK");
+        _transform = FormMatrix(header) * _transform;
+        var (min, max) = Box(header["/BBox"]);
+        AddSubpath([Point(min.X, min.Y), Point(max.X, min.Y), Point(max.X, max.Y), Point(min.X, max.Y)]);
+        _clipRule = false;
+        _clip = MakePendingClip();
+        ClearPath();
+        Execute(new PdfReader(contents, document.Budget));
+        if (_inText || _states.Count != _stateFloor || _clipRule != null) throw new InvalidDataException("Unbalanced form graphics state.");
+        ClearPath();
+        (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components) = saved;
+        _formDepth--;
+    }
+
+    private PdfPaintSpace PaintSpace(string name)
+    {
+        object value = ResolveColorSpace(name);
+        if (value is List<object> { Count: 2 } list && Equals(list[0], "/ICCBased"))
+        {
+            int channels = PdfSampledImage.ChannelCount(document, list);
+            if (!_profiles.TryGetValue(list[1], out var profile))
+            {
+                if (_profiles.Count >= 256) throw new InvalidDataException("Page ICC profile limit exceeded.");
+                profile = PdfRgbProfile.Load(document, list[1], channels, v => ReadStream(v).Bytes);
+                _profiles.Add(list[1], profile);
+            }
+            return new(channels, profile);
+        }
+        return value switch
+        {
+            "/DeviceGray" => new(1),
+            "/DeviceRGB" => new(3),
+            "/DeviceCMYK" => new(4),
+            _ => throw new NotSupportedException("Unsupported painting color space.")
+        };
+    }
+
+    private object ResolveColorSpace(object value)
+    {
+        object space = document.Resolve(value);
+        if (space is string name && name is not ("/DeviceGray" or "/DeviceRGB" or "/DeviceCMYK" or "/Pattern")
+            && _resources.TryGetValue("/ColorSpace", out var spaces) && document.Dictionary(spaces).TryGetValue(name, out var named))
+            return document.Resolve(named);
+        return space;
+    }
+
+    private void InlineImage(PdfReader reader)
+    {
+        var header = new Dictionary<string, object> { ["/Subtype"] = "/Image" };
+        for (string key = reader.Token(); key != "ID"; key = reader.Token())
+        {
+            if (!key.StartsWith('/') || header.Count > 32) throw new InvalidDataException("Invalid inline image dictionary.");
+            object value = reader.Value();
+            key = key switch
+            {
+                "/W" => "/Width",
+                "/H" => "/Height",
+                "/BPC" => "/BitsPerComponent",
+                "/CS" => "/ColorSpace",
+                "/D" => "/Decode",
+                "/IM" => "/ImageMask",
+                "/I" => "/Interpolate",
+                "/F" => "/Filter",
+                "/DP" => "/DecodeParms",
+                _ => key
+            };
+            if (key == "/ColorSpace")
+                value = ResolveColorSpace(value switch { "/G" => "/DeviceGray", "/RGB" => "/DeviceRGB", "/CMYK" => "/DeviceCMYK", _ => value });
+            if (key == "/Filter")
+                value = value is List<object> chain ? chain.Select(ExpandFilter).ToList() : ExpandFilter(value);
+            header.Add(key, value);
+        }
+        int Number(string key) => int.Parse((string)header[key], CultureInfo.InvariantCulture);
+        int? length;
+        string? outerFilter = null;
+        if (header.TryGetValue("/Length", out var explicitLength)) length = int.Parse((string)explicitLength, CultureInfo.InvariantCulture);
+        else if (header.TryGetValue("/Filter", out var filter))
+        {
+            length = null;
+            outerFilter = (string)(filter is List<object> chain && chain.Count > 0 ? chain[0] : filter);
+        }
+        else
+        {
+            bool stencil = Equals(header.GetValueOrDefault("/ImageMask"), "true");
+            int channels = stencil ? 1 : PdfSampledImage.ChannelCount(document, header["/ColorSpace"]);
+            int bits = stencil ? 1 : Number("/BitsPerComponent");
+            int width = Number("/Width"), height = Number("/Height");
+            if (width < 1 || height < 1 || bits is not (1 or 2 or 4 or 8 or 16)) throw new InvalidDataException("Invalid inline image shape.");
+            length = checked((int)((((long)width * channels * bits + 7) / 8) * height));
+        }
+        var raw = reader.InlineSamples(length, outerFilter);
+        var decoded = PdfStreamFilters.Decode(document, header, raw, cancellation, ref _streamBudget);
+        DrawImage(header, decoded);
+    }
+
+    private static object ExpandFilter(object value) => value switch
+    {
+        "/Fl" => "/FlateDecode",
+        "/AHx" => "/ASCIIHexDecode",
+        "/A85" => "/ASCII85Decode",
+        "/RL" => "/RunLengthDecode",
+        "/DCT" => "/DCTDecode",
+        "/LZW" => "/LZWDecode",
+        "/CCF" => "/CCITTFaxDecode",
+        _ => value
+    };
+
+    private void DrawObject(string name)
+    {
+        var objects = document.Dictionary(_resources["/XObject"]);
+        var (header, samples) = ReadStream(objects[name]);
+        if (Equals(header["/Subtype"], "/Form")) { DrawForm(header, samples); return; }
+        if (!Equals(header["/Subtype"], "/Image")) throw new NotSupportedException("Unsupported XObject subtype.");
+        DrawImage(header, samples);
+    }
+
+    private void DrawImage(Dictionary<string, object> header, byte[] samples)
+    {
+        var image = new PdfSampledImage(document, header, samples, v => ReadStream(v).Bytes);
+        PdfSampledImage? mask = null;
+        bool soft = header.TryGetValue("/SMask", out var maskRef) && !Equals(maskRef, "/None");
+        if (soft || header.TryGetValue("/Mask", out maskRef) && document.Resolve(maskRef) is not List<object>)
+        {
+            var (maskHeader, maskBytes) = ReadStream(maskRef!);
+            PdfDocument.Reject(maskHeader, "/SMask", "/Mask");
+            mask = new PdfSampledImage(document, maskHeader, maskBytes, v => ReadStream(v).Bytes);
+            if (!Equals(maskHeader["/Subtype"], "/Image") || mask.Channels != 1 || mask.Stencil == soft)
+                throw new InvalidDataException("Invalid PDF image mask.");
+        }
+        if (!Matrix3x2.Invert(_transform, out var inverse)) return;
+        Vector2[] corners = [Point(0, 0), Point(1, 0), Point(0, 1), Point(1, 1)];
+        int left = Boundary(corners.Min(p => p.X), _image.Width), right = Boundary(corners.Max(p => p.X), _image.Width);
+        int top = Boundary(corners.Min(p => p.Y), _image.Height), bottom = Boundary(corners.Max(p => p.Y), _image.Height);
+        Spend((long)(right - left) * (bottom - top));
+        for (int y = top; y < bottom; y++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            for (int x = left; x < right; x++)
+            {
+                if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
+                var uv = Vector2.Transform(new(x + .5f, y + .5f), inverse);
+                if (uv.X < 0 || uv.Y < 0 || uv.X >= 1 || uv.Y >= 1) continue;
+                int color = image.Color(uv.X, uv.Y, out bool transparent);
+                if (transparent && !soft) continue;
+                int opacity = 255;
+                if (mask != null)
+                {
+                    int level = mask.Color(uv.X, uv.Y, out bool unpainted);
+                    if (!soft && unpainted) continue;
+                    if (soft) opacity = level & 255;
+                }
+                Pixel(x, y, image.Stencil ? _color : color, opacity);
+            }
+        }
+    }
+}

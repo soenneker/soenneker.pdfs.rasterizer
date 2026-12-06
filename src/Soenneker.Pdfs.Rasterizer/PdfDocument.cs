@@ -1,0 +1,270 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal sealed class PdfDocument
+{
+    private readonly byte[] _data;
+    private readonly HashSet<int> _indexed = new();
+    private int _xrefEntries;
+    private long _xrefBudget = 64 * 1024 * 1024;
+    private readonly Dictionary<PdfReference, int> _offsets = new();
+    private readonly Dictionary<PdfReference, (byte[] Bytes, int Offset, int End)> _compressed = new();
+    private readonly List<Dictionary<string, object>> _pages = new();
+    internal int Count => _pages.Count;
+
+    internal PdfRasterizerLimits Limits { get; }
+    internal PdfParseBudget Budget { get; private set; }
+
+    // The indexes and page tree are read-only after construction. Each render
+    // has its own cancellation token and parsing allowance, including concurrent renders.
+    internal PdfDocument ForRender(CancellationToken cancellation)
+    {
+        var view = (PdfDocument)MemberwiseClone();
+        view.Budget = new PdfParseBudget(Limits.MaxParsedValues, cancellation);
+        return view;
+    }
+
+    internal PdfDocument(byte[] data, PdfRasterizerLimits limits, CancellationToken cancellation)
+    {
+        _data = data;
+        Limits = limits;
+        Budget = new(limits.MaxParsedValues, cancellation);
+        _xrefBudget = Math.Min(_xrefBudget, limits.MaxDecodedBytes);
+        cancellation.ThrowIfCancellationRequested();
+        if (!data.AsSpan().StartsWith("%PDF-"u8)) throw new InvalidDataException("Expected a PDF header.");
+        int start = data.AsSpan().LastIndexOf("startxref"u8);
+        if (start < 0) throw new InvalidDataException("Missing startxref.");
+        var reader = new PdfReader(data, Budget, start);
+        reader.Expect("startxref");
+        int offset = reader.Integer();
+        var revisions = new HashSet<int>();
+        var groups = new Dictionary<int, Dictionary<int, int>>();
+        object? root = null;
+        while (true)
+        {
+            if ((uint)offset >= data.Length || !revisions.Add(offset) || revisions.Count > 128)
+                throw new InvalidDataException("Invalid or cyclic PDF revision chain.");
+            reader = new PdfReader(data, Budget, offset);
+            var trailer = reader.Token() == "xref" ? ReadClassicTable(reader, groups, revisions) : ReadCrossReferenceStream(offset, groups);
+            Reject(trailer, "/Encrypt");
+            root ??= trailer.GetValueOrDefault("/Root");
+            if (!trailer.TryGetValue("/Prev", out var previous)) break;
+            offset = Integer(previous);
+        }
+        LoadCompressedObjects(groups);
+        var catalog = Dictionary(root ?? throw new InvalidDataException("PDF has no catalog."));
+        Reject(catalog, "/OCProperties");
+        Visit(catalog["/Pages"], new(), new(), 0);
+        Budget = new(limits.MaxParsedValues, default);
+    }
+
+    private Dictionary<string, object> ReadClassicTable(PdfReader reader, Dictionary<int, Dictionary<int, int>> groups, HashSet<int> revisions)
+    {
+        var records = new List<(int Number, int Generation, int Offset)>();
+        string token;
+        while ((token = reader.Token()) != "trailer")
+        {
+            int first = Integer(token);
+            int count = reader.Integer();
+            CountEntries(count);
+            for (int i = 0; i < count; i++)
+            {
+                int address = reader.Integer();
+                int generation = reader.Integer();
+                string kind = reader.Token();
+                int number = checked(first + i);
+                if (number < 0 || kind != "f" && (kind != "n" || (uint)address >= _data.Length))
+                    throw new InvalidDataException("Invalid xref entry.");
+                records.Add((number, generation, kind == "f" ? -1 : address));
+            }
+        }
+        var trailer = (Dictionary<string, object>)reader.Value();
+        Reject(trailer, "/Encrypt");
+        if (trailer.TryGetValue("/XRefStm", out var stream))
+        {
+            int offset = Integer(stream);
+            if ((uint)offset >= _data.Length || !revisions.Add(offset)) throw new InvalidDataException("Invalid supplemental xref offset.");
+            // Supplemental entries override the table in the same revision. Newer revisions still take precedence.
+            ReadCrossReferenceStream(offset, groups);
+        }
+        foreach (var record in records)
+        {
+            if (_indexed.Add(record.Number) && record.Offset >= 0)
+                _offsets.Add(new(record.Number, record.Generation), record.Offset);
+        }
+        return trailer;
+    }
+
+    private Dictionary<string, object> ReadCrossReferenceStream(int offset, Dictionary<int, Dictionary<int, int>> groups)
+    {
+        var reader = new PdfReader(_data, Budget, offset);
+        reader.Integer();
+        reader.Integer();
+        reader.Expect("obj");
+        var header = (Dictionary<string, object>)reader.Value();
+        if (!Equals(header["/Type"], "/XRef")) throw new InvalidDataException("Expected xref table or stream.");
+        Reject(header, "/Encrypt", "/XRefStm", "/F");
+        var raw = reader.Stream(Integer(header["/Length"]));
+        var bytes = PdfStreamFilters.Decode(this, header, raw, Budget.Cancellation, ref _xrefBudget);
+        var widths = (List<object>)header["/W"];
+        if (widths.Count != 3) throw new InvalidDataException("Invalid xref stream widths.");
+        int[] w = [Integer(widths[0]), Integer(widths[1]), Integer(widths[2])];
+        int size = Integer(header["/Size"]);
+        if (size > 250_000 || Array.Exists(w, n => n > 8)) throw new InvalidDataException("Cross-reference stream exceeds limits.");
+        var ranges = header.TryGetValue("/Index", out var rangesValue) ? (List<object>)rangesValue : ["0", header["/Size"]];
+        if (ranges.Count % 2 != 0) throw new InvalidDataException("Invalid xref stream ranges.");
+        int position = 0, previousEnd = 0;
+        for (int range = 0; range < ranges.Count; range += 2)
+        {
+            int first = Integer(ranges[range]), count = Integer(ranges[range + 1]);
+            int end = checked(first + count);
+            if (first < previousEnd || end > size) throw new InvalidDataException("Invalid xref stream range.");
+            previousEnd = end;
+            CountEntries(count);
+            for (int number = first; number < end; number++)
+            {
+                int type = w[0] == 0 ? 1 : Field(w[0]);
+                int value = Field(w[1]), extra = Field(w[2]);
+                if (!_indexed.Add(number)) continue;
+                if (type == 1)
+                {
+                    if ((uint)value >= _data.Length) throw new InvalidDataException("Invalid xref offset.");
+                    _offsets.Add(new(number, extra), value);
+                }
+                else if (type == 2)
+                {
+                    if (!groups.TryGetValue(value, out var items)) groups.Add(value, items = new());
+                    items.Add(extra, number);
+                }
+                else if (type != 0) throw new NotSupportedException("Unsupported xref entry type.");
+            }
+        }
+        if (position != bytes.Length) throw new InvalidDataException("Unexpected xref stream length.");
+        return header;
+
+        int Field(int width)
+        {
+            int value = 0;
+            for (int i = 0; i < width; i++) value = checked(value * 256 + bytes[position++]);
+            return value;
+        }
+    }
+
+    private void CountEntries(int count)
+    {
+        _xrefEntries = checked(_xrefEntries + count);
+        if (_xrefEntries > 250_000) throw new InvalidDataException("PDF cross-reference tables exceed the object limit.");
+    }
+
+    private void LoadCompressedObjects(Dictionary<int, Dictionary<int, int>> groups)
+    {
+        foreach (var (group, items) in groups)
+        {
+            var (info, contents) = ReadStream(new PdfReference(group, 0), Budget.Cancellation, ref _xrefBudget);
+            if (!Equals(info["/Type"], "/ObjStm")) throw new InvalidDataException("Expected an object stream.");
+            int count = Integer(info["/N"]), first = Integer(info["/First"]);
+            if (count > 250_000 || first > contents.Length) throw new InvalidDataException("Invalid object stream dimensions.");
+            var ids = new PdfReader(contents, Budget, 0, first);
+            int previousOffset = -1;
+            int? previousNumber = null;
+            for (int i = 0; i < count; i++)
+            {
+                int number = ids.Integer(), address = checked(first + ids.Integer());
+                if (address >= contents.Length || address <= previousOffset) throw new InvalidDataException("Invalid compressed object offset.");
+                if (previousNumber.HasValue) _compressed.Add(new(previousNumber.Value, 0), (contents, previousOffset, address));
+                previousNumber = null;
+                previousOffset = address;
+                if (!items.Remove(i, out int expected)) continue;
+                if (expected != number) throw new InvalidDataException("Compressed object number mismatch.");
+                previousNumber = number;
+            }
+            if (previousNumber.HasValue) _compressed.Add(new(previousNumber.Value, 0), (contents, previousOffset, contents.Length));
+            if (items.Count != 0) throw new InvalidDataException("Missing compressed objects.");
+        }
+
+    }
+
+    private static int Integer(object value) => int.Parse((string)value, NumberStyles.None, CultureInfo.InvariantCulture);
+
+    private PdfReader Open(PdfReference reference)
+    {
+        if (!_offsets.TryGetValue(reference, out int offset)) throw new InvalidDataException("Missing PDF object.");
+        var reader = new PdfReader(_data, Budget, offset);
+        if (reader.Integer() != reference.Number || reader.Integer() != reference.Generation) throw new InvalidDataException("Invalid object header.");
+        reader.Expect("obj");
+        return reader;
+    }
+
+    internal object Resolve(object value)
+    {
+        if (value is not PdfReference reference) return value;
+        if (_compressed.TryGetValue(reference, out var entry)) return new PdfReader(entry.Bytes, Budget, entry.Offset).Value();
+        return Open(reference).Value();
+    }
+    internal Dictionary<string, object> Dictionary(object value) => (Dictionary<string, object>)Resolve(value);
+    internal List<object> ArrayValue(object value) => (List<object>)Resolve(value);
+    internal float Number(object value) => ParseNumber((string)Resolve(value));
+
+    internal static float ParseNumber(string token)
+    {
+        float number = float.Parse(token, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture);
+        if (!float.IsFinite(number)) throw new InvalidDataException("Expected a finite PDF number.");
+        return number;
+    }
+
+    private void Visit(object node, Dictionary<string, object> inherited, HashSet<PdfReference> visited, int depth)
+    {
+        if (visited.Count >= 25_000 || depth > 64 || node is not PdfReference reference || !visited.Add(reference))
+            throw new InvalidDataException("Invalid PDF page tree.");
+        var page = Dictionary(node);
+        foreach (var pair in inherited) page.TryAdd(pair.Key, pair.Value);
+        if (Equals(page["/Type"], "/Page"))
+        {
+            if (_pages.Count >= Limits.MaxPages) throw new InvalidDataException("PDF page count limit exceeded.");
+            _pages.Add(page);
+            return;
+        }
+        if (!Equals(page["/Type"], "/Pages")) throw new InvalidDataException("Unknown page tree node.");
+        var defaults = new Dictionary<string, object>();
+        foreach (string key in new[] { "/MediaBox", "/CropBox", "/Resources", "/Rotate" })
+            if (page.TryGetValue(key, out var value)) defaults.Add(key, value);
+        foreach (object child in ArrayValue(page["/Kids"])) Visit(child, defaults, visited, depth + 1);
+    }
+
+    internal Dictionary<string, object> Page(int index) => _pages[index];
+
+    internal static void Reject(Dictionary<string, object> dict, params string[] keys)
+    {
+        foreach (string key in keys)
+            if (dict.ContainsKey(key)) throw new NotSupportedException($"Unsupported PDF feature {key}.");
+    }
+
+    internal (Dictionary<string, object> Header, byte[] Bytes) ReadStream(object value, CancellationToken cancellation, ref long remaining, Func<object, object>? resolveColorSpace = null)
+    {
+        var reader = Open((PdfReference)value);
+        var header = (Dictionary<string, object>)reader.Value();
+        Reject(header, "/F");
+        if (resolveColorSpace != null && header.TryGetValue("/ColorSpace", out var space)) header["/ColorSpace"] = resolveColorSpace(space);
+        int length = int.Parse((string)Resolve(header["/Length"]), CultureInfo.InvariantCulture);
+        var raw = reader.Stream(length);
+        return (header, PdfStreamFilters.Decode(this, header, raw, cancellation, ref remaining));
+    }
+
+    internal static void CopyBounded(Stream input, MemoryStream output, CancellationToken cancellation = default, long limit = 64 * 1024 * 1024)
+    {
+        byte[] buffer = new byte[81920];
+        int count;
+        cancellation.ThrowIfCancellationRequested();
+        while ((count = input.Read(buffer)) > 0)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (output.Length + count > Math.Min(limit, 64 * 1024 * 1024)) throw new InvalidDataException("PDF input or decoded content exceeds the byte limit.");
+            output.Write(buffer, 0, count);
+        }
+    }
+}

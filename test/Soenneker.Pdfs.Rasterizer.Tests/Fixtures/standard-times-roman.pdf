@@ -1,0 +1,33 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 96 64]  >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 98  >>
+stream
+/Span << /MCID 0 >> BDC BT /F 12 Tf 1 0 0 1 3 39 Tm (Invoice 123) Tj 14 TL (Total: $4.50) ' ET EMC
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000144 00000 n 
+0000000245 00000 n 
+0000000394 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R  >>
+startxref
+493
+%%EOF

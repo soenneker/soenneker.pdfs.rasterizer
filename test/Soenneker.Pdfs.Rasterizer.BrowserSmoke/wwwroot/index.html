@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><base href="/"><title>Rasterizer browser verification</title></head>
+<body><main id="app"></main>
+<script>
+window.reportResult = result => fetch("/result", { method: "POST", body: String(result) });
+window.addEventListener("error", event => reportResult(event.message));
+window.addEventListener("unhandledrejection", event => reportResult(event.reason));
+</script>
+<script src="_framework/blazor.webassembly.js"></script></body></html>

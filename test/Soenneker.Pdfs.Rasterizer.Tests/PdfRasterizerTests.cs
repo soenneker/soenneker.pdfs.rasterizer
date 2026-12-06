@@ -1,0 +1,127 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+
+namespace Soenneker.Pdfs.Rasterizer.Tests;
+
+public sealed class PdfRasterizerTests
+{
+    private static string Fixtures => Path.Combine(AppContext.BaseDirectory, "Fixtures");
+
+    public static IEnumerable<string> References() => Directory.GetFiles(Fixtures, "*.ppm.gz").Select(path => Path.GetFileName(path)!);
+
+    [Test, MethodDataSource(nameof(References))]
+    public void MatchesPoppler(string reference) => ReferenceRaster.Verify(Fixtures, reference);
+
+    [Test, Arguments("invalid-state"), Arguments("invalid-incremental-cycle"), Arguments("invalid-jpeg-truncated"), Arguments("invalid-q-depth"), Arguments("invalid-content-length"), Arguments("invalid-form-cycle"), Arguments("oversized-page"), Arguments("invalid-image"), Arguments("cyclic-tree")]
+    public void RejectsInvalidInput(string name)
+    {
+        using var file = File.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
+        try { new PdfRasterizer(file).RenderPage(); }
+        catch (InvalidDataException) { return; }
+        throw new Exception("Expected invalid PDF to fail.");
+    }
+
+    [Test]
+    public void CancellationDoesNotAffectSubsequentRenders()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "color-overlap.pdf"));
+        var pdf = new PdfRasterizer(input);
+        try { pdf.RenderPage(cancellationToken: new System.Threading.CancellationToken(true)); }
+        catch (OperationCanceledException) { if (pdf.RenderPage().Width == 96) return; }
+        throw new Exception("Expected cancellation and a successful retry.");
+    }
+
+    [Test, Arguments("unsupported-shading", "sh"), Arguments("unsupported-type1", "unembedded"), Arguments("unsupported-transparency", "/BM")]
+    public void RejectsUnsupportedOperator(string name, string message)
+    {
+        using var file = File.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
+        try { new PdfRasterizer(file).RenderPage(); }
+        catch (NotSupportedException e) when (e.Message.Contains(message, StringComparison.Ordinal)) { return; }
+        throw new Exception("Expected an unsupported shading error.");
+    }
+
+    [Test]
+    public void SupportsRepeatedAndConcurrentPageSelection()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "nested-pages.pdf"));
+        var pdf = new PdfRasterizer(input);
+        if (pdf.PageCount != 2 || !input.CanRead) throw new Exception("Page count or stream ownership incorrect.");
+        input.Close();
+        System.Threading.Tasks.Parallel.For(0, 32, i =>
+        {
+            var page = pdf.RenderPage(i % 2);
+            if (page.Width != (i % 2 == 0 ? 64 : 96)) throw new Exception("Page selection failed.");
+        });
+    }
+
+    [Test, Arguments(-1, 72), Arguments(1, 72), Arguments(0, 0)]
+    public void ValidatesPageAndResolution(int page, int dpi)
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "blank.pdf"));
+        var pdf = new PdfRasterizer(input);
+        try { pdf.RenderPage(page, dpi); }
+        catch (ArgumentOutOfRangeException) { return; }
+        throw new Exception("Expected invalid rendering argument.");
+    }
+
+    [Test]
+    public void AntialiasPreservesSizeAndAddsEdgeCoverage()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "triangle.pdf"));
+        var pdf = new PdfRasterizer(input);
+        var nearest = pdf.RenderPage();
+        var smooth = pdf.RenderAntialiasedPage(samplesPerAxis: 4);
+        if (nearest.Width != smooth.Width || nearest.Height != smooth.Height ||
+            !smooth.Pixels.Span.ContainsAnyExcept((byte)0, (byte)255) ||
+            nearest.Pixels.Span.ContainsAnyExcept((byte)0, (byte)255))
+            throw new Exception("Invalid antialiased edge coverage.");
+    }
+
+    [Test]
+    public void PngPayloadMatchesRaster()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));
+        var page = new PdfRasterizer(input).RenderPage();
+        using var png = new MemoryStream();
+        page.WritePng(png);
+        var bytes = png.ToArray();
+        if (!bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) throw new Exception("PNG signature.");
+        int offset = 8;
+        foreach (string chunk in new[] { "IHDR", "IDAT", "IEND" })
+        {
+            int length = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset));
+            var type = Encoding.ASCII.GetString(bytes, offset + 4, 4);
+            if (type != chunk) throw new Exception("PNG chunk order.");
+            uint crc = uint.MaxValue;
+            foreach (byte b in bytes.AsSpan(offset + 4, length + 4))
+            {
+                crc ^= b;
+                for (int j = 0; j < 8; j++) crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0u : 0xedb88320u);
+            }
+            if (~crc != BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(offset + 8 + length))) throw new Exception("PNG checksum.");
+            if (type == "IHDR" && (BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset + 8)) != page.Width ||
+                BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset + 12)) != page.Height)) throw new Exception("PNG dimensions.");
+            if (type == "IDAT")
+            {
+                using var compressed = new MemoryStream(bytes, offset + 8, length);
+                using var z = new ZLibStream(compressed, CompressionMode.Decompress);
+                var row = new byte[page.Width * 3];
+                for (int y = 0; y < page.Height; y++)
+                {
+                    if (z.ReadByte() != 0) throw new Exception("Unexpected PNG scanline filter.");
+                    z.ReadExactly(row);
+                    if (!page.Pixels.Span.Slice(y * row.Length, row.Length).SequenceEqual(row)) throw new Exception("PNG pixels.");
+                }
+                if (z.ReadByte() != -1) throw new Exception("Trailing image data.");
+            }
+            offset += 12 + length;
+        }
+        if (offset != bytes.Length) throw new Exception("Trailing PNG data.");
+    }
+}

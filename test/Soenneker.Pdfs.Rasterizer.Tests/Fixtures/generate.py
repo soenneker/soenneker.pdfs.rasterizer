@@ -1,0 +1,434 @@
+"""Regenerate the corpus with pdftoppm, Pillow, ReportLab, pikepdf, and PyMuPDF."""
+from pathlib import Path
+import base64
+import gzip
+import io
+from PIL import Image
+import subprocess
+import tempfile
+import zlib
+
+import pymupdf
+import pikepdf
+import reportlab
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen.canvas import Canvas
+
+ROOT = Path(__file__).resolve().parent
+
+
+def stream(data, header="", compressed=False):
+    if isinstance(data, str):
+        data = data.encode("ascii")
+    if compressed:
+        data = zlib.compress(data)
+        header += " /Filter /FlateDecode"
+    return f"<< /Length {len(data)} {header} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def write(name, objects, *, trailer=""):
+    pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        if isinstance(obj, str):
+            obj = obj.encode("ascii")
+        pdf.extend(f"{i} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode())
+    for pos in offsets:
+        pdf.extend(f"{pos:010} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R {trailer} >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    (ROOT / (name+".pdf")).write_bytes(pdf)
+
+
+def single(name, ops, *, extra="", inherited="", contents="4 0 R", objects=(), compressed=False):
+    write(name, ["<< /Type /Catalog /Pages 2 0 R >>",
+                 f"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 96 64] {inherited} >>",
+                 f"<< /Type /Page /Parent 2 0 R /Contents {contents} {extra} >>",
+                 stream(ops, compressed=compressed), *objects])
+
+
+def customer_upload_fixtures():
+    samples = bytes([0x1b, 0xe4])
+    palette = bytes.fromhex("002040 e0a040 008040 e00040")
+    attributes = "/Type /XObject /Subtype /Image /Width 4 /Height 2 /BitsPerComponent 2"
+    paint = "q 64 0 0 32 16 16 cm /Im Do Q"
+    resources = "/Resources << /XObject << /Im 5 0 R >> >>"
+    single("indexed-string", paint, extra=resources, objects=[stream(samples,
+           attributes+" /ColorSpace [/Indexed /DeviceRGB 3 <"+palette.hex()+">]")])
+    single("indexed-stream", paint, extra=resources, objects=[stream(samples,
+           attributes+" /ColorSpace [/Indexed /DeviceRGB 3 6 0 R]"),stream(palette,compressed=True)])
+    resource = "/Resources << /ColorSpace << /BrandRGB /DeviceRGB >> >>"
+    single("named-rgb", "/BrandRGB cs 1 0 0 scn 0 0 32 64 re f q /DeviceGray cs 0.5 sc 32 0 32 64 re f Q 0 0 1 sc 64 0 32 64 re f",extra=resource)
+    # The sample data contains a whitespace-delimited EI sequence; it is image data.
+    single("inline-raw-rgb", b"q 64 0 0 32 16 16 cm BI /W 2 /H 1 /BPC 8 /CS /RGB ID\n EI xy\nEI Q")
+    single("inline-gray-stencil",b"q 1 0 0 rg 64 0 0 32 16 16 cm BI /W 4 /H 2 /IM true ID\n\x90\x60\nEI Q")
+
+    encoded = base64.a85encode(zlib.compress(bytes.fromhex("ff00000080ff"))) + b"~>"
+    single("inline-filter-chain", b"q 64 0 0 32 16 16 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F [/A85 /Fl] ID\n"
+           + encoded + b"\nEI Q")
+
+    ink = Image.new("CMYK",(4,2))
+    ink.putdata([(255,0,0,0),(0,255,0,80),(0,0,255,64),(0,0,0,128)]*2)
+    hdr = "/Type /XObject /Subtype /Image /Width 4 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceCMYK"
+    single("device-cmyk-raw",paint,extra=resources,objects=[stream(ink.tobytes(),hdr)])
+    jpeg=io.BytesIO()
+    ink.save(jpeg,format="JPEG",quality=95)
+    single("device-cmyk-jpeg",paint,extra=resources,objects=[stream(jpeg.getvalue(),hdr+" /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]")])
+
+    # A classic table gives a conflicting free entry for the compressed page.
+    # The supplemental xref stream in this revision takes precedence.
+    objects = ["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+               None,stream("1 0 0 rg 8 8 80 48 re f")]
+    page = b"3 0 << /Type /Page /Parent 2 0 R /MediaBox [0 0 96 64] /Contents 4 0 R >>"
+    objects.append(stream(page,"/Type /ObjStm /N 1 /First 4"))
+    objects.append(stream(bytes([2,5,0]),"/Type /XRef /Size 7 /W [1 1 1] /Index [3 1]"))
+    data=bytearray(b"%PDF-1.5\n")
+    offsets=[0]
+    for number,obj in enumerate(objects,1):
+        offsets.append(len(data) if obj is not None else 0)
+        if obj is not None:
+            data.extend(f"{number} 0 obj\n".encode()+(obj.encode() if isinstance(obj,str) else obj)+b"\nendobj\n")
+    start=len(data)
+    data.extend(b"xref\n0 7\n0000000000 65535 f \n")
+    for address in offsets[1:]:
+        data.extend(f"{address:010} 00000 {'n' if address else 'f'} \n".encode())
+    data.extend(f"trailer\n<< /Root 1 0 R /Size 7 /XRefStm {offsets[6]} >>\nstartxref\n{start}\n%%EOF\n".encode())
+    (ROOT/"hybrid-xref.pdf").write_bytes(data)
+
+
+def legacy_truetype_fixture():
+    from fontTools.ttLib import TTFont as SfntFont
+    with pikepdf.open(ROOT / "reportlab-invoice.pdf") as doc:
+        font = doc.pages[0].Resources.Font["/F2+0"].FontDescriptor.FontFile2
+        face = SfntFont(io.BytesIO(font.read_bytes()), recalcTimestamp=False)
+        face.sfntVersion = "true"
+        data = io.BytesIO()
+        face.save(data)
+        font.write(data.getvalue())
+        font.Length1 = len(data.getvalue())
+        doc.save(ROOT / "reportlab-legacy-truetype.pdf", deterministic_id=True)
+
+
+def photographic_fixtures():
+    for name, mode, progressive, sampling, restart in [
+            ("gray", "L", False, 0, 0), ("gray-progressive", "L", True, 0, 0),
+            ("rgb", "RGB", False, 0, 0), ("rgb-progressive", "RGB", True, 0, 0),
+            ("420", "RGB", False, 2, 0), ("422-progressive", "RGB", True, 1, 0),
+            ("restart", "RGB", False, 2, 2)]:
+        width, height = 39, 27
+        image = Image.new(mode, (width, height))
+        for y in range(height):
+            for x in range(width):
+                gray = (7*x + 11*y + x*y) % 256
+                image.putpixel((x,y), gray if mode == "L" else ((x*6)%256, (y*9)%256, (x*2+y*4)%256))
+        encoded = io.BytesIO()
+        image.save(encoded, format="JPEG", quality=86, progressive=progressive,
+                   subsampling=sampling, restart_marker_blocks=restart)
+        space = "DeviceGray" if mode == "L" else "DeviceRGB"
+        hdr = f"/Type /XObject /Subtype /Image /Width {width} /Height {height} /BitsPerComponent 8 /ColorSpace /{space}"
+        samples = encoded.getvalue()
+        single("jpeg-"+name, "q 78 0 0 54 8 4 cm /Photo Do Q",
+               extra="/Resources << /XObject << /Photo 5 0 R >> >>",
+               objects=[stream(samples,hdr+" /Filter /DCTDecode")])
+        if name == "gray":
+            single("invalid-jpeg-truncated", "q 78 0 0 54 8 4 cm /Photo Do Q",
+                   extra="/Resources << /XObject << /Photo 5 0 R >> >>",
+                   objects=[stream(samples[:-12],hdr+" /Filter /DCTDecode")])
+
+
+def fixtures():
+    bars = "0 0 1 rg 8 8 20 16 re f 1 0 0 rg 28 18 20 30 re f"
+    customer_upload_fixtures()
+    photographic_fixtures()
+    single("stroke-dash-odd", "4 w [8 4 2] 3 d 4 16 m 40 16 l 40 48 l 88 48 l S")
+    single("stroke-dash-closed", "2 j 4 w [6 2] 2 d 12 12 68 36 re S")
+    single("stroke-dash-reset", "q [0 8] 0 d 1 J 4 w 8 16 m 88 16 l S Q [] 0 d 4 w 8 42 m 88 42 l S")
+    single("color-overlap", bars)
+    single("grayscale", "0 g 0 0 16 64 re f 0.5 g 16 0 24 64 re f 0.75 g 40 0 32 64 re f")
+    single("blank", "")
+    single("flate-stream", bars, compressed=True)
+    single("negative-rectangle", "0.5 g 72 32 -46 -18 re f")
+    single("evenodd-hole", "4 4 88 56 re 16 16 64 32 re f*")
+    single("nonzero-hole", "4 4 88 56 re 16 48 64 -32 re f")
+    single("nonzero-solid", "4 4 88 56 re 16 16 64 32 re f")
+    single("translated-state", "q 1 0 0 1 8 10 cm 1 0 0 rg 0 0 20 12 re f Q 0 0 8 10 re f")
+    single("nested-scale", "q 2 0 0 2 4 6 cm q 1 0 0 1 8 6 cm 0 1 0 rg 0 0 20 12 re f Q 0 0 4 4 re f Q")
+    single("off-page", "0 0 1 rg -32 -10 64 32 re f 1 0 0 rg 70 50 80 50 re f")
+    single("crop-offset", bars, inherited="/CropBox [8 4 84 48]")
+    for rotation in (90, 180, 270):
+        single(f"rotate-{rotation}", bars, inherited=f"/Rotate {rotation}")
+    single("split-stream", "0 0 1 rg q 1 0 0 1", contents="[4 0 R 5 0 R]", objects=[stream("12 8 cm 0 0 20 30 re f Q")])
+    for cap in (0,1,2):
+        single(f"stroke-cap-{cap}", f"{cap} J 8 w 0 0 1 RG 12 20 m 80 44 l S")
+    for join in (0,1,2):
+        single(f"stroke-join-{join}", f"{join} j 8 w 0 G 10 12 m 50 52 l 84 20 l S")
+    single("stroke-fill", "0 1 0 rg 0 0 1 RG 4 w 8 8 64 36 re B")
+    single("stroke-scale", "q 2 0 0 1 4 4 cm 4 w 4 4 32 32 re S Q")
+    single("clip-restore", "q 10 10 50 40 re W n 1 0 0 rg 0 0 96 64 re f Q 0 0 16 16 re f")
+    single("clip-evenodd", "4 4 88 56 re 16 16 64 32 re W* n 0 0 1 rg 0 0 96 64 re f")
+    single("form-matrix", "q 1 0 0 1 12 8 cm /Stamp Do Q 0 0 8 8 re f",
+           extra="/Resources << /XObject << /Stamp 5 0 R >> >>",
+           objects=[stream("0 0 1 rg -16 -16 64 64 re f","/Type /XObject /Subtype /Form /BBox [0 0 20 32] /Matrix [2 0 0 1 0 0]")])
+    single("ascii85-flate", "", contents="5 0 R", objects=[
+        stream(base64.a85encode(zlib.compress(bars.encode()))+b"~>", "/Filter [/ASCII85Decode /FlateDecode]")])
+    for predictor in (2,10,11,12,13,14,15):
+        rows = [[20,60,90],[80,110,150],[10,200,244]]
+        encoded = bytearray()
+        for y,row in enumerate(rows):
+            f = (y+1) if predictor == 15 else 1 if predictor == 2 else predictor-10
+            if predictor != 2:
+                encoded.append(f)
+            for x,v in enumerate(row):
+                a = row[x-1] if x else 0
+                b = rows[y-1][x] if y else 0
+                c = rows[y-1][x-1] if x and y else 0
+                p = a+b-c
+                paeth = min((a,b,c), key=lambda n:abs(p-n))
+                encoded.append((v-[0,a,b,(a+b)//2,paeth][f])%256)
+        single(f"predictor-{predictor}", "q 30 0 0 30 8 8 cm /Im Do Q",
+               extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(encoded, "/Type /XObject /Subtype /Image /Width 3 /Height 3 /ColorSpace /DeviceGray " +
+                               f"/BitsPerComponent 8 /DecodeParms << /Predictor {predictor} /Columns 3 >>", True)])
+    single("invalid-form-cycle", "/Loop Do", extra="/Resources << /XObject << /Loop 5 0 R >> >>",
+           objects=[stream("/Loop Do","/Type /XObject /Subtype /Form /BBox [0 0 20 32]")])
+    single("triangle", "6 8 m 88 12 l 25 56 l h f")
+    single("bezier", "4 8 m 16 78 72 72 92 8 c h f")
+    single("bezier-shorthand", "6 8 m 32 62 48 28 v 72 4 90 52 y 90 8 l h f")
+    for name, space, samples, compressed in [
+            ("rgb-image", "DeviceRGB", bytes.fromhex("ff0000 00ff00 0000ff 000000"), False),
+            ("gray-image", "DeviceGray", bytes([0,96,160,255]), True)]:
+        single(name, "q 24 0 0 24 16 16 cm /Im Do Q", extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(samples, f"/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /{space}", compressed)])
+    write("nested-pages", ["<< /Type /Catalog /Pages 2 0 R >>",
+          "<< /Type /Pages /Kids [5 0 R 3 0 R] /Count 2 /MediaBox [0 0 96 64] >>",
+          "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>", stream(bars),
+          "<< /Type /Pages /Parent 2 0 R /Kids [6 0 R] /Count 1 /Rotate 90 >>",
+          "<< /Type /Page /Parent 5 0 R /Contents 7 0 R >>", stream("4 4 16 16 re f")])
+    for font_name in ("Helvetica","Helvetica-Bold","Helvetica-Oblique","Helvetica-BoldOblique",
+                      "Times-Roman","Times-Bold","Times-Italic","Times-BoldItalic",
+                      "Courier","Courier-Bold","Courier-Oblique","Courier-BoldOblique"):
+        single("standard-"+font_name.lower(), "/Span << /MCID 0 >> BDC BT /F 12 Tf 1 0 0 1 3 39 Tm (Invoice 123) Tj 14 TL (Total: $4.50) ' ET EMC",
+               extra="/Resources << /Font << /F 5 0 R >> >>",
+               objects=[f"<< /Type /Font /Subtype /Type1 /BaseFont /{font_name} /Encoding /WinAnsiEncoding >>"])
+    single("standard-differences","BT /F 15 Tf 1 0 0 1 6 32 Tm (AB) Tj ET",
+           extra="/Resources << /Font << /F 5 0 R >> >>",
+           objects=["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /Euro /eacute] >> >>"])
+    single("unsupported-type1", "BT /F 12 Tf 1 0 0 1 5 20 Tm (Hello) Tj ET",
+           extra="/Resources << /Font << /F 5 0 R >> >>",
+           objects=["<< /Type /Font /Subtype /Type1 /BaseFont /ArbitraryMissingFont >>"])
+    single("alpha-fill", "/G gs 0 0 10 10 re f",
+           extra="/Resources << /ExtGState << /G << /Type /ExtGState /ca 0.5 >> >> >>")
+    single("unsupported-transparency", "/G gs 0 0 10 10 re f",
+           extra="/Resources << /ExtGState << /G << /Type /ExtGState /BM /Hue >> >> >>")
+    resources = "/Resources << /XObject << /Im 5 0 R >> >>"
+    paint = "0 1 0 rg 0 0 96 64 re f 1 0 0 rg q 64 0 0 32 12 12 cm /Im Do Q"
+    for depth in (1,2,4,16):
+        values = [(0,1,(1 << depth)-1), ((1 << depth)-1,0,1)]
+        samples = bytearray()
+        for row in values:
+            bits = "".join(format(n, "0%db" % depth) for n in row)
+            samples.extend(int(bits.ljust((len(bits)+7)//8*8,"0"),2).to_bytes((len(bits)+7)//8,"big"))
+        hdr = f"/Type /XObject /Subtype /Image /Width 3 /Height 2 /BitsPerComponent {depth} /ColorSpace /DeviceGray /Decode [1 0]"
+        single(f"packed-gray-{depth}",paint,extra=resources,objects=[stream(samples,hdr)])
+        for predictor in (2,15):
+            delta=bytearray()
+            stride=len(samples)//2
+            for y,row in enumerate(values):
+                if predictor == 2:
+                    residual=[(n-(row[i-1] if i else 0))% (1<<depth) for i,n in enumerate(row)]
+                    packed="".join(format(n,"0%db" % depth) for n in residual)
+                    delta.extend(int(packed.ljust(stride*8,"0"),2).to_bytes(stride,"big"))
+                else:
+                    delta.append(2)
+                    for i in range(stride):
+                        delta.append((samples[y*stride+i]-(samples[i] if y else 0))%256)
+            params=f"/DecodeParms << /Predictor {predictor} /Columns 3 /BitsPerComponent {depth} >>"
+            single(f"packed-predictor-{predictor}-{depth}",paint,extra=resources,objects=[stream(delta,hdr+" "+params,True)])
+    stencil = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ImageMask true"
+    single("stencil",paint,extra=resources,objects=[stream(bytes([64,128]),stencil)])
+    image = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceRGB"
+    rgb = bytes.fromhex("ff0000 0000ff 000000 ff0000")
+    single("key-mask",paint,extra=resources,objects=[stream(rgb,image+" /Mask [255 255 0 0 0 0]")])
+    single("explicit-mask",paint,extra=resources,objects=[stream(rgb,image+" /Mask 6 0 R"),stream(bytes([64,128]),stencil)])
+    single("soft-mask",paint,extra=resources,objects=[stream(rgb,image+" /SMask 6 0 R"),
+          stream(bytes([255,64,128,0]),"/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray")])
+    single("alpha-state", "q /G gs 0 0 1 rg 4 4 60 30 re f 1 0 0 RG 4 w 10 10 24 16 re S Q 4 4 10 10 re f",
+           extra="/Resources << /ExtGState << /G << /BM /Normal /ca 0.25 /CA 0.75 >> >> >>")
+    base = (ROOT / "color-overlap.pdf").read_bytes()
+    previous = int(base.split(b"startxref")[-1].split()[0])
+    change = b"4 0 obj\n"+stream("0 1 0 rg 4 4 64 48 re f")+b"\nendobj\n"
+    tail = f"xref\n4 1\n{len(base):010} 00000 n \ntrailer\n<< /Root 1 0 R /Size 5 /Prev {previous} >>\nstartxref\n{len(base)+len(change)}\n%%EOF\n".encode()
+    (ROOT / "incremental-content.pdf").write_bytes(base+change+tail)
+    (ROOT / "invalid-incremental-cycle.pdf").write_bytes(base+change+tail.replace(f"/Prev {previous}".encode(),f"/Prev {len(base)+len(change)}".encode()))
+    single("annot-appearance", "q 1 0 0 rg 0 0 96 48 re f Q", extra="/Annots [5 0 R]",
+           objects=["<< /Type /Annot /Subtype /Square /Rect [12 12 60 36] /F 4 /AP << /N 6 0 R >> >>",
+                    stream("0 0 1 rg 4 4 24 12 re f", "/Type /XObject /Subtype /Form /BBox [4 4 36 20] /Matrix [0 1 -1 0 32 0]")])
+    single("annot-state",bars,extra="/Annots [5 0 R 7 0 R]",
+           objects=["<< /Type /Annot /Subtype /Stamp /F 4 /Rect [10 8 74 40] /AS /On /AP << /N << /On 6 0 R >> >> >>",
+                    stream("0 1 0 rg 0 0 16 16 re f", "/Type /XObject /Subtype /Form /BBox [0 0 16 16]"),
+                    "<< /Type /Annot /Subtype /Text /Rect [0 0 90 60] /F 2 >>"])
+    single("invisible-link",bars,extra="/Annots [5 0 R]",objects=[
+           "<< /Type /Annot /Subtype /Link /Rect [4 8 84 48] /Border [0 0 0] >>"])
+    single("asciihex-content","",contents="5 0 R",objects=[stream(bars.encode().hex().encode()+b">", "/Filter /ASCIIHexDecode")])
+    single("runlength-content","",contents="5 0 R",objects=[stream(bytes([len(bars)-1])+bars.encode()+bytes([248,32,128]),"/Filter /RunLengthDecode")])
+    # Literal codes exercise all dictionary-width transitions; Poppler checks both EarlyChange conventions.
+    for early in (0,1):
+        raw = bars.encode()+b" "*3900
+        codes = [(256,9)]
+        width,next_code = 9,258
+        for n,byte in enumerate(raw):
+            codes.append((byte,width))
+            if n and next_code < 4096:
+                next_code+=1
+                if width < 12 and next_code+early == 1 << width: width+=1
+        codes.append((257,width))
+        bits="".join(format(code,"0%db" % length) for code,length in codes)
+        packed=int(bits.ljust((len(bits)+7)//8*8,"0"),2).to_bytes((len(bits)+7)//8,"big")
+        single(f"lzw-width-{early}","",contents="5 0 R",objects=[
+            stream(packed,f"/Filter /LZWDecode /DecodeParms << /EarlyChange {early} >>")])
+    # Clear, a literal space, the not-yet-entered dictionary code, another reference, EOD.
+    codes=[256,32,258,258,257]
+    bits="".join(format(n,"09b") for n in codes)
+    packed=int(bits.ljust(48,"0"),2).to_bytes(6,"big")
+    single("lzw-dictionary",bars,contents="[4 0 R 5 0 R]",objects=[stream(packed,"/Filter /LZWDecode")])
+    for name,compression,k in [("group4","group4",-1),("group3","group3",0),("mixed","group3",2)]:
+        fax = Image.new("1",(91,47),1)
+        for y in range(47):
+            for x in range(91):
+                if ((x//7+y//9)%3==0 or (x*3+y*11)%37==1): fax.putpixel((x,y),0)
+        encoded=io.BytesIO()
+        fax.save(encoded,format="TIFF",compression=compression,tiffinfo={292:1} if name=="mixed" else {})
+        encoded.seek(0)
+        with Image.open(encoded) as tif:
+            offset=tif.tag_v2[273][0]
+            length=tif.tag_v2[279][0]
+        fax_data=encoded.getvalue()[offset:offset+length]
+        params=f"/Columns 91 /Rows 47 /K {k} /BlackIs1 true"
+        single("fax-"+name,"q 91 0 0 47 2 8 cm /Im Do Q",extra=resources,objects=[
+            stream(fax_data,"/Type /XObject /Subtype /Image /Width 91 /Height 47 /ColorSpace /DeviceGray /BitsPerComponent 1 "+
+                   f"/Filter /CCITTFaxDecode /DecodeParms << {params} >>")])
+    single("invalid-q-depth", "q "*257)
+    single("invalid-content-length", "", contents="5 0 R", objects=[b"<< /Length 99999 >>\nstream\nq\nendstream"])
+    single("unsupported-shading", "/S sh",extra="/Resources << /Shading << /S << /ShadingType 1 >> >> >>")
+    fn = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >>"
+    fn2 = "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 1 0] /N 2 >>"
+    stitching = f"<< /FunctionType 3 /Domain [0 1] /Functions [{fn} {fn2}] /Bounds [.5] /Encode [0 1 0 1] >>"
+    for name,kind,coords,function in [("linear",2,"8 32 88 32",fn),("radial",3,"48 32 0 48 32 28",fn),("stitched",2,"8 32 88 32",stitching)]:
+        single("gradient-"+name,"/S sh",extra=f"/Resources << /Shading << /S << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] /Function {function} >> >> >>")
+    single("invalid-state", "Q")
+    single("oversized-page", "", extra="/MediaBox [0 0 100000 100000]")
+    single("invalid-image", "q 24 0 0 24 16 16 cm /Im Do Q", extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(b"abc", "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceRGB")])
+    write("cyclic-tree", ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [2 0 R] /Count 1 >>"])
+    font = Path(reportlab.__file__).parent / "fonts" / "Vera.ttf"
+    pdfmetrics.registerFont(TTFont("Vera", str(font)))
+    for name, compress in [("reportlab-invoice",0), ("reportlab-statement",1)]:
+        from reportlab import rl_config
+        rl_config.useA85 = bool(compress)
+        canvas = Canvas(str(ROOT / (name+".pdf")), pagesize=(240,120), invariant=True, pageCompression=compress)
+        canvas.setFillColorRGB(0,0.2,0.4)
+        canvas.rect(0,88,240,32,fill=1,stroke=0)
+        canvas.setFillColorRGB(1,1,1)
+        canvas.setFont("Vera",18)
+        canvas.drawString(10,96,"Invoice" if not compress else "Statement")
+        canvas.setFillColorRGB(0,0,0)
+        canvas.setFont("Vera",12)
+        canvas.drawString(10,62,"Order 0173")
+        canvas.drawString(10,30,"Total: $1,234.56")
+        canvas.save()
+
+    with pymupdf.open() as document:
+        page = document.new_page(width=240,height=120)
+        page.insert_text((12,30),"Résumé 0173",fontname="Vera",fontfile=str(font),fontsize=18)
+        page.insert_text((12,80),"Total: €2,345.60",fontname="Vera",fontfile=str(font),fontsize=14)
+        document.save(str(ROOT / "mupdf-unicode.pdf"),deflate=True,no_new_id=True)
+
+    legacy_truetype_fixture()
+    for source in ('nested-pages','reportlab-invoice','rgb-image'):
+        with pikepdf.Pdf.open(ROOT / (source+'.pdf')) as pdf:
+            pdf.save(ROOT / (source+'-objstm.pdf'), object_stream_mode=pikepdf.ObjectStreamMode.generate, deterministic_id=True)
+
+
+def standard_font_reference(pdf, destination):
+    # Pin Poppler's fallback face across operating systems. The PDF under test still
+    # has no embedded font. Widths come independently from the standard AFM metrics.
+    from reportlab.pdfbase import _fontdata
+    import pikepdf as q
+    with q.open(pdf) as doc:
+        font = doc.pages[0].Resources.Font.F
+        name = str(font.BaseFont)[1:]
+        family = "Sans" if name.startswith("Helvetica") else "Mono" if name.startswith("Courier") else "Serif"
+        style = ("Bold" if "Bold" in name else "") + ("Italic" if "Italic" in name or "Oblique" in name else "")
+        font_path = ROOT.parents[2] / "src" / "Soenneker.Pdfs.Rasterizer" / "Fonts" / f"Liberation{family}-{style or 'Regular'}.ttf"
+        raw = font_path.read_bytes()
+        descriptor = q.Dictionary(Type=q.Name.FontDescriptor, FontName=font.BaseFont, Flags=32, FontBBox=[-600,-400,2100,1200],
+                                  ItalicAngle=0, Ascent=1000,Descent=-300, CapHeight=700, StemV=80, FontFile2=doc.make_stream(raw))
+        descriptor.FontFile2.Length1=len(raw)
+        font.FontDescriptor=doc.make_indirect(descriptor)
+        font.Subtype=q.Name.TrueType
+        encoding=list(_fontdata.encodings["WinAnsiEncoding"])
+        if isinstance(font.Encoding,q.Dictionary):
+            for item in font.Encoding.Differences:
+                if isinstance(item,int): idx=item
+                else:
+                    encoding[idx]=str(item)[1:]
+                    idx+=1
+        widths=_fontdata.widthsByFontGlyph[name]
+        font.FirstChar=0
+        font.LastChar=255
+        font.Widths=[widths.get(g,0) for g in encoding]
+        doc.save(destination)
+
+
+def references(pattern="*.pdf"):
+    with tempfile.TemporaryDirectory() as temporary:
+        for pdf in sorted(ROOT.glob(pattern)):
+            if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
+                continue
+            reference_pdf = pdf
+            if pdf.stem.startswith("device-cmyk-"):
+                # Device previews use the same unprofiled convention as Pillow. Pin that
+                # conversion for the oracle instead of relying on Poppler's local print profile.
+                reference_pdf = Path(temporary)/(pdf.stem+".pdf")
+                with pikepdf.open(pdf) as doc:
+                    obj = doc.pages[0].Resources.XObject.Im
+                    if pdf.stem.endswith("-jpeg"):
+                        ink = Image.open(io.BytesIO(obj.read_raw_bytes()))
+                        del obj.Decode
+                    else:
+                        ink = Image.frombytes("CMYK",(int(obj.Width),int(obj.Height)),obj.read_bytes())
+                    obj.write(ink.convert("RGB").tobytes())
+                    obj.ColorSpace = pikepdf.Name.DeviceRGB
+                    doc.save(reference_pdf)
+            if pdf.stem == "packed-predictor-2-16":
+                # Poppler 26.11 decodes 16-bit TIFF horizontally predicted data incorrectly.
+                # Verify equivalence with MuPDF before using the unfiltered twin for Poppler.
+                reference_pdf = ROOT / "packed-gray-16.pdf"
+                with pymupdf.open(pdf) as filtered, pymupdf.open(reference_pdf) as plain:
+                    assert filtered[0].get_pixmap().samples == plain[0].get_pixmap().samples
+            if pdf.stem.startswith("standard-"):
+                reference_pdf = Path(temporary) / (pdf.stem+".pdf")
+                standard_font_reference(pdf,reference_pdf)
+            for dpi in (72,144):
+                prefix = Path(temporary) / f"{pdf.stem}-{dpi}"
+                scale = 9 if pdf.stem == "chrome-photo-record" else 4
+                subprocess.run(["pdftoppm", "-r", str(dpi*scale), "-cropbox", "-aa", "no", "-aaVector", "no",
+                                str(reference_pdf), str(prefix)], check=True)
+                for ppm in sorted(prefix.parent.glob(prefix.name+"-*.ppm")):
+                    # Sample pixel centers to compare the same unantialiased coverage convention.
+                    with Image.open(ppm) as large:
+                        width, height = (large.width+scale-1)//scale, (large.height+scale-1)//scale
+                        # Map by the requested DPI. Stretching the rounded page dimensions can
+                        # shift a fractional-position photograph by an entire source pixel.
+                        pixels = large.transform((width,height), Image.Transform.AFFINE,
+                            (scale,0,0,0,scale,0),Image.Resampling.NEAREST,fillcolor="white").tobytes()
+                    header = f"P6\n{width} {height}\n255\n".encode("ascii")
+                    (ROOT / (ppm.name+".gz")).write_bytes(gzip.compress(header+pixels, mtime=0))
+
+
+if __name__ == "__main__":
+    fixtures()
+    references()
