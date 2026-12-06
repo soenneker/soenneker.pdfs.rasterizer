@@ -23,6 +23,7 @@ internal static class Jbig2Decoder
         int pageFlags = 0, association = 0;
         var patterns = new Dictionary<uint,Jbig2Patterns>();
         var intermediates = new Dictionary<uint,(byte[] Pixels,int Width,int Height,int X,int Y,int Op)>();
+        var dictionaries = new Dictionary<uint,Jbig2Symbol[]>();
         long dictionaryBytes = 0;
         if (!globals.IsEmpty) Parse(globals,true);
         Parse(stream,false);
@@ -42,14 +43,29 @@ internal static class Jbig2Decoder
                 previous = number;
                 int type = header[4] & 63;
                 int refs = header[5] >> 5;
-                if (refs > 1) throw new NotSupportedException("JBIG2 multiple segment references.");
-                int refSize = number <= 256 ? 1 : number <= 65536 ? 2 : 4;
-                uint reference = refs == 0 ? 0 : refSize switch
+                int offset = 6;
+                if (refs == 7)
                 {
-                    1 => header[6], 2 => BinaryPrimitives.ReadUInt16BigEndian(header[6..]), _ => BinaryPrimitives.ReadUInt32BigEndian(header[6..])
-                };
-                if (refs > 0 && reference >= number) throw new InvalidDataException("Invalid forward JBIG2 reference.");
-                int offset = 6 + refs * refSize;
+                    refs = (int)(BinaryPrimitives.ReadUInt32BigEndian(header[5..]) & 0x1fffffff);
+                    if (refs > 65536) throw new InvalidDataException("Too many JBIG2 segment references.");
+                    offset = 9 + (refs + 8) / 8;
+                }
+                else if (refs is 5 or 6) throw new InvalidDataException("Invalid JBIG2 reference count.");
+                int refSize = number <= 256 ? 1 : number <= 65536 ? 2 : 4;
+                uint reference = 0;
+                List<Jbig2Symbol>? symbols = type is 0 or 4 or 6 or 7 ? [] : null;
+                for (int i=0; i<refs; i++,offset+=refSize)
+                {
+                    reference = refSize switch { 1=>header[offset], 2=>BinaryPrimitives.ReadUInt16BigEndian(header[offset..]),
+                        _=>BinaryPrimitives.ReadUInt32BigEndian(header[offset..]) };
+                    if (reference >= number) throw new InvalidDataException("Invalid forward JBIG2 reference.");
+                    if (symbols == null) continue;
+                    if (!dictionaries.TryGetValue(reference,out var imported)) throw new NotSupportedException("Expected JBIG2 symbol dictionary reference.");
+                    if (symbols.Count + imported.Length > 65536 || (symbols.Count+imported.Length)*8L > budget-length-dictionaryBytes)
+                        throw new InvalidDataException("Too many imported JBIG2 symbols.");
+                    symbols.AddRange(imported);
+                }
+                if (symbols == null && refs > 1) throw new InvalidDataException("Unexpected JBIG2 references.");
                 int associationLength = (header[4] & 64) == 0 ? 1 : 4;
                 int pageNumber = associationLength == 1 ? header[offset] : Integer(header[offset..]);
                 int size = Integer(header[(offset + associationLength)..]);
@@ -58,6 +74,16 @@ internal static class Jbig2Decoder
                 var bytes = segment.Span;
                 pos += size;
                 if (type == 51 && size == 0 && pos == input.Length) break;
+                if (type == 0)
+                {
+                    if ((global ? pageNumber != 0 : initialized && pageNumber != 0 && pageNumber != association) || ended)
+                        throw new InvalidDataException("Invalid JBIG2 dictionary association.");
+                    var exported = Jbig2SymbolDictionary.Decode(segment,symbols!,ref remainingPixels,budget-length-dictionaryBytes,out long retained,cancellation);
+                    dictionaryBytes += retained;
+                    if (dictionaryBytes > budget - length) throw new InvalidDataException("JBIG2 dictionaries exceed budget.");
+                    dictionaries.Add(number,exported);
+                    continue;
+                }
                 if (type == 16)
                 {
                     if (refs != 0 || (global ? pageNumber != 0 : pageNumber != 0 && initialized && pageNumber != association) || ended)
@@ -69,7 +95,7 @@ internal static class Jbig2Decoder
                     continue;
                 }
                 if (global) throw new NotSupportedException("Unsupported JBIG2 global segment.");
-                if (refs != 0 && type is not (20 or 22 or 23 or 40 or 42 or 43)) throw new NotSupportedException("Unsupported JBIG2 segment reference.");
+                if (refs != 0 && type is not (4 or 6 or 7 or 20 or 22 or 23 or 40 or 42 or 43)) throw new NotSupportedException("Unsupported JBIG2 segment reference.");
                 if (pageNumber < 1 || initialized && pageNumber != association || ended)
                     throw new InvalidDataException("Unexpected JBIG2 page association.");
                 if (type == 48)
@@ -84,7 +110,7 @@ internal static class Jbig2Decoder
                 }
                 if (!initialized) throw new InvalidDataException("Missing JBIG2 page information.");
                 if (type == 49 && size == 0) { ended = true; continue; }
-                if (type is not (20 or 22 or 23 or 36 or 38 or 39 or 40 or 42 or 43))
+                if (type is not (4 or 6 or 7 or 20 or 22 or 23 or 36 or 38 or 39 or 40 or 42 or 43))
                     throw new NotSupportedException("Unsupported JBIG2 segment type.");
                 int w = Integer(bytes), h = Integer(bytes[4..]), x = Integer(bytes[8..]), y = Integer(bytes[12..]);
                 if (w < 1 || h < 1 || (long)x + w > width || (long)y + h > height || (remainingPixels -= (long)w * h) < 0)
@@ -92,7 +118,9 @@ internal static class Jbig2Decoder
                 int op = (pageFlags & 64) != 0 ? bytes[16] & 7 : (pageFlags >> 3) & 3;
                 long available = budget - length - dictionaryBytes;
                 byte[] region;
-                if (type is 20 or 22 or 23)
+                if (type is 4 or 6 or 7)
+                    region = Jbig2TextRegion.Decode(segment,symbols!,w,h,available,ref remainingPixels,cancellation);
+                else if (type is 20 or 22 or 23)
                 {
                     if (refs != 1 || !patterns.TryGetValue(reference, out var pattern))
                         throw new InvalidDataException("Missing JBIG2 halftone pattern dictionary.");
@@ -115,7 +143,7 @@ internal static class Jbig2Decoder
                 }
                 else region = bytes[17] == 1 ? new FaxDecoder(segment[18..], cancellation).DecodeMmr(w, h, available)
                     : Jbig2GenericRegion.Decode(segment, w, h, available, cancellation);
-                if (type is 20 or 36 or 40)
+                if (type is 4 or 20 or 36 or 40)
                 {
                     dictionaryBytes += region.Length + 96L;
                     if (dictionaryBytes > budget - length) throw new InvalidDataException("JBIG2 intermediate bitmaps exceed budget.");

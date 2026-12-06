@@ -540,6 +540,29 @@ def predefined_cmap_fixtures():
             page.Contents=doc.make_stream(f"BT /F 20 Tf 1 0 0 1 30 {baseline} Tm <{text}> Tj ET".encode())
             doc.save(ROOT/("predefined-"+cmap+".pdf"),deterministic_id=True)
 
+def jbig2_symbol_fixture():
+    import struct
+    def segment(number,kind,page,refs,body):
+        return struct.pack(">IBB",number,kind,len(refs)<<5)+bytes(refs)+struct.pack(">BI",page,len(body))+body
+    # The arithmetic dictionary and text payloads from ITU-T T.88 Annex H,
+    # with two independent symbol dictionaries providing the three used IDs.
+    dictionary=bytes.fromhex("080002ff00000002000000024fe78c200e1dc7cf0111c4b26fffac")
+    text=bytes.fromhex("00000025000000080000000400000001000c08000000058d6e5a124085ffac")
+    info=struct.pack(">IIIIBH",64,56,0,0,1,0)
+    globals=segment(0,0,0,[],dictionary)
+    local=segment(1,48,1,[],info)+segment(2,0,1,[],dictionary)+segment(3,7,1,[0,2],text)
+    single("jbig2-arithmetic-symbols","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(local,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(globals)])
+
+    # Annex H page 1 combines a global dictionary, a local collective bitmap,
+    # and a text region using Huffman-coded symbol identifiers.
+    common=bytes.fromhex("00010000000100000001e9cbf40026af04bff0782fe00040")
+    second=bytes.fromhex("00010000000200000002e5cdf80079e0841081f08210861079f00080")
+    region=bytes.fromhex("00000025000000080000000400000001000c0900100000000501100000000000000000000000000000000c4007087041d0")
+    raw=segment(1,48,1,[],info)+segment(2,0,1,[],second)+segment(3,7,1,[0,2],region)
+    single("jbig2-huffman-symbols","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(segment(0,0,0,[],common))])
+
 def jpx_component_fixtures():
     import struct
     def marker(kind,body):
@@ -788,6 +811,7 @@ def fixtures():
     simple_cff_fixtures()
     cid_cff_fixture()
     predefined_cmap_fixtures()
+    jbig2_symbol_fixture()
     jpx_component_fixtures()
     jpx_quantization_fixtures()
     jpeg2000_fixtures()
