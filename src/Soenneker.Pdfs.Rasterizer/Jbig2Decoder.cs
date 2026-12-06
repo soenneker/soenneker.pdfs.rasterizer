@@ -20,7 +20,7 @@ internal static class Jbig2Decoder
         long remainingPixels = 128000000;
         bool initialized = false, ended = false;
         int pageFlags = 0, association = 0;
-        uint previous = 0;
+        long previous = -1;
         for (int pos = 0; pos < stream.Length;)
         {
             cancellation.ThrowIfCancellationRequested();

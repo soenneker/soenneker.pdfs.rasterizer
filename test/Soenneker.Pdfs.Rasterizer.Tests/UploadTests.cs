@@ -69,7 +69,9 @@ public sealed class UploadTests
     {
         var random = new Random(15391);
         var limits = new PdfRasterizerLimits { MaxPages = 8, MaxPixels = 200000, MaxDecodedBytes = 2 * 1024 * 1024, MaxParsedValues = 20000 };
-        foreach (string name in new[] { "indexed-string", "nested-pages-objstm", "jpeg-rgb-progressive", "reportlab-invoice", "hybrid-xref" })
+        foreach (string name in new[] { "indexed-string", "nested-pages-objstm", "jpeg-rgb-progressive", "reportlab-invoice", "hybrid-xref", "jpx-wavelet", "jpx-lossy", "jpx-blocks",
+                     "reportlab-embedded-cff", "reportlab-cid-cff", "reportlab-vertical", "icc-cmyk-lut",
+                     "jbig2-mmr", "jbig2-arith-0", "tiling-pattern-2", "mesh-4", "blend-isolated-group" })
         {
             byte[] clean = Sample(name);
             for (int i = 0; i < 64; i++)
