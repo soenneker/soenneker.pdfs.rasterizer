@@ -11,6 +11,13 @@ internal sealed class PdfFont
     internal CffFont? Cff { get; }
     internal float UnitsPerEm => Outlines?.UnitsPerEm ?? 1000;
     internal TrueTypeFont TrueType => Outlines ?? throw new InvalidDataException("Missing TrueType outlines.");
+    internal bool Vertical { get; }
+    private readonly Dictionary<int, (float Advance, float X, float Y)> _vertical = [];
+    private readonly float _defaultY = 880, _defaultAdvance = -1000;
+
+    internal (float Advance, float X, float Y) VerticalMetrics(int cid) =>
+        _vertical.TryGetValue(cid, out var result) ? result : (_defaultAdvance, Width(cid) / 2, _defaultY);
+
     private bool Composite { get; }
     private readonly PdfCidMap? _map;
     private readonly byte[]? _glyphMap;
@@ -25,13 +32,15 @@ internal sealed class PdfFont
         if (Composite)
         {
             object encoding = document.Resolve(font["/Encoding"]);
-            if (encoding is string named && named != "/Identity-H") throw new NotSupportedException($"Unsupported predefined CMap {named}.");
+            if (encoding is string named && named is not ("/Identity-H" or "/Identity-V")) throw new NotSupportedException($"Unsupported predefined CMap {named}.");
+            Vertical = Equals(encoding, "/Identity-V");
             if (encoding is not string)
             {
                 var settings = document.Dictionary(font["/Encoding"]);
-                if (settings.ContainsKey("/UseCMap") || settings.TryGetValue("/WMode", out var mode) && document.Number(mode) != 0)
-                    throw new NotSupportedException("Inherited and vertical CMaps are unsupported.");
+                if (settings.ContainsKey("/UseCMap"))
+                    throw new NotSupportedException("Inherited CMaps are unsupported.");
                 _map = new PdfCidMap(readStream(font["/Encoding"]), document.Budget);
+                Vertical = settings.TryGetValue("/WMode", out var mode) ? document.Number(mode) switch { 0 => false, 1 => true, _ => throw new InvalidDataException("Invalid CMap writing mode.") } : _map.Vertical;
             }
             var descendants = document.ArrayValue(font["/DescendantFonts"]);
             if (descendants.Count != 1) throw new InvalidDataException("Invalid composite font descendant count.");
@@ -39,6 +48,37 @@ internal sealed class PdfFont
             if (!Equals(font["/Subtype"], "/CIDFontType2")) throw new NotSupportedException("Expected a CIDFontType2 descendant.");
             if (font.TryGetValue("/CIDToGIDMap", out var map) && !Equals(map, "/Identity"))
                 _glyphMap = readStream(map);
+            if (Vertical)
+            {
+                if (font.TryGetValue("/DW2", out var defaultMetrics))
+                {
+                    var values = document.ArrayValue(defaultMetrics);
+                    if (values.Count != 2) throw new InvalidDataException("Invalid default vertical metrics.");
+                    _defaultY = document.Number(values[0]); _defaultAdvance = document.Number(values[1]);
+                }
+                if (font.TryGetValue("/W2", out var vertical))
+                {
+                    var items = document.ArrayValue(vertical);
+                    int i = 0;
+                    while (i < items.Count)
+                    {
+                        int first = Code(document.Number(items[i++]));
+                        var item = document.Resolve(items[i++]);
+                        if (item is List<object> run)
+                        {
+                            for (int j = 0; j < run.Count; j += 3)
+                                _vertical.Add(Code(first++), (document.Number(run[j]), document.Number(run[j + 1]), document.Number(run[j + 2])));
+                        }
+                        else
+                        {
+                            int last = Code(document.Number(item));
+                            if (last < first) throw new InvalidDataException("Reversed vertical metric range.");
+                            var metrics = (document.Number(items[i++]), document.Number(items[i++]), document.Number(items[i++]));
+                            for (int cid = first; cid <= last; cid++) _vertical.Add(cid, metrics);
+                        }
+                    }
+                }
+            }
             _defaultWidth = font.TryGetValue("/DW", out var dw) ? document.Number(dw) : 1000;
             if (font.TryGetValue("/W", out var w))
             {

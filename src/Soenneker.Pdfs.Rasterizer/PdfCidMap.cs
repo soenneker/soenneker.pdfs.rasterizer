@@ -8,6 +8,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 // Horizontal embedded CMaps map encoded character bytes to CIDs independently of ToUnicode.
 internal sealed class PdfCidMap
 {
+    internal bool Vertical { get; private set; }
     private readonly List<(ulong Low, ulong High)> _spaces = [];
     private readonly SortedList<ulong, (ulong End, int Cid)> _ranges = new();
 
@@ -29,7 +30,7 @@ internal sealed class PdfCidMap
         {
             budget.Value();
             if (int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int n)) { count = n; continue; }
-            if (token == "/WMode" && reader.Token() != "0") throw new NotSupportedException("Vertical CMaps are unsupported.");
+            if (token == "/WMode") { Vertical = reader.Token() switch { "0" => false, "1" => true, _ => throw new InvalidDataException("Invalid CMap writing mode.") }; continue; }
             if (token is "usecmap" or "beginnotdefrange" or "beginnotdefchar") throw new NotSupportedException("Unsupported CMap mapping operator.");
             if (token is not ("begincidchar" or "begincidrange" or "begincodespacerange")) { count = 0; continue; }
             if (count > 65536 || ranges.Count + count > 131072) throw new InvalidDataException("Oversized CMap.");

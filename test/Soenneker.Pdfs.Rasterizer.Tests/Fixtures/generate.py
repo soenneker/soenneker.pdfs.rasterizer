@@ -130,6 +130,17 @@ endcmap CMapName currentdict /CMap defineresource pop end end"""
         doc.save(ROOT/"reportlab-mixed-cmap.pdf", deterministic_id=True)
 
 
+def vertical_font_fixture():
+    with pikepdf.open(ROOT/"mupdf-unicode.pdf") as doc:
+        font=doc.pages[0].Resources.Font.Vera
+        font.Encoding=pikepdf.Name("/Identity-V")
+        desc=font.DescendantFonts[0]
+        desc.DW2=[880,-950]
+        desc.W2=[53,[-1050,350,870],112,112,-920,300,850]
+        doc.pages[0].Contents=doc.make_stream(b"BT /Vera 16 Tf 1 0 0 1 45 108 Tm [<00350070> 120 <00560058>] TJ ET")
+        doc.save(ROOT/"reportlab-vertical.pdf",deterministic_id=True)
+
+
 def legacy_truetype_fixture():
     from fontTools.ttLib import TTFont as SfntFont
     with pikepdf.open(ROOT / "reportlab-invoice.pdf") as doc:
@@ -504,6 +515,7 @@ def fixtures():
     jbig2_fixture()
     jbig2_arithmetic_fixtures()
     embedded_cmap_fixture()
+    vertical_font_fixture()
     legacy_truetype_fixture()
     standard_font_reference(ROOT/"standard-symbol.pdf",ROOT/"reportlab-embedded-cff.pdf")
     for source in ('nested-pages','reportlab-invoice','rgb-image'):

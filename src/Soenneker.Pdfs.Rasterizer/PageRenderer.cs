@@ -172,8 +172,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     if (entry is "(" or "<") ShowText(reader.ReadString(entry));
                     else
                     {
-                        float shift = -PdfDocument.ParseNumber(entry) / 1000 * _style.Size * _style.HorizontalScale;
-                        _textMatrix = Matrix3x2.CreateTranslation(shift, 0) * _textMatrix;
+                        float shift = -PdfDocument.ParseNumber(entry) / 1000 * _style.Size;
+                        _textMatrix = (CurrentFont().Vertical ? Matrix3x2.CreateTranslation(0, shift) : Matrix3x2.CreateTranslation(shift * _style.HorizontalScale, 0)) * _textMatrix;
                     }
                 }
                 reader.Expect("TJ");
@@ -654,23 +654,31 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         ClearPath();
     }
 
-    private void ShowText(string text)
+    private PdfFont CurrentFont()
     {
         if (!_inText || _style.Font is not string name) throw new InvalidDataException("Missing PDF text state.");
-        if (_paths.Count > 0) throw new NotSupportedException("Text inside an unfinished vector path is unsupported.");
         var fontObject = document.Dictionary(_resources["/Font"])[name];
         if (!_fonts.TryGetValue(fontObject, out var font))
         {
             font = new PdfFont(document, document.Dictionary(fontObject), value => ReadStream(value).Bytes);
             _fonts.Add(fontObject, font);
         }
+        return font;
+    }
+
+    private void ShowText(string text)
+    {
+        var font = CurrentFont();
+        if (_paths.Count > 0) throw new NotSupportedException("Text inside an unfinished vector path is unsupported.");
         for (int i = 0; i < text.Length;)
         {
             Spend(50);
             int start = i;
             int code = font.ReadCode(text, ref i);
             float scale = _style.Size / font.UnitsPerEm;
-            var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale, scale) * Matrix3x2.CreateTranslation(0, _style.Rise) * _textMatrix * _transform;
+            var vertical = font.Vertical ? font.VerticalMetrics(code) : default;
+            var origin = new Vector2(-vertical.X * _style.Size * _style.HorizontalScale / 1000, _style.Rise - vertical.Y * _style.Size / 1000);
+            var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale, scale) * Matrix3x2.CreateTranslation(origin) * _textMatrix * _transform;
             Vector2 Map(Vector2 p) => Vector2.Transform(p, matrix);
             if (_style.Mode != 3)
             {
@@ -687,9 +695,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (_style.Mode is 0 or 2) Fill(false);
             if (_style.Mode is 1 or 2) Stroke();
             ClearPath();
-            float advance = font.Width(code) / 1000 * _style.Size + _style.CharacterSpacing;
+            float advance = (font.Vertical ? vertical.Advance : font.Width(code)) / 1000 * _style.Size + _style.CharacterSpacing;
             if (i == start + 1 && text[start] == 32) advance += _style.WordSpacing;
-            _textMatrix = Matrix3x2.CreateTranslation(advance * _style.HorizontalScale, 0) * _textMatrix;
+            _textMatrix = (font.Vertical ? Matrix3x2.CreateTranslation(0, advance) : Matrix3x2.CreateTranslation(advance * _style.HorizontalScale, 0)) * _textMatrix;
         }
     }
 
