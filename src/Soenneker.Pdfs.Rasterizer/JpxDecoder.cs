@@ -17,6 +17,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
     private JpxQuantization? _quantization;
     private JpxQuantization?[] _componentQuantization = [];
     private int[] _precision = [], _dx = [], _dy = [];
+    private int[] _roiShifts = [];
     private bool _subsampled;
     private JpxDecoder?[] _componentCoding = [];
     internal bool HasMixedPrecision { get; private set; }
@@ -179,6 +180,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if (_channels is <1 or >5) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
                     if ((long)width * height * _channels * 32 > budget) throw new InvalidDataException("JPEG 2000 working set exceeds budget.");
                     _precision = new int[_channels]; _dx = new int[_channels]; _dy = new int[_channels];
+                    _roiShifts = new int[_channels];
                     _componentCoding = new JpxDecoder?[_channels];
                     _componentQuantization = new JpxQuantization?[_channels];
                     for (int i = 0; i < _channels; i++)
@@ -217,6 +219,11 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         throw new InvalidDataException("Invalid JPEG 2000 component quantization.");
                     (current?.Decoder ?? this)._componentQuantization[body[0]] = new JpxQuantization(body[1..]);
                     break;
+                case 0xff5e:
+                    if (!siz || body.Length != 3 || body[0] >= _channels || body[1] != 0 || current?.Packets.Count > 0)
+                        throw new InvalidDataException("Invalid JPEG 2000 region-of-interest marker.");
+                    (current?.Decoder ?? this)._roiShifts[body[0]] = body[2];
+                    break;
                 case 0xff90:
                     tile=U16(body);
                     if(body.Length!=8 || !siz || !cod || !qcd || current!=null || (uint)tile>=tiles.Length)
@@ -224,6 +231,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if (tiles[tile] == null)
                     {
                         var tileDecoder = (JpxDecoder)MemberwiseClone();
+                        tileDecoder._roiShifts = (int[])_roiShifts.Clone();
                         tileDecoder._componentCoding = (JpxDecoder?[])_componentCoding.Clone();
                         tileDecoder._componentQuantization = (JpxQuantization?[])_componentQuantization.Clone();
                         tiles[tile] = new JpxTileParts(tileDecoder);
@@ -337,7 +345,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         int cw=Math.Min(style._blockWidth,r==0?pw:pw/2),ch=Math.Min(style._blockHeight,r==0?ph:ph/2);
                         totalBlocks+=(long)Ceil(bw+sx%cw,cw)*Ceil(bh+sy%ch,ch);
                         if(totalBlocks>250000 || totalBlocks*128>budget) throw new InvalidDataException("JPEG 2000 packet state exceeds budget.");
-                        var state=new JpxPacketBand(sx,sy,bw,bh,cw,ch,band,quant[c].Guard+quant[c].Exponent(r==0?0:3*(r-1)+band)-2,style._blockStyle,Coord(rx,hx),Coord(ry,hy));
+                        var state=new JpxPacketBand(sx,sy,bw,bh,cw,ch,band,_roiShifts[c]+quant[c].Guard+quant[c].Exponent(r==0?0:3*(r-1)+band)-2,style._blockStyle,Coord(rx,hx),Coord(ry,hy));
                         list.Add(state);
                         precinct.Bands.Add(state);
                     }
@@ -404,7 +412,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     int bandIndex = r == 0 ? 0 : 3 * (r - 1) + b.Band;
                     int gain = b.Band == 0 ? 0 : b.Band == 3 ? 2 : 1;
                     double step = style._reversible ? 1 : Math.ScaleB(1 + quant[c].Mantissa(bandIndex) / 2048d, _precision[c] + gain - quant[c].Exponent(bandIndex));
-                    var decoded = new JpxCodeBlock(b.W, b.H, b.Band, style._blockStyle, cancellation).Decode(b, b.Plane, b.Passes, step, style._reversible);
+                    var decoded = new JpxCodeBlock(b.W, b.H, b.Band, style._blockStyle, cancellation).Decode(b, b.Plane, b.Passes, step, style._reversible, _roiShifts[c]);
                     if (r == 0) { for (int y = 0; y < b.H; y++) Array.Copy(decoded, y * b.W, samples, (y + b.Y) * w + b.X, b.W); continue; }
                     for (int y = 0; y < b.H; y++) for (int x = 0; x < b.W; x++) samples[(2 * (y + b.Y) + ((b.Band >> 1)^py)) * w + 2 * (x + b.X) + ((b.Band & 1)^px)] = decoded[y * b.W + x];
                 }

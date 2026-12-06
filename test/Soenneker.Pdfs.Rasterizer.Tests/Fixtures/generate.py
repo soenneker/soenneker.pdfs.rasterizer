@@ -1029,6 +1029,20 @@ def jpx_coding_styles():
             single(f"jpx-style-{flags}","q 47 0 0 31 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
                    objects=[stream(encoded.read_bytes(),"/Type /XObject /Subtype /Image /Width 47 /Height 31 /Filter /JPXDecode")])
 
+def jpx_roi_fixtures():
+    import os
+    with tempfile.TemporaryDirectory() as directory:
+        path=Path(directory)
+        image=Image.new("RGB",(32,24))
+        image.putdata([((7*x+3*y)%256,(5*x+17*y)%256,(x*y+21)%256) for y in range(24) for x in range(32)])
+        image.save(path/"source.ppm")
+        for name,options in [("reversible",[]),("irreversible",["-I"])]:
+            dest=path/"image.jp2"
+            subprocess.run([os.environ["OPJ_COMPRESS"],"-i",str(path/"source.ppm"),"-o",str(dest),
+                            "-n","3","-ROI","c=1,U=7",*options],check=True,stdout=subprocess.DEVNULL)
+            single("jpx-roi-"+name,"q 64 0 0 48 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+                   objects=[stream(dest.read_bytes(),"/Type /XObject /Subtype /Image /Width 32 /Height 24 /Filter /JPXDecode")])
+
 def jpx_component_fixtures():
     import struct
     def marker(kind,body):
@@ -1334,6 +1348,7 @@ def fixtures():
     jbig2_symbol_fixture()
     jpx_coding_styles()
     jpx_mapping_fixtures()
+    jpx_roi_fixtures()
     jpx_component_fixtures()
     jpx_quantization_fixtures()
     jpeg2000_fixtures()

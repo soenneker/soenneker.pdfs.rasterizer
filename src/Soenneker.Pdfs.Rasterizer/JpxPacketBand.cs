@@ -33,8 +33,8 @@ internal sealed class JpxPacketBand
             if(b.Passes==0)
             {
                 if(_included.Read(reader,x,y,layer+1)>layer) continue;
-                int zeros=_zero.Read(reader,x,y,32);
-                if(zeros>=32) throw new InvalidDataException("Invalid JPEG 2000 zero bit planes.");
+                int zeros=_zero.Read(reader,x,y,b.Plane+1);
+                if(zeros>b.Plane) throw new InvalidDataException("Invalid JPEG 2000 zero bit planes.");
                 b.Plane-=zeros;
             }
             else if(reader.Bits(1)==0) continue;

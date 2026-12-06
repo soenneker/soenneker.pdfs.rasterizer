@@ -69,7 +69,7 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, int s
         _values[y * width + x] = (negative ? -1 : 1) * (1 << plane);
     }
 
-    internal double[] Decode(JpxBlockData block, int plane, int passes, double step, bool reversible)
+    internal double[] Decode(JpxBlockData block, int plane, int passes, double step, bool reversible, int roiShift)
     {
         if (plane is < 0 or > 24 || passes > 3 * plane + 1) throw new InvalidDataException("Invalid JPEG 2000 coding passes.");
         int activeSegment=-1;
@@ -136,8 +136,11 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, int s
         for (int i = 0; i < result.Length; i++)
         {
             double midpoint = Math.ScaleB(.5, _lastPlane[i] & ~Refined);
-            if (reversible) midpoint = Math.Floor(midpoint);
-            result[i] = (_values[i] + Math.Sign(_values[i]) * midpoint) * step;
+            double magnitude = Math.Abs(_values[i]) + midpoint;
+            if (roiShift > 0 && magnitude >= Math.ScaleB(1, roiShift))
+                magnitude = Math.ScaleB(magnitude, -roiShift);
+            if (reversible) magnitude = Math.Floor(magnitude);
+            result[i] = Math.Sign(_values[i]) * magnitude * step;
         }
         return result;
     }
