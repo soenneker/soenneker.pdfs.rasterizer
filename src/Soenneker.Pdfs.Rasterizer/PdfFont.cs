@@ -70,8 +70,9 @@ internal sealed class PdfFont
             }
             if (_standard)
             {
-                Outlines = StandardPdfFonts.Get((string)font["/BaseFont"]);
-                _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font.GetValueOrDefault("/Encoding")));
+                var name = (string)font["/BaseFont"];
+                Outlines = StandardPdfFonts.Get(name);
+                _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font.GetValueOrDefault("/Encoding"), name is "/Symbol" or "/ZapfDingbats" ? name + "Encoding" : "/StandardEncoding"));
                 return;
             }
         }

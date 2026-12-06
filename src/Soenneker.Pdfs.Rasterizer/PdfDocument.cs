@@ -203,7 +203,7 @@ internal sealed class PdfDocument
     internal object Resolve(object value)
     {
         if (value is not PdfReference reference) return value;
-        if (_compressed.TryGetValue(reference, out var entry)) return new PdfReader(entry.Bytes, Budget, entry.Offset).Value();
+        if (_compressed.TryGetValue(reference, out var entry)) return new PdfReader(entry.Bytes, Budget, entry.Offset, entry.End).Value();
         return Open(reference).Value();
     }
     internal Dictionary<string, object> Dictionary(object value) => (Dictionary<string, object>)Resolve(value);

@@ -183,6 +183,29 @@ def jbig2_fixture():
            objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 91 /Height 47 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
 
 
+def symbol_fixtures():
+    for name in ("Symbol", "ZapfDingbats"):
+        single("standard-"+name.lower(), "BT /F 15 Tf 4 40 Td <4142434445> Tj 0 -20 Td <A1A2A3A4A5> Tj ET",
+               extra="/Resources << /Font << /F 5 0 R >> >>",
+               objects=[f"<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>"])
+
+
+def isolated_group_fixture():
+    single("blend-isolated-group",".2 .6 .8 rg 0 0 96 64 re f /Fade gs /Group Do",
+           extra="/Resources << /XObject << /Group 5 0 R >> /ExtGState << /Fade << /ca .6 >> >> >>",
+           objects=[stream(".8 .4 .2 rg 4 8 40 32 re f /Mix gs .3 .7 .9 rg 24 16 48 32 re f",
+                           "/Type /XObject /Subtype /Form /BBox [0 0 96 64] /Group << /S /Transparency /CS /DeviceRGB /I true >> "
+                           "/Resources << /ExtGState << /Mix << /BM /Multiply /ca .75 >> >> >>")])
+
+
+def geometric_annotation_fixtures():
+    for name, geometry in [("Square","/IC [0 1 0]"),("Circle","/IC [0 1 0]"),
+                           ("Line","/L [20 25 72 25]"),("Polygon","/Vertices [20 20 70 20 70 40 20 40] /IC [0 1 0]"),
+                           ("PolyLine","/Vertices [20 20 70 20 70 40]"),("Ink","/InkList [[20 20 70 20] [20 32 70 32]]")]:
+        single("annotation-auto-"+name.lower(),"",extra="/Annots [5 0 R]", objects=[
+            f"<< /Type /Annot /Subtype /{name} /Rect [8 8 80 48] /C [1 0 0] /BS << /W 2 /S /S >> {geometry} >>"])
+
+
 def blend_fixtures():
     for mode in ("Multiply","Screen","Overlay","Darken","Lighten","ColorDodge","ColorBurn","HardLight",
                  "SoftLight","Difference","Exclusion","Hue","Saturation","Color","Luminosity"):
@@ -191,6 +214,9 @@ def blend_fixtures():
 
 
 def fixtures():
+    symbol_fixtures()
+    geometric_annotation_fixtures()
+    isolated_group_fixture()
     blend_fixtures()
     bars = "0 0 1 rg 8 8 20 16 re f 1 0 0 rg 28 18 20 30 re f"
     customer_upload_fixtures()
@@ -414,6 +440,18 @@ def standard_font_reference(pdf, destination):
     with q.open(pdf) as doc:
         font = doc.pages[0].Resources.Font.F
         name = str(font.BaseFont)[1:]
+        if name in ("Symbol", "ZapfDingbats"):
+            from symbol_fonts import original
+            embedded = doc.make_stream(original(name))
+            embedded.Subtype = q.Name.Type1C
+            font.FontDescriptor = doc.make_indirect(q.Dictionary(Type=q.Name.FontDescriptor, FontName=font.BaseFont,
+                Flags=4, FontBBox=[-300,-400,1300,1200],ItalicAngle=0,Ascent=1000,Descent=-300,CapHeight=700,StemV=80,FontFile3=embedded))
+            names = _fontdata.encodings[name+"Encoding"]
+            font.Encoding = q.Dictionary(Differences=q.Array([0]+[q.Name("/"+(g or ".notdef")) for g in names]))
+            font.FirstChar, font.LastChar = 0, 255
+            font.Widths=[_fontdata.widthsByFontGlyph[name].get(g,0) for g in _fontdata.encodings[name+"Encoding"]]
+            doc.save(destination)
+            return
         family = "Sans" if name.startswith("Helvetica") else "Mono" if name.startswith("Courier") else "Serif"
         style = ("Bold" if "Bold" in name else "") + ("Italic" if "Italic" in name or "Oblique" in name else "")
         font_path = ROOT.parents[2] / "src" / "Soenneker.Pdfs.Rasterizer" / "Fonts" / f"Liberation{family}-{style or 'Regular'}.ttf"

@@ -7,17 +7,18 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal static class PdfFontEncoding
 {
-    private static readonly int[][] Encodings = [new int[256], new int[256], new int[256]];
+    private static readonly int[][] Encodings = [new int[256], new int[256], new int[256], new int[256], new int[256]];
     private static readonly Dictionary<string, int> Names = new(StringComparer.Ordinal);
 
     static PdfFontEncoding()
     {
         using var stream = typeof(PdfFontEncoding).Assembly.GetManifestResourceStream("PdfEncodings.txt")!;
         using var reader = new StreamReader(stream);
+        using var symbols = new StreamReader(typeof(PdfFontEncoding).Assembly.GetManifestResourceStream("SymbolEncodings.txt")!);
         for (int code = 0; code < 256; code++)
         {
-            var cells = reader.ReadLine()!.Split(' ');
-            for (int i = 0; i < 3; i++)
+            var cells = (reader.ReadLine() + " " + symbols.ReadLine()).Split(' ');
+            for (int i = 0; i < 5; i++)
             {
                 int scalar = int.Parse(cells[2 * i + 1], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 Encodings[i][code] = scalar;
@@ -26,16 +27,18 @@ internal static class PdfFontEncoding
         }
     }
 
-    internal static int[] Map(PdfDocument doc, object? entry)
+    internal static int[] Map(PdfDocument doc, object? entry, string fallback = "/StandardEncoding")
     {
-        object encoding = entry == null ? "/StandardEncoding" : doc.Resolve(entry);
+        object encoding = entry == null ? fallback : doc.Resolve(entry);
         var dictionary = encoding as Dictionary<string, object>;
-        var name = dictionary?.GetValueOrDefault("/BaseEncoding") ?? (dictionary == null ? encoding : "/StandardEncoding");
+        var name = dictionary?.GetValueOrDefault("/BaseEncoding") ?? (dictionary == null ? encoding : fallback);
         int table = name switch
         {
             "/StandardEncoding" => 0,
             "/WinAnsiEncoding" => 1,
             "/MacRomanEncoding" => 2,
+            "/SymbolEncoding" => 3,
+            "/ZapfDingbatsEncoding" => 4,
             _ => throw new NotSupportedException($"Unsupported PDF font encoding {name}.")
         };
         var codes = (int[])Encodings[table].Clone();

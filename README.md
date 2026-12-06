@@ -25,11 +25,13 @@ For smoother text and curves, call `RenderAntialiasedPage(pageIndex: 0, dpi: 144
 - Flate, LZW, RunLength, ASCII85 and ASCIIHex stream filters. TIFF and PNG predictors support packed, eight-bit and sixteen-bit samples.
 - Embedded TrueType fonts including horizontal embedded CID character maps and Identity-H CIDFontType2, simple built-in Macintosh byte maps, and Unicode format 4 maps for supported single-byte encodings. Text can be filled, stroked, or invisible.
 - Unembedded Helvetica, Times, and Courier families in all twelve standard styles. The package includes unmodified Liberation 2.1.5 font data for deterministic substitution. Their SIL Open Font License is included under `licenses/` in the NuGet package. [Font distribution](https://deb.debian.org/debian/pool/main/f/fonts-liberation2/)
-- Tagged content, all sixteen standard RGB blend modes with fill and stroke opacity, normal annotation appearance streams, selected appearance states, and borderless link annotations.
+- Tagged content, all sixteen standard RGB blend modes with fill and stroke opacity, isolated RGB form transparency groups, normal annotation appearance streams, and synthesized square, circle, line, polygon, polyline, ink, and simple link borders.
 
 ### Compatibility limits
 
-The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2 arithmetic coding and symbol dictionaries, profiled CMYK, embedded Type 1/CFF outlines, Symbol and Zapf Dingbats substitution, vertical, inherited and predefined non-Identity CMaps, patterns and mesh shading, transparency groups in forms, and annotations that require synthesized appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
+The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2 arithmetic coding and symbol dictionaries, profiled CMYK, embedded Type 1/CFF outlines, vertical, inherited and predefined non-Identity CMaps, patterns and mesh shading, non-isolated and knockout groups, and synthesized widget, markup, and other specialized annotation appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
+
+Symbol and Zapf Dingbats use bundled quadratic outlines derived from PDFium’s Foxit symbol fonts. The package includes their copyright notices under `licenses/`.
 
 ## Resource limits
 

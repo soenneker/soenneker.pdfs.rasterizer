@@ -12,6 +12,8 @@ internal static class StandardPdfFonts
     {
         string file = name switch
         {
+            "/Symbol" => "Symbol",
+            "/ZapfDingbats" => "ZapfDingbats",
             "/Helvetica" or "/ArialMT" => "Sans-Regular",
             "/Helvetica-Bold" or "/Arial-BoldMT" => "Sans-Bold",
             "/Helvetica-Oblique" or "/Arial-ItalicMT" => "Sans-Italic",
@@ -31,7 +33,7 @@ internal static class StandardPdfFonts
 
     private static TrueTypeFont Load(string file)
     {
-        using var source = typeof(StandardPdfFonts).Assembly.GetManifestResourceStream($"Liberation{file}.ttf")!;
+        using var source = typeof(StandardPdfFonts).Assembly.GetManifestResourceStream(file is "Symbol" or "ZapfDingbats" ? $"{file}.ttf" : $"Liberation{file}.ttf")!;
         using var buffer = new MemoryStream();
         source.CopyTo(buffer);
         return new TrueTypeFont(buffer.ToArray(), false);

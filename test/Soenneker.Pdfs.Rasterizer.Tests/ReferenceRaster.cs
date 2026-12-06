@@ -29,7 +29,7 @@ internal static class ReferenceRaster
         var expected = bytes.AsSpan(header.Length).ToArray();
         var actual = rendered.Pixels.ToArray();
         if (expected.Length != actual.Length) throw new Exception("Invalid reference raster.");
-        bool shapes = name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name == "triangle";
+        bool shapes = name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name is "triangle" or "annotation-auto-circle";
         bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
         bool chrome = name == "chrome-photo-record";
         bool text = chrome || standardFont || name == "mupdf-unicode" || name.StartsWith("reportlab-", StringComparison.Ordinal);

@@ -10,6 +10,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class PageRenderer(PdfDocument document, CancellationToken cancellation)
 {
+    private byte[]? _groupOpacity;
     private RasterImage _image = null!;
     private Matrix3x2 _transform;
     private int _color;
@@ -444,14 +445,20 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         int i = (y * _image.Width + x) * 3;
         int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
-        if (_alpha.Blend != "/Normal")
-            color = PdfBlendMode.Apply(_alpha.Blend, _image.Buffer.AsSpan(i, 3), color);
+        if (alpha == 0) return;
+        int backdropAlpha = _groupOpacity?[i / 3] ?? 255;
+        int blended = _alpha.Blend == "/Normal" || backdropAlpha == 0 ? color :
+            PdfBlendMode.Apply(_alpha.Blend, _image.Buffer.AsSpan(i, 3), color);
+        int coverage = alpha * 255 + backdropAlpha * (255 - alpha);
         for (int channel = 0; channel < 3; channel++)
         {
-            byte source = (byte)(color >> (16 - channel * 8));
-            byte previous = _image.Buffer[i + channel];
-            _image.Buffer[i + channel] = (byte)((source * alpha + previous * (255 - alpha) + 127) / 255);
+            int shift = 16 - channel * 8;
+            int source = (byte)(color >> shift), mixed = (byte)(blended >> shift);
+            int backdrop = _image.Buffer[i + channel];
+            int premultiplied = alpha * ((255 - backdropAlpha) * source + backdropAlpha * mixed) + (255 - alpha) * backdropAlpha * backdrop;
+            _image.Buffer[i + channel] = (byte)((premultiplied + coverage / 2) / coverage);
         }
+        if (_groupOpacity != null) _groupOpacity[i / 3] = (byte)((coverage + 127) / 255);
     }
 
     private void SetDash(List<object> items, float phase)
@@ -654,7 +661,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 }
                 else if (annotation.TryGetValue("/Border", out var border) && document.ArrayValue(border) is { Count: >= 3 } values && document.Number(values[2]) == 0) return;
             }
-            throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
+            DrawSimpleAnnotation(annotation, pageTransform);
+            return;
         }
         object normal = document.Dictionary(appearance)["/N"];
         var dictionary = document.Dictionary(normal);
@@ -685,6 +693,97 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         DrawForm(header, bytes);
     }
 
+    private void DrawSimpleAnnotation(Dictionary<string, object> annotation, Matrix3x2 pageTransform)
+    {
+        var subtype = document.Resolve(annotation["/Subtype"]);
+        if (subtype is not ("/Square" or "/Circle" or "/Line" or "/Ink" or "/Polygon" or "/PolyLine" or "/Link"))
+            throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
+        PdfDocument.Reject(annotation, "/BE", "/LE", "/LL", "/LLE", "/Cap", "/Measure", "/RD");
+        var (lo, hi) = Box(annotation["/Rect"]);
+        ClearPath();
+        _transform = pageTransform;
+        _clip = null;
+        _alpha = (255, 255, "/Normal");
+        if (annotation.TryGetValue("/CA", out var opacity))
+            _alpha.Fill = _alpha.Stroke = (int)MathF.Round(255 * Math.Clamp(document.Number(opacity), 0, 1));
+        AddSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y)]);
+        _clipRule = false;
+        _clip = MakePendingClip();
+        ClearPath();
+
+        int? Color(string key, int? fallback)
+        {
+            if (!annotation.TryGetValue(key, out var entry)) return fallback;
+            var v = document.ArrayValue(entry);
+            int Byte(int index) => (int)MathF.Round(255 * Math.Clamp(document.Number(v[index]), 0, 1));
+            return v.Count switch
+            {
+                0 => null,
+                1 => Byte(0) * 0x010101,
+                3 => (Byte(0) << 16) | (Byte(1) << 8) | Byte(2),
+                4 => DeviceCmyk.ToRgb(Byte(0), Byte(1), Byte(2), Byte(3)),
+                _ => throw new InvalidDataException("Invalid annotation color.")
+            };
+        }
+        int? line = Color("/C", 0), fill = Color("/IC", null);
+        _stroke = new(line ?? 0, 1, 0, 0, 10);
+        if (annotation.TryGetValue("/BS", out var style))
+        {
+            var bs = document.Dictionary(style);
+            if (bs.TryGetValue("/W", out var width)) _stroke = _stroke with { Width = document.Number(width) };
+            if (bs.TryGetValue("/S", out var borderStyle) && document.Resolve(borderStyle) is not "/S")
+            {
+                if (!Equals(document.Resolve(borderStyle), "/D")) throw new NotSupportedException("Unsupported annotation border style.");
+                SetDash(bs.TryGetValue("/D", out var d) ? document.ArrayValue(d) : ["3"], 0);
+            }
+        }
+        else if (annotation.TryGetValue("/Border", out var border))
+        {
+            var b = document.ArrayValue(border);
+            if (b.Count is < 3 or > 4) throw new InvalidDataException("Invalid annotation border.");
+            if (document.Number(b[0]) != 0 || document.Number(b[1]) != 0) throw new NotSupportedException("Rounded annotation border.");
+            _stroke = _stroke with { Width = document.Number(b[2]) };
+            if (b.Count == 4) SetDash(document.ArrayValue(b[3]), 0);
+        }
+        if (_stroke.Width < 0) throw new InvalidDataException("Negative annotation border.");
+        void Path(object entry, bool closed)
+        {
+            var coords = document.ArrayValue(entry);
+            if (coords.Count < 4 || coords.Count % 2 != 0) throw new InvalidDataException("Invalid annotation vertices.");
+            AddSubpath([Point(document.Number(coords[0]), document.Number(coords[1]))]);
+            for (int i = 2; i < coords.Count; i += 2) LineTo(Point(document.Number(coords[i]), document.Number(coords[i + 1])));
+            if (closed) LineTo(Current[0]);
+        }
+
+        if (subtype is "/Square" or "/Circle" or "/Link")
+        {
+            lo += new Vector2(_stroke.Width / 2);
+            hi -= new Vector2(_stroke.Width / 2);
+            if (hi.X <= lo.X || hi.Y <= lo.Y) return;
+            if (subtype is "/Circle")
+            {
+                var center = (lo + hi) / 2;
+                var radius = (hi - lo) / 2;
+                Vector2 At(float x, float y) => Point(center.X + x * radius.X, center.Y + y * radius.Y);
+                const float k = .55228475f;
+                AddSubpath([At(1, 0)]);
+                Curve(Current[^1], At(1, k), At(k, 1), At(0, 1), 0);
+                Curve(Current[^1], At(-k, 1), At(-1, k), At(-1, 0), 0);
+                Curve(Current[^1], At(-1, -k), At(-k, -1), At(0, -1), 0);
+                Curve(Current[^1], At(k, -1), At(1, -k), At(1, 0), 0);
+            }
+            else AddSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y), Point(lo.X, lo.Y)]);
+        }
+        else if (subtype is "/Ink")
+        {
+            foreach (var stroke in document.ArrayValue(annotation["/InkList"])) Path(stroke, false);
+        }
+        else Path(annotation[subtype is "/Line" ? "/L" : "/Vertices"], subtype is "/Polygon");
+        if (fill.HasValue && subtype is ("/Circle" or "/Square" or "/Polygon")) { _color = fill.Value; Fill(false); }
+        if (line.HasValue && _stroke.Width > 0) Stroke();
+        ClearPath();
+    }
+
     private Matrix3x2 FormMatrix(Dictionary<string, object> header)
     {
         if (!header.TryGetValue("/Matrix", out var matrix)) return Matrix3x2.Identity;
@@ -696,7 +795,17 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void DrawForm(Dictionary<string, object> header, byte[] contents)
     {
-        PdfDocument.Reject(header, "/Group", "/OC", "/Ref");
+        PdfDocument.Reject(header, "/OC", "/Ref");
+        bool isolated = false;
+        if (header.TryGetValue("/Group", out var group))
+        {
+            var settings = document.Dictionary(group);
+            isolated = settings.TryGetValue("/I", out var flag) && Equals(document.Resolve(flag), "true");
+            if (!isolated || !Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
+                settings.TryGetValue("/K", out var knockout) && !Equals(document.Resolve(knockout), "false") ||
+                settings.TryGetValue("/CS", out var space) && !Equals(document.Resolve(space), "/DeviceRGB"))
+                throw new NotSupportedException("Expected an isolated, non-knockout RGB transparency group.");
+        }
         if (++_formDepth > 32) throw new InvalidDataException("Form nesting limit exceeded.");
         if (_inText || _paths.Count > 0 || _clipRule != null) throw new NotSupportedException("Form inside an unfinished drawing operation.");
         var saved = (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components);
@@ -710,11 +819,47 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _clipRule = false;
         _clip = MakePendingClip();
         ClearPath();
-        Execute(new PdfReader(contents, document.Budget));
+        if (isolated) DrawIsolatedGroup(contents);
+        else Execute(new PdfReader(contents, document.Budget));
         if (_inText || _states.Count != _stateFloor || _clipRule != null) throw new InvalidDataException("Unbalanced form graphics state.");
         ClearPath();
         (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components) = saved;
         _formDepth--;
+    }
+
+    private void DrawIsolatedGroup(byte[] contents)
+    {
+        var backdrop = _image;
+        var backdropOpacity = _groupOpacity;
+        var groupState = _alpha;
+        int pixels = checked(backdrop.Width * backdrop.Height);
+        // Count every concurrent offscreen surface against the page stream allocation ceiling.
+        long bytes = 4L * pixels;
+        if (_streamBudget < bytes) throw new InvalidDataException("Transparency group exceeds render budget.");
+        _streamBudget -= bytes;
+        Spend(pixels);
+        var surface = new RasterImage(backdrop.Width, backdrop.Height);
+        var opacity = new byte[pixels];
+        _image = surface;
+        _groupOpacity = opacity;
+        _alpha = (255, 255, "/Normal");
+        Execute(new PdfReader(contents, document.Budget));
+        _image = backdrop;
+        _groupOpacity = backdropOpacity;
+        _alpha = groupState;
+        for (int y = 0; y < surface.Height; y++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            for (int x = 0; x < surface.Width; x++)
+            {
+                int pixel = y * surface.Width + x;
+                if (opacity[pixel] == 0) continue;
+                int i = 3 * pixel;
+                int color = (surface.Buffer[i] << 16) | (surface.Buffer[i + 1] << 8) | surface.Buffer[i + 2];
+                Pixel(x, y, color, opacity[pixel]);
+            }
+        }
+        _streamBudget += bytes;
     }
 
     private PdfPaintSpace PaintSpace(string name)
