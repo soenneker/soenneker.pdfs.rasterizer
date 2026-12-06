@@ -10,6 +10,6 @@ foreach (string reference in references)
     ReferenceRaster.Verify(args[0], Path.GetFileName(reference));
 using var input = File.OpenRead(Path.Combine(args[0], "chrome-photo-record.pdf"));
 using var png = new MemoryStream();
-new PdfRasterizer(input).RenderAntialiasedPage().WritePng(png);
+await new PdfRasterizer(input).RenderAntialiasedPage().WritePngAsync(png);
 if (!png.ToArray().AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) throw new InvalidDataException("Invalid PNG.");
 Console.WriteLine($"Native AOT verified {references.Length} reference rasters and antialiased PNG output.");

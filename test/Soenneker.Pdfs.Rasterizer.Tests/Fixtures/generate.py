@@ -502,6 +502,60 @@ def print_state_fixture():
                  "/TR /Identity /UCR2 /Default /BG2 /Default >> >> >>")
 
 
+def jpx_component_fixtures():
+    import struct
+    def marker(kind,body):
+        return bytes([255,kind])+struct.pack(">H",len(body)+2)+body
+    for name,steps,levels in [("component-style",[1,1,1],[1,3,2]),("subsampled",[1,2,2],[3,2,1])]:
+        channels=[]
+        sizes=[]
+        for c in range(3):
+            step=steps[c]
+            w,h=(32+step-1)//step,(24+step-1)//step
+            im=Image.new("L",(w,h))
+            im.putdata([(x*17+y*29+c*53)%256 for y in range(h) for x in range(w)])
+            enc=io.BytesIO()
+            im.save(enc,format="JPEG2000",no_jp2=True,tile_size=(16//step,16//step),num_resolutions=levels[c],plt=True)
+            raw=enc.getvalue()
+            def body(tag):
+                i=raw.index(bytes([255,tag]))
+                return raw[i+4:i+2+int.from_bytes(raw[i+2:i+4],"big")]
+            sizes.append(body(81))
+            cod,qcd=body(82),body(92)
+            pos=raw.index(bytes.fromhex("ff90"))
+            tiles=[]
+            while raw[pos:pos+2]==bytes.fromhex("ff90"):
+                end=pos+int.from_bytes(raw[pos+6:pos+10],"big")
+                hpos=pos+12
+                lengths=[]
+                while raw[hpos:hpos+2]!=bytes.fromhex("ff93"):
+                    length=int.from_bytes(raw[hpos+2:hpos+4],"big")
+                    if raw[hpos+1]==88:
+                        n=0
+                        for b in raw[hpos+5:hpos+2+length]:
+                            n=(n<<7)|(b&127)
+                            if b<128: lengths.append(n);n=0
+                    hpos+=2+length
+                assert len(lengths)==levels[c]
+                pieces=[]
+                hpos+=2
+                for n in lengths: pieces.append(raw[hpos:hpos+n]);hpos+=n
+                assert hpos==end
+                tiles.append(pieces)
+                pos=end
+            channels.append((cod,qcd,tiles))
+        raw=bytes.fromhex("ff4f")+marker(81,sizes[0][:34]+bytes.fromhex("0003")+b"".join(bytes([7,step,step]) for step in steps))
+        raw+=marker(82,channels[0][0])+marker(92,channels[0][1])
+        for c in (1,2):
+            cod,qcd,_=channels[c]
+            raw+=marker(83,bytes([c,cod[0]&1])+cod[5:])+marker(93,bytes([c])+qcd)
+        for t in range(len(channels[0][2])):
+            payload=b"".join(channels[c][2][t][r] for r in range(max(levels)) for c in range(3) if r<levels[c])
+            raw+=marker(144,struct.pack(">HIBB",t,14+len(payload),0,1))+bytes.fromhex("ff93")+payload
+        raw+=bytes.fromhex("ffd9")
+        single("jpx-"+name,"q 64 0 0 48 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(raw,"/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 32 /Height 24 /Filter /JPXDecode")])
+
 def jpx_quantization_fixtures():
     import struct
     source=Image.new("RGB",(32,24))
@@ -694,6 +748,7 @@ def fixtures():
     calculator_fixtures()
     simple_cff_fixtures()
     cid_cff_fixture()
+    jpx_component_fixtures()
     jpx_quantization_fixtures()
     jpeg2000_fixtures()
     pattern_fixtures()
@@ -977,6 +1032,16 @@ def references(pattern="*.pdf"):
                     pix = pymupdf.Pixmap(src,image.objgen[0])
                     assert (pix.width,pix.height,pix.n)==(32,22,1)
                     image.write(pix.samples)
+                    image.BitsPerComponent=8
+                    doc.save(reference_pdf)
+            if pdf.stem=="jpx-subsampled":
+                # Poppler rejects unequal component dimensions; the fixture's
+                # original independent sample grids define its reference image.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    image.write(bytes(((x//step)*17+(y//step)*29+c*53)%256
+                        for y in range(24) for x in range(32) for c,step in enumerate([1,2,2])))
                     image.BitsPerComponent=8
                     doc.save(reference_pdf)
             if pdf.stem=="jpx-mixed-precision":

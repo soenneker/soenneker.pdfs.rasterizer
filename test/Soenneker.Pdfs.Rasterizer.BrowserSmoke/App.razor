@@ -26,6 +26,17 @@
                     throw new InvalidDataException(reference, error);
                 }
             }
+            using var input = assembly.GetManifestResourceStream("nested-pages.pdf") ?? throw new FileNotFoundException();
+            var pdf = await PdfRasterizer.OpenAsync(input);
+            int pages = 0;
+            foreach (var image in pdf.Render())
+            {
+                using var png = new MemoryStream();
+                await image.WritePngAsync(png);
+                if (png.Length < 33) throw new InvalidDataException("Incomplete PNG output.");
+                pages++;
+            }
+            if (pages != 2) throw new InvalidDataException("Expected two page images.");
             result = $"PASS {references.Length} reference rasters in browser WebAssembly";
         }
         catch (Exception error)
