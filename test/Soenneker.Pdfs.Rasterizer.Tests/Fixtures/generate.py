@@ -333,6 +333,13 @@ def geometric_annotation_fixtures():
             case.append("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>")
         case[5]=f"<< /FT /Btn /Ff {flags} /V /{status} /T (Button) /Kids [5 0 R] >>"
         write("widget-text-button-"+name,case)
+    for name,fit in [("stretch","/S /A /FB true"),("aligned","/S /P /A [1 0]"),("original","/SW /N /A [0 1]")]:
+        case=widget.copy()
+        case[4]=case[4].replace("/BG [1 1 1]",f"/BG [1 1 1] /TP 1 /I 8 0 R /IF << {fit} >>")
+        case[5]="<< /FT /Btn /Ff 65536 /T (Icon) /Kids [5 0 R] >>"
+        case.append(stream("1 0 0 rg 2 4 12 8 re f 0 0 1 rg 2 4 4 3 re f",
+                           "/Type /XObject /Subtype /Form /BBox [2 4 14 12]"))
+        write("widget-icon-"+name,case)
     case=widget.copy()
     case[4]=case[4].replace("[6 16 90 48]","[6 3 90 61]")
     case[5]="<< /FT /Ch /Ff 2097152 /TI 1 /Opt [(Hidden) [(B) (Bravo)] (Charlie) (Delta)] /V [(B) (Delta)] /I [1 3] /Kids [5 0 R] /Q 0 >>"
@@ -628,6 +635,46 @@ def jbig2_symbol_fixture():
     single("jbig2-aggregate","q 74 0 0 16 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 37 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
 
+def jpx_mapping_fixtures():
+    import struct
+    def box(tag, body):
+        return struct.pack(">I", len(body)+8)+tag+body
+    colors = [(216,48,12),(32,172,80),(64,96,220),(160,72,176)]
+    for name in ("palette","order","alpha","premultiplied","ignore-alpha"):
+        mode = "L" if name=="palette" else "RGB" if name=="order" else "RGBA"
+        source=Image.new(mode,(32,24))
+        for y in range(24):
+            for x in range(32):
+                index=(x//8+y//6)%4
+                rgb=colors[index]
+                alpha=[0,64,128,255][y//6]
+                if name=="premultiplied":
+                    rgb=tuple((v*alpha+127)//255 for v in rgb)
+                source.putpixel((x,y),index if mode=="L" else rgb if mode=="RGB" else (*rgb,alpha))
+        emit=io.BytesIO()
+        source.save(emit,format="JPEG2000",num_resolutions=2)
+        raw=emit.getvalue()
+        pos=raw.index(b"jp2h")-4
+        end=pos+int.from_bytes(raw[pos:pos+4],"big")
+        header=raw[pos+8:end]
+        if name=="palette":
+            header=header.replace(box(b"colr",bytes.fromhex("01000000000011")),box(b"colr",bytes.fromhex("01000000000010")))
+            header+=box(b"pclr",struct.pack(">HB",4,3)+bytes([7]*3)+b"".join(bytes(rgb) for rgb in colors))
+            header+=box(b"cmap",b"".join(struct.pack(">HBB",0,1,c) for c in range(3)))
+        if name=="order":
+            header+=box(b"cdef",struct.pack(">H",3)+b"".join(struct.pack(">HHH",c,0,a) for c,a in [(2,1),(0,2),(1,3)]))
+        if mode=="RGBA":
+            definition=box(b"cdef",struct.pack(">H",4)+b"".join(struct.pack(">HHH",c,0,c+1) for c in range(3))
+                           +struct.pack(">HHH",3,2 if name=="premultiplied" else 1,0))
+            if b"cdef" in header:
+                start=header.index(b"cdef")-4
+                header=header[:start]+header[start+int.from_bytes(header[start:start+4],"big"):]
+            header+=definition
+        raw=raw[:pos]+box(b"jp2h",header)+raw[end:]
+        mask={"alpha":1,"premultiplied":2}.get(name,0)
+        single("jpx-map-"+name,"q 64 0 0 48 4 4 cm /Im Do Q",extra="/MediaBox [0 0 72 56] /Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(raw,f"/Type /XObject /Subtype /Image /Width 32 /Height 24 /Filter /JPXDecode /ColorSpace /DeviceRGB /SMaskInData {mask}")])
+
 def jpx_coding_styles():
     import os
     with tempfile.TemporaryDirectory() as directory:
@@ -892,6 +939,7 @@ def fixtures():
     predefined_cmap_fixtures()
     jbig2_symbol_fixture()
     jpx_coding_styles()
+    jpx_mapping_fixtures()
     jpx_component_fixtures()
     jpx_quantization_fixtures()
     jpeg2000_fixtures()
@@ -1170,6 +1218,35 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem.startswith("widget-icon-"):
+                # Paint the specified normal icon directly at the analytically
+                # derived device position. The icon's BBox starts at (2,4).
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    page=doc.pages[0]
+                    page.Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Icon=page.Annots[0].MK.I))
+                    del page["/Annots"]
+                    placement={"stretch":"7 0 0 4 -8 0","aligned":"3.75 0 0 3.75 36.5 2",
+                               "original":"1 0 0 1 5 35"}[pdf.stem.split("-")[-1]]
+                    page.Contents=doc.make_stream(("1 g 6 16 84 32 re f 0 G 1 w 6.5 16.5 83 31 re S q "+placement+" cm /Icon Do Q").encode())
+                    doc.save(reference_pdf)
+            if pdf.stem in ("jpx-map-alpha","jpx-map-premultiplied"):
+                # Poppler ignores embedded JPX opacity here. Flatten the known
+                # source samples onto white, then let Poppler render the PDF.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    data=bytearray()
+                    colors=[(216,48,12),(32,172,80),(64,96,220),(160,72,176)]
+                    for y in range(24):
+                        alpha=[0,64,128,255][y//6]
+                        for x in range(32):
+                            for v in colors[(x//8+y//6)%4]:
+                                data.append(255-alpha+(v*alpha+127)//255)
+                    image.write(bytes(data))
+                    image.BitsPerComponent=8
+                    del image["/SMaskInData"]
+                    doc.save(reference_pdf)
             if pdf.stem.startswith("jbig2-refine-typical"):
                 # Use MuPDF's standalone JBIG2 decoder for typical refinement.
                 # Poppler produces a different bitmap for these two segments.

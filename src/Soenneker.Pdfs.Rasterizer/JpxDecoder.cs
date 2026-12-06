@@ -22,14 +22,16 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
     internal bool HasMixedPrecision { get; private set; }
     private static int U16(ReadOnlySpan<byte> data) => BinaryPrimitives.ReadUInt16BigEndian(data);
     private static int U32(ReadOnlySpan<byte> data) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(data));
+    internal byte[]? Opacity { get; private set; }
     internal int Channels => _channels;
     internal int Precision { get; private set; }
     internal int SampleBits => Precision switch {1 or 2 or 4 => Precision, <=8 => 8, _ => 16};
     private int SampleBytes => Precision <= 8 ? 1 : 2;
 
-    internal byte[] Decode(ReadOnlyMemory<byte> source)
+    internal byte[] Decode(ReadOnlyMemory<byte> source,int maskMode=0,int explicitChannels=0)
     {
         int colorSpace = 0;
+        JpxChannelMap? channelMap=null;
         if (!source.Span.StartsWith(new byte[] { 255, 79 }))
         {
             ReadOnlyMemory<byte> codestream = default;
@@ -47,10 +49,21 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         colorSpace = U32(entry.Span[3..]);
                         if (colorSpace is not (16 or 17)) throw new NotSupportedException("Unsupported JP2 color space.");
                     }
-                    if (kind is 0x70636c72 or 0x636d6170 or 0x63646566) throw new NotSupportedException("Mapped JP2 color or opacity channels.");
+                    if (kind is 0x70636c72 or 0x636d6170 or 0x63646566) (channelMap??=new()).Box(kind,entry);
                 }
             }
             source = codestream;
+        }
+        byte[] Finish(byte[] pixels)
+        {
+            if (channelMap!=null || maskMode!=0)
+            {
+                int colors=explicitChannels!=0?explicitChannels:colorSpace==16?3:colorSpace==17?1:_channels-(maskMode!=0?1:0);
+                pixels=(channelMap??new()).Apply(pixels,checked(width*height),_precision,SampleBits,colors,maskMode,budget,
+                    out int precision,out bool mixed,out var opacity,cancellation);
+                Precision=precision;HasMixedPrecision=mixed;Opacity=opacity;_channels=colors;
+            }
+            return PackSamples(pixels);
         }
         var data = source.Span;
         if (U16(data) != 0xff4f) throw new InvalidDataException("Missing JPEG 2000 codestream.");
@@ -96,18 +109,18 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         continue;
                     }
                     var pixels=parts.Decoder.ColorPixels(planes,tx,ty,ex,ey);
-                    if (tiles.Length == 1) return PackSamples(pixels);
+                    if (tiles.Length == 1) return Finish(pixels);
                     int rowBytes=checked((ex-tx)*_channels*SampleBytes);
                     for(int y=ty;y<ey;y++)
                         pixels.AsSpan((y-ty)*rowBytes,rowBytes).CopyTo(result.AsSpan(((y-imageY)*width+tx-imageX)*_channels*SampleBytes,rowBytes));
                 }
-                return PackSamples(assembled == null ? result : ColorPixels(assembled,imageX,imageY,imageX+width,imageY+height));
+                return Finish(assembled == null ? result : ColorPixels(assembled,imageX,imageY,imageX+width,imageY+height));
             }
             if(marker==0xff93)
             {
                 if(!siz || !cod || !qcd || current==null || tileEnd<pos || tileEnd>data.Length-2)
                     throw new InvalidDataException("Invalid JPEG 2000 tile bounds.");
-                if(colorSpace!=0 && _channels!=(colorSpace==16?3:1)) throw new InvalidDataException("JP2 channel count mismatch.");
+                if(channelMap==null && maskMode==0 && colorSpace!=0 && _channels!=(colorSpace==16?3:1)) throw new InvalidDataException("JP2 channel count mismatch.");
                 current.Packets.Add(source.Slice(pos,tileEnd-pos));
                 pos=tileEnd;current=null;continue;
             }
@@ -128,7 +141,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if(count>65535) throw new InvalidDataException("Too many JPEG 2000 tiles.");
                     tiles=new JpxTileParts[count];
                     _channels = U16(body[34..]);
-                    if (_channels is not (1 or 3 or 4)) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
+                    if (_channels is <1 or >5) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
                     if ((long)width * height * _channels * 32 > budget) throw new InvalidDataException("JPEG 2000 working set exceeds budget.");
                     _precision = new int[_channels]; _dx = new int[_channels]; _dy = new int[_channels];
                     _componentCoding = new JpxDecoder?[_channels];

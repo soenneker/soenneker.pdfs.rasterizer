@@ -871,6 +871,54 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         DrawForm(header, bytes);
     }
 
+    private void DrawButtonIcon(object icon,Dictionary<string,object> appearance,Vector2 lower,Vector2 upper,float border)
+    {
+        var (header,contents)=ReadStream(icon);
+        if (!Equals(header.GetValueOrDefault("/Subtype"),"/Form")) throw new InvalidDataException("Invalid button icon form.");
+        var fit=appearance.TryGetValue("/IF",out var entry)?document.Dictionary(entry):new();
+        if (!GroupFlag(fit,"/FB")) {lower+=new Vector2(border);upper-=new Vector2(border);}
+        var area=upper-lower;
+        if (area.X<=0 || area.Y<=0) return;
+        var (min,max)=Box(header["/BBox"]);
+        var matrix=FormMatrix(header);
+        var p=Vector2.Transform(min,matrix);
+        Vector2 origin=p,end=p;
+        foreach (var corner in new Vector2[]{max,new(min.X,max.Y),new(max.X,min.Y)})
+        {
+            p=Vector2.Transform(corner,matrix);
+            origin=Vector2.Min(origin,p);end=Vector2.Max(end,p);
+        }
+        var extent=end-origin;
+        if (extent.X==0 || extent.Y==0) return;
+        var scale=area/extent;
+        bool resize=fit.GetValueOrDefault("/SW") switch
+        {
+            null or "/A" => true, "/B" => scale.X<1 || scale.Y<1,
+            "/S" => scale.X>1 && scale.Y>1, "/N" => false,
+            _ => throw new InvalidDataException("Invalid icon scaling policy.")
+        };
+        if (!resize) scale=Vector2.One;
+        else if (fit.GetValueOrDefault("/S") is null or "/P") scale=new(Math.Min(scale.X,scale.Y));
+        else if (!Equals(fit["/S"],"/A")) throw new InvalidDataException("Invalid icon scaling type.");
+        var alignment=new Vector2(.5f);
+        if (fit.TryGetValue("/A",out var align))
+        {
+            var fractions=document.ArrayValue(align);
+            if (fractions.Count!=2) throw new InvalidDataException("Invalid icon alignment.");
+            alignment=new(document.Number(fractions[0]),document.Number(fractions[1]));
+            if (alignment!=Vector2.Clamp(alignment,Vector2.Zero,Vector2.One)) throw new InvalidDataException("Invalid icon alignment.");
+        }
+        var saved=(_transform,_clip);
+        AddSubpath([Point(lower.X,lower.Y),Point(upper.X,lower.Y),Point(upper.X,upper.Y),Point(lower.X,upper.Y)]);
+        _clipRule=false;
+        _clip=MakePendingClip();
+        ClearPath();
+        var offset=lower+(area-extent*scale)*alignment-origin*scale;
+        _transform=Matrix3x2.CreateScale(scale)*Matrix3x2.CreateTranslation(offset)*_transform;
+        DrawForm(header,contents);
+        (_transform,_clip)=saved;
+    }
+
     private void DrawTextWidget(Dictionary<string, object> widget, Matrix3x2 pageTransform)
     {
         var field = new PdfTextField(document, widget);
@@ -957,9 +1005,33 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         string text;
         if (field.Button)
         {
-            if (mk.ContainsKey("/I")) throw new NotSupportedException("Push-button icon appearance.");
             string caption = mk.TryGetValue("/CA",out var label) ? field.Label(label) : "";
-            if (field.Push) text = caption;
+            if (field.Push)
+            {
+                int layout=mk.TryGetValue("/TP",out var position)?checked((int)document.Number(position)):0;
+                if (layout is <0 or >6) throw new InvalidDataException("Invalid button caption position.");
+                text=layout==1?"":caption;
+                if (layout!=0 && mk.TryGetValue("/I",out var icon))
+                {
+                    var iconLo=lo;
+                    var iconHi=hi;
+                    if (text.Length>0)
+                    {
+                        float em=field.Appearance().Size;
+                        if (em<=0) em=Math.Min(12,hi.Y-lo.Y);
+                        float labelHeight=Math.Min((hi.Y-lo.Y)/2,1.2f*em+border*2);
+                        float labelWidth=Math.Min((hi.X-lo.X)*.75f,text.Length*em*.6f+border*2+4);
+                        switch (layout)
+                        {
+                            case 2: iconLo.Y=hi.Y=lo.Y+labelHeight;break;
+                            case 3: iconHi.Y=lo.Y=hi.Y-labelHeight;break;
+                            case 4: iconHi.X=lo.X=hi.X-labelWidth;break;
+                            case 5: iconLo.X=hi.X=lo.X+labelWidth;break;
+                        }
+                    }
+                    DrawButtonIcon(icon,mk,iconLo,iconHi,border);
+                }
+            }
             else
             {
                 if (!field.Checked(widget)) return;
@@ -1555,6 +1627,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         var image = new PdfSampledImage(document, header, samples, v => ReadStream(v).Bytes);
         PdfSampledImage? mask = null;
+        byte[]? embeddedOpacity=header.GetValueOrDefault("DecodedJpxOpacity") as byte[];
         bool soft = header.TryGetValue("/SMask", out var maskRef) && !Equals(maskRef, "/None");
         if (soft || header.TryGetValue("/Mask", out maskRef) && document.Resolve(maskRef) is not List<object>)
         {
@@ -1579,7 +1652,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 if (uv.X < 0 || uv.Y < 0 || uv.X >= 1 || uv.Y >= 1) continue;
                 int color = image.Color(uv.X, uv.Y, out bool transparent);
                 if (transparent && !soft) continue;
-                int opacity = 255;
+                int opacity = embeddedOpacity==null?255:embeddedOpacity[
+                    Math.Min((int)((1-uv.Y)*image.Height),image.Height-1)*image.Width+Math.Min((int)(uv.X*image.Width),image.Width-1)];
                 if (mask != null)
                 {
                     int level = mask.Color(uv.X, uv.Y, out bool unpainted);
