@@ -47,6 +47,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     internal RasterImage Render(int index, int dpi)
     {
+        if (document.NeedsDynamicLayout) throw new NotSupportedException("This form requires dynamic layout before its pages can be rendered.");
         var page = document.Page(index);
         if (page.TryGetValue("/Group", out var group))
         {
@@ -444,6 +445,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             _streamBudget += length;
             return;
         }
+        if (coverage == null && _paths.Count == 1 && FillThinRectangle(_paths[0])) return;
         var hits = _fillHits;
         float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
         foreach (var path in _paths)
@@ -499,6 +501,41 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 start = stop;
             }
         }
+    }
+
+    private bool FillThinRectangle(List<Vector2> path)
+    {
+        if (path.Count != 5 || path[4] != path[0]) return false;
+        var a = path[0];
+        var b = path[1];
+        var c = path[2];
+        var d = path[3];
+        if (!(a.X == b.X && b.Y == c.Y && c.X == d.X && d.Y == a.Y ||
+              a.Y == b.Y && b.X == c.X && c.Y == d.Y && d.X == a.X)) return false;
+        var lo = Vector2.Min(a, c);
+        var hi = Vector2.Max(a, c);
+        if (hi.X - lo.X >= 1 && hi.Y - lo.Y >= 1) return false;
+        // Preserve the ordinary center-sampled fill whenever it produces pixels.
+        // Recover area coverage for rules that would disappear between samples.
+        if (Boundary(lo.X, _image.Width) < Boundary(hi.X, _image.Width) &&
+            Boundary(lo.Y, _image.Height) < Boundary(hi.Y, _image.Height)) return false;
+        int left = (int)Math.Clamp(MathF.Floor(lo.X), 0, _image.Width);
+        int right = (int)Math.Clamp(MathF.Ceiling(hi.X), 0, _image.Width);
+        int top = (int)Math.Clamp(MathF.Floor(lo.Y), 0, _image.Height);
+        int bottom = (int)Math.Clamp(MathF.Ceiling(hi.Y), 0, _image.Height);
+        Spend((long)(right - left) * (bottom - top));
+        for (int y = top; y < bottom; y++)
+        {
+            float height = Math.Min(hi.Y, y+1) - Math.Max(lo.Y, y);
+            for (int x = left; x < right; x++)
+            {
+                if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
+                float width = Math.Min(hi.X, x+1) - Math.Max(lo.X, x);
+                int alpha = (int)MathF.Round(255 * width * height);
+                if (alpha > 0) Pixel(x, y, _color, alpha);
+            }
+        }
+        return true;
     }
 
     private static void FillRgb(Span<byte> destination, int color)

@@ -32,7 +32,9 @@ internal sealed class PdfDocument
     }
 
     internal byte[]? SuppliedFont(string name) => _suppliedFonts.GetValueOrDefault(name);
+    internal bool NeedsDynamicLayout { get; }
     internal object? AcroForm { get; }
+    internal Dictionary<string, string>? PreviewSubstitutions { get; private set; }
     internal int Count => _pages.Count;
 
     internal PdfRasterizerLimits Limits { get; }
@@ -40,9 +42,10 @@ internal sealed class PdfDocument
 
     // The indexes and page tree are read-only after construction. Each render
     // has its own cancellation token and parsing allowance, including concurrent renders.
-    internal PdfDocument ForRender(CancellationToken cancellation)
+    internal PdfDocument ForRender(CancellationToken cancellation, Dictionary<string, string>? substitutions = null)
     {
         var view = (PdfDocument)MemberwiseClone();
+        view.PreviewSubstitutions = substitutions;
         view.Budget = new PdfParseBudget(Limits.MaxParsedValues, cancellation);
         return view;
     }
@@ -81,6 +84,7 @@ internal sealed class PdfDocument
             _layerProperties=Dictionary(layers);
             Layers=new(this,_layerProperties,new());
         }
+        NeedsDynamicLayout = catalog.TryGetValue("/NeedsRendering", out var dynamicLayout) && Equals(Resolve(dynamicLayout), "true");
         AcroForm = catalog.GetValueOrDefault("/AcroForm");
         Visit(catalog["/Pages"], new(), new(), 0);
         Budget = new(limits.MaxParsedValues, default);

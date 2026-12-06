@@ -28,6 +28,7 @@ internal sealed class PdfFont
     private readonly float _defaultWidth;
     private readonly int[]? _simpleGlyphs;
     private readonly bool _standard;
+    private readonly string? _substitutedFont;
 
     internal PdfFont(PdfDocument document, Dictionary<string, object> font, Func<object, byte[]> readStream)
     {
@@ -119,7 +120,26 @@ internal sealed class PdfFont
             {
                 var name = (string)font["/BaseFont"];
                 var supplied = document.SuppliedFont(name);
-                Outlines = supplied == null ? StandardPdfFonts.Get(name) : new TrueTypeFont(supplied, false);
+                Outlines = supplied == null ? StandardPdfFonts.Find(name) : new TrueTypeFont(supplied, false);
+                if (Outlines == null)
+                {
+                    if (document.PreviewSubstitutions == null) throw new NotSupportedException($"Unsupported unembedded font {name}.");
+                    var metadata = font.TryGetValue("/FontDescriptor", out var entry) ? document.Dictionary(entry) : null;
+                    int flags = metadata?.TryGetValue("/Flags", out var bits) == true ? (int)document.Number(bits) : 0;
+                    if ((flags & 4) != 0) throw new NotSupportedException($"Missing symbolic font {name}.");
+                    string family = (flags & 1) != 0 ? "/Courier" : (flags & 2) != 0 ? "/Times" : "/Helvetica";
+                    bool bold = (flags & 262144) != 0 || (metadata?.TryGetValue("/FontWeight", out var weight) == true && document.Number(weight) >= 600);
+                    bool italic = (flags & 64) != 0;
+                    string slant = family == "/Times" ? "Italic" : "Oblique";
+                    string fallback = family + ((bold, italic) switch
+                    {
+                        (true, true) => "-Bold" + slant, (true, false) => "-Bold",
+                        (false, true) => "-" + slant, _ => family == "/Times" ? "-Roman" : ""
+                    });
+                    Outlines = StandardPdfFonts.Find(fallback)!;
+                    _substitutedFont = name;
+                    document.PreviewSubstitutions[name] = fallback;
+                }
                 _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font.GetValueOrDefault("/Encoding"), name is "/Symbol" or "/ZapfDingbats" ? name + "Encoding" : "/StandardEncoding"));
                 return;
             }
@@ -196,7 +216,13 @@ internal sealed class PdfFont
 
     internal int Glyph(int code)
     {
-        if (!Composite) return _simpleGlyphs?[code] ?? TrueType.GlyphForByte((byte)code);
+        if (!Composite)
+        {
+            int glyph = _simpleGlyphs?[code] ?? TrueType.GlyphForByte((byte)code);
+            if (glyph == 0 && _substitutedFont != null)
+                throw new NotSupportedException($"Missing glyph for character code {code} in substitute for {_substitutedFont}.");
+            return glyph;
+        }
         if (Cff != null) return Cff.Glyph(code);
         return _glyphMap == null ? code : BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * code));
     }

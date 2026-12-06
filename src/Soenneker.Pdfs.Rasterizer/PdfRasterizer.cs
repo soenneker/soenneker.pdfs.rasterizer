@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Collections.ObjectModel;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -101,6 +102,27 @@ public sealed class PdfRasterizer
         cancellationToken.ThrowIfCancellationRequested();
         try { return new PageRenderer(_document.ForRender(cancellationToken), cancellationToken).Render(pageIndex, dpi); }
         catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF page.", error); }
+    }
+
+    /// <summary>Previews one page, reporting substitutions and page-level failures. Cancellation and invalid arguments propagate to the caller.</summary>
+    public PdfPagePreview RenderPagePreview(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, PageCount);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpi);
+        cancellationToken.ThrowIfCancellationRequested();
+        var substitutions = new Dictionary<string, string>(StringComparer.Ordinal);
+        var diagnostics = new ReadOnlyDictionary<string, string>(substitutions);
+        try
+        {
+            var document = _document.ForRender(cancellationToken, substitutions);
+            var image = new PageRenderer(document, cancellationToken).Render(pageIndex, dpi);
+            return new PdfPagePreview(pageIndex, image, null, diagnostics);
+        }
+        catch (Exception error) when (error is InvalidDataException or NotSupportedException || IsSyntaxError(error))
+        {
+            return new PdfPagePreview(pageIndex, null, error.Message, diagnostics);
+        }
     }
 
     /// <summary>Renders at the requested DPI with one, two, three, or four samples per pixel axis.

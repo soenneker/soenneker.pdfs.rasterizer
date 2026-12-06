@@ -8,9 +8,9 @@ internal static class StandardPdfFonts
 {
     private static readonly ConcurrentDictionary<string, Lazy<TrueTypeFont>> Fonts = new();
 
-    internal static TrueTypeFont Get(string name)
+    internal static TrueTypeFont? Find(string name)
     {
-        string file = name switch
+        string? file = name switch
         {
             "/Symbol" => "Symbol",
             "/ZapfDingbats" => "ZapfDingbats",
@@ -26,9 +26,9 @@ internal static class StandardPdfFonts
             "/Courier-Bold" or "/CourierNewPS-BoldMT" => "Mono-Bold",
             "/Courier-Oblique" or "/CourierNewPS-ItalicMT" => "Mono-Italic",
             "/Courier-BoldOblique" or "/CourierNewPS-BoldItalicMT" => "Mono-BoldItalic",
-            _ => throw new NotSupportedException($"Unsupported unembedded font {name}.")
+            _ => null
         };
-        return Fonts.GetOrAdd(file, static f => new Lazy<TrueTypeFont>(() => Load(f))).Value;
+        return file == null ? null : Fonts.GetOrAdd(file, static f => new Lazy<TrueTypeFont>(() => Load(f))).Value;
     }
 
     private static TrueTypeFont Load(string file)

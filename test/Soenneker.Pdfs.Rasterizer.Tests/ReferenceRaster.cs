@@ -27,7 +27,27 @@ internal static class ReferenceRaster
             font.CopyTo(data);
             pdf = pdf.WithTrueTypeFont("Anchors", data.ToArray());
         }
-        var rendered = pdf.RenderPage(page, dpi);
+        RasterImage rendered;
+        if (name.StartsWith("preview-substitute-", StringComparison.Ordinal))
+        {
+            var preview = pdf.RenderPagePreview(page, dpi);
+            if (preview.FontSubstitutions["/AbsentFace"] != (name.EndsWith("serif", StringComparison.Ordinal) ? "/Times-Italic" : "/Courier-Bold"))
+                throw new Exception("Unexpected substitute font.");
+            rendered = preview.Image ?? throw new Exception(preview.Failure);
+        }
+        else if (name == "preview-page-recovery")
+        {
+            var first = pdf.RenderPagePreview(0, dpi);
+            if (first.Image != null || first.Failure?.Contains("UnknownPaint", StringComparison.Ordinal) != true)
+                throw new Exception("Expected an unavailable first page.");
+            using var dynamicInput = open("unsupported-dynamic-form.pdf");
+            var dynamicPage = new PdfRasterizer(dynamicInput).RenderPagePreview();
+            if (dynamicPage.Image != null || dynamicPage.Failure?.Contains("dynamic layout", StringComparison.Ordinal) != true)
+                throw new Exception("Dynamic form was presented as a static preview.");
+            var second = pdf.RenderPagePreview(page, dpi);
+            rendered = second.Image ?? throw new Exception(second.Failure);
+        }
+        else rendered = pdf.RenderPage(page, dpi);
         using var golden = open(reference);
         using var unzip = new GZipStream(golden, CompressionMode.Decompress);
         using var ppm = new MemoryStream();
@@ -40,7 +60,7 @@ internal static class ReferenceRaster
         if (expected.Length != actual.Length) throw new Exception("Invalid reference raster.");
         bool shapes = name.StartsWith("annotation-line-",StringComparison.Ordinal) || name.StartsWith("annotation-markup-", StringComparison.Ordinal) || name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name is "triangle" or "annotation-auto-circle";
         bool functionMesh = name.StartsWith("mesh-function-", StringComparison.Ordinal);
-        bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
+        bool standardFont = name.StartsWith("preview-substitute-", StringComparison.Ordinal) || name.StartsWith("standard-", StringComparison.Ordinal);
         bool chrome = name == "chrome-photo-record";
         bool text = name.StartsWith("annotation-free-text",StringComparison.Ordinal) || chrome || standardFont || name.StartsWith("predefined-", StringComparison.Ordinal) || name.StartsWith("type1-", StringComparison.Ordinal) || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("widget-text", StringComparison.Ordinal) || name.StartsWith("reportlab-", StringComparison.Ordinal);
         int different = 0;

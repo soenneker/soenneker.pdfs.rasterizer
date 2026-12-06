@@ -50,6 +50,23 @@ def single(name, ops, *, extra="", inherited="", contents="4 0 R", objects=(), c
                  stream(ops, compressed=compressed), *objects])
 
 
+def preview_fixtures():
+    single("subpixel-table-rules","0 g 8 16.0625 64 .125 re f 12.8125 24 .125 24 re f")
+    write("preview-page-recovery",[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 96 64] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",stream("UnknownPaint"),
+        "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",stream("0 0 1 rg 8 8 24 48 re f")])
+    write("unsupported-dynamic-form",[
+        "<< /Type /Catalog /Pages 2 0 R /NeedsRendering true /AcroForm << /Fields [] /XFA 5 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 96 64] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",stream(""),stream("<xdp:xdp xmlns:xdp='http://ns.adobe.com/xdp/'/>")])
+    for name,flags in [("serif",98),("mono",262177)]:
+        single("preview-substitute-"+name,"BT /F 18 Tf 6 28 Td (Acme) Tj ET",
+               extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
+                   "<< /Type /Font /Subtype /TrueType /BaseFont /AbsentFace /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                   f"<< /Type /FontDescriptor /FontName /AbsentFace /Flags {flags} /FontBBox [-50 -200 1100 800] /Ascent 800 /Descent -200 /ItalicAngle 0 /CapHeight 700 /StemV 70 >>"])
+
 def customer_upload_fixtures():
     samples = bytes([0x1b, 0xe4])
     palette = bytes.fromhex("002040 e0a040 008040 e00040")
@@ -1361,6 +1378,7 @@ def fixtures():
     isolated_group_fixture()
     blend_fixtures()
     bars = "0 0 1 rg 8 8 20 16 re f 1 0 0 rg 28 18 20 30 re f"
+    preview_fixtures()
     customer_upload_fixtures()
     photographic_fixtures()
     single("stroke-dash-odd", "4 w [8 4 2] 3 d 4 16 m 40 16 l 40 48 l 88 48 l S")
@@ -1601,6 +1619,8 @@ def standard_font_reference(pdf, destination):
             else:
                 content="0 0 1 rg BT /F 16 Tf 8 26 Td (A) Tj ET 1 0 0 rg BT /F 12 Tf 18.672 26 Td (B) Tj ET 0 0 1 rg BT /F 16 Tf 26.676 26 Td (C) Tj ET"
             page.Contents=doc.make_stream((border+content).encode())
+        if pdf.stem.startswith("preview-substitute-"):
+            font.BaseFont=q.Name("/Times-Italic" if pdf.stem.endswith("serif") else "/Courier-Bold")
         name = str(font.BaseFont)[1:]
         if name in ("Symbol", "ZapfDingbats"):
             from symbol_fonts import original
@@ -1643,6 +1663,18 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem=="subpixel-table-rules":
+                for dpi in (72,144):
+                    scale=dpi//72
+                    w,h=96*scale,64*scale
+                    pixels=bytearray([255])*(w*h*3)
+                    for x,y,dx,dy in [(8,16.0625,64,.125),(12.8125,24,.125,24)]:
+                        for row in range(h):
+                            for col in range(w):
+                                area=max(0,min(col+1,(x+dx)*scale)-max(col,x*scale))*max(0,min(h-row,(y+dy)*scale)-max(h-row-1,y*scale))
+                                if area: pixels[(row*w+col)*3:(row*w+col)*3+3]=bytes([255-round(255*area)])*3
+                    (ROOT/f"{pdf.stem}-{dpi}-1.ppm.gz").write_bytes(gzip.compress(f"P6\n{w} {h}\n255\n".encode()+pixels,mtime=0))
+                continue
             if pdf.stem.startswith("interpolation-"):
                 # PDF leaves the interpolation kernel to the renderer. Use the
                 # known four texels to independently integrate the bilinear color
@@ -1913,7 +1945,7 @@ def references(pattern="*.pdf"):
                 reference_pdf = ROOT / "packed-gray-16.pdf"
                 with pymupdf.open(pdf) as filtered, pymupdf.open(reference_pdf) as plain:
                     assert filtered[0].get_pixmap().samples == plain[0].get_pixmap().samples
-            if pdf.stem.startswith(("standard-", "widget-text")):
+            if pdf.stem.startswith(("preview-substitute-", "standard-", "widget-text")):
                 reference_pdf = Path(temporary) / (pdf.stem+".pdf")
                 standard_font_reference(pdf,reference_pdf)
             for dpi in (72,144):
@@ -1956,6 +1988,7 @@ def references(pattern="*.pdf"):
                 subprocess.run(["pdftoppm", "-r", str(dpi*scale), "-cropbox", "-aa", "no", "-aaVector", "no",
                                 str(reference_pdf), str(prefix)], check=True)
                 for ppm in sorted(prefix.parent.glob(prefix.name+"-*.ppm")):
+                    if pdf.stem=="preview-page-recovery" and ppm.name.endswith("-1.ppm"): continue
                     # Sample pixel centers to compare the same unantialiased coverage convention.
                     with Image.open(ppm) as large:
                         width, height = (large.width+scale-1)//scale, (large.height+scale-1)//scale
