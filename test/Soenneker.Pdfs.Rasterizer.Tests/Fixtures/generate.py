@@ -362,6 +362,36 @@ def function_surface_fixtures():
            objects=[stream(bytes(v for xy in [(0,0),(96,0),(0,64),(96,64)] for v in (*xy,255,0,0,0)),
             "/ShadingType 5 /ColorSpace /DeviceCMYK /BBox [8 8 72 48] /VerticesPerRow 2 /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 255 0 255 0 1 0 1 0 1 0 1]")])
 
+def line_detail_fixtures():
+    for name,options in [("leaders","/LL 8 /LLE 3"),("arrows","/LE [/OpenArrow /ClosedArrow]"),
+                         ("markers","/LE [/Square /Diamond]"),("reversed","/LE [/ROpenArrow /RClosedArrow]"),
+                         ("bars","/LE [/Slash /Butt]"),("circle","/LE [/None /Circle]")]:
+        single("annotation-line-"+name,"",extra="/Annots [5 0 R]",objects=[
+            "<< /Type /Annot /Subtype /Line /Rect [4 4 92 60] /L [20 24 76 24] /C [1 0 0] /IC [0 1 0] /BS << /W 2 >> "+options+" >>"])
+
+def layer_context_fixtures():
+    for name,category,props in [
+        ("zoom","Zoom",["/min 1 /max 2","/min 2 /max 3","/min 3"]),
+        ("language","Language",["/Lang (en-GB) /Preferred /ON","/Lang (en-US)","/Lang (de-DE)"]),
+        ("preferred","Language",["/Lang (en-GB) /Preferred /ON","/Lang (en-US)","/Lang (de-DE)"]),
+        ("organization","User",["/Type /Org /Name [(Blue) (Green)]","/Type /Org /Name (Red)","/Type /Org /Name (Yellow)"])]:
+        groups="[5 0 R 6 0 R 7 0 R]"
+        objects=[f"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs {groups} /D << /BaseState /OFF /AS [<< /Event /View /Category [/{category}] /OCGs {groups} >>] >> >> >>",
+                 "<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 96 64] >>",
+                 "<< /Type /Page /Parent 2 0 R /Resources << /Properties << /A 5 0 R /B 6 0 R /C 7 0 R >> >> /Contents 4 0 R >>",
+                 stream("/OC /A BDC 1 0 0 rg 8 8 20 32 re f EMC /OC /B BDC 0 1 0 rg 32 8 20 32 re f EMC /OC /C BDC 0 0 1 rg 56 8 20 32 re f EMC")]
+        for i,detail in enumerate(props):
+            objects.append(f"<< /Type /OCG /Name (Layer{i}) /Usage << /{category} << {detail} >> >> >>")
+        write("layer-context-"+name,objects)
+
+def free_text_fixtures():
+    single("annotation-free-text","",extra="/Annots [5 0 R]",objects=[
+        "<< /Type /Annot /Subtype /FreeText /Rect [8 8 80 48] /Contents (AB) /DA (/Helv 16 Tf 0 g) /BS << /W 0 >> /C [1 1 0] >>"])
+    single("annotation-free-text-callout","",extra="/Annots [5 0 R]",objects=[
+        "<< /Type /Annot /Subtype /FreeText /Rect [4 4 84 52] /RD [32 0 0 20] /CL [8 8 20 8 36 28] /LE /None /IT /FreeTextCallout /Contents () /DA (/Helv 12 Tf 0 g) /C [1 1 0] /BS << /W 2 >> >>"])
+    single("annotation-free-text-aligned","",extra="/Annots [5 0 R]",objects=[
+        "<< /Type /Annot /Subtype /FreeText /Rect [8 8 80 48] /Contents (ACME) /DA (/Helv 12 Tf 0 0 1 rg) /Q 2 /BS << /W 0 >> /C [1 1 1] >>"])
+
 def fixed_annotation_fixtures():
     for name,flags,angle in [("zoom",8,0),("rotate",16,90),("both",24,270)]:
         single("annotation-fixed-"+name,"",extra=f"/Rotate {angle} /Annots [5 0 R]",
@@ -497,6 +527,11 @@ def geometric_annotation_fixtures():
         "<< /FT /Tx /T (Company) /V (ACME) /Kids [5 0 R] /Q 1 >>",
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
     write("widget-text",widget)
+    for name,style in [("dashed","/D /D [4 2]"),("underlined","/U"),("beveled","/B"),("inset","/I")]:
+        case=widget.copy()
+        case[4]=case[4].replace("/W 1 /S /S","/W 2 /S "+style).replace("/BG [1 1 1]","/BG [.75 .75 .75]")
+        case[5]=case[5].replace("/V (ACME)","/V ()")
+        write("widget-border-"+name,case)
     case=widget.copy()
     case[5]=case[5].replace("/FT /Tx","/FT /Tx /Ff 33554432")
     write("widget-text-rich-plain-value",case)
@@ -1166,6 +1201,9 @@ def text_clip_fixtures():
             doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
 
 def fixtures():
+    layer_context_fixtures()
+    line_detail_fixtures()
+    free_text_fixtures()
     default_color_fixtures()
     special_mesh_fixtures()
     calibrated_fixtures()
@@ -1529,6 +1567,15 @@ def references(pattern="*.pdf"):
                     image.ColorSpace=pikepdf.Name.DeviceRGB
                     image.BitsPerComponent=8
                     doc.save(reference_pdf)
+            if pdf.stem=="annotation-free-text-callout":
+                # Explicit paths for the leader and inset text rectangle avoid
+                # viewer-specific choices when synthesizing the callout.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    page=doc.pages[0]
+                    del page["/Annots"]
+                    page.Contents=doc.make_stream(b"0 G 2 w 8 8 m 20 8 l 36 28 l S 1 1 0 rg 36 24 48 28 re f 37 25 46 26 re S")
+                    doc.save(reference_pdf)
             if pdf.stem.startswith("widget-cid-"):
                 # The field value is A, B and a surrogate-pair character. Draw
                 # their known two-byte PDF codes with the original embedded font.
@@ -1538,6 +1585,14 @@ def references(pattern="*.pdf"):
                     del page["/Annots"]
                     page.Resources=doc.Root.AcroForm.DR
                     page.Contents=doc.make_stream(b"BT /F 16 Tf 8 26 Td <010001010102> Tj ET")
+                    doc.save(reference_pdf)
+            if pdf.stem.startswith("layer-context-"):
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    config=doc.Root.OCProperties.D
+                    index=1 if pdf.stem.endswith(("zoom","language")) else 0
+                    config.ON=pikepdf.Array([doc.Root.OCProperties.OCGs[index]])
+                    del config["/AS"]
                     doc.save(reference_pdf)
             if pdf.stem=="layer-usage":
                 # pdftoppm uses the base state without applying /AS View events.

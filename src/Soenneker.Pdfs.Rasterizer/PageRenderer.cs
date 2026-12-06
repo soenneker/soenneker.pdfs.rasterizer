@@ -1007,6 +1007,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 }
                 else if (annotation.TryGetValue("/Border", out var border) && document.ArrayValue(border) is { Count: >= 3 } values && document.Number(values[2]) == 0) return;
             }
+            if (Equals(annotation.GetValueOrDefault("/Subtype"),"/FreeText"))
+            {
+                DrawFreeText(annotation,pageTransform);
+                return;
+            }
             if (Equals(annotation.GetValueOrDefault("/Subtype"), "/Widget"))
                 DrawTextWidget(annotation, pageTransform);
             else DrawSimpleAnnotation(annotation, pageTransform);
@@ -1090,7 +1095,57 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         (_transform,_clip)=saved;
     }
 
-    private void DrawTextWidget(Dictionary<string, object> widget, Matrix3x2 pageTransform)
+    private void DrawFreeText(Dictionary<string,object> annotation,Matrix3x2 pageTransform)
+    {
+        var field=new Dictionary<string,object>(annotation) {["/FT"]="/Tx",["/Ff"]="4096"};
+        if (annotation.TryGetValue("/Contents",out var contents)) field["/V"]=contents;
+        if (annotation.TryGetValue("/RC",out var rich))
+        {
+            field["/RV"]=rich;
+            field["/Ff"]="33558528";
+        }
+        var appearance=new Dictionary<string,object>();
+        if (annotation.TryGetValue("/C",out var fill)) appearance["/BG"]=fill;
+        if (annotation.TryGetValue("/Rotate",out var rotation)) appearance["/R"]=rotation;
+        float width=annotation.TryGetValue("/BS",out var borderStyle) &&
+            document.Dictionary(borderStyle).TryGetValue("/W",out var w)?document.Number(w):1;
+        if (!annotation.ContainsKey("/BS") && annotation.TryGetValue("/Border",out var border) && document.ArrayValue(border) is {Count:>=3} b)
+            width=document.Number(b[2]);
+        if (width<0) throw new InvalidDataException("Invalid free text border.");
+        var textField=new PdfTextField(document,field,v=>ReadStream(v).Bytes);
+        var (fontName,_,color)=textField.Appearance();
+        var ink=color.Select(c=>(object)c.ToString(CultureInfo.InvariantCulture)).ToList();
+        if (width>0) appearance["/BC"]=ink;
+        if (annotation.TryGetValue("/CL",out var callout))
+        {
+            var vertices=document.ArrayValue(callout);
+            if (vertices.Count is not (4 or 6)) throw new InvalidDataException("Invalid free text callout.");
+            var leader=new Dictionary<string,object>(annotation) {["/Subtype"]="/PolyLine",["/Vertices"]=vertices,
+                ["/C"]=ink,["/IC"]=ink,["/LE"]=new List<object> {annotation.GetValueOrDefault("/LE")??"/None","/None"}};
+            DrawSimpleAnnotation(leader,pageTransform);
+        }
+        if (annotation.TryGetValue("/RD",out var rd))
+        {
+            var (lo,hi)=Box(annotation["/Rect"]);
+            var delta=PdfShadingFunction.Numbers(document,rd,4);
+            if (delta.Any(v=>v<0)) throw new InvalidDataException("Negative free text inset.");
+            field["/Rect"]=new[]{lo.X+delta[0],lo.Y+delta[3],hi.X-delta[2],hi.Y-delta[1]}
+                .Select(v=>(object)v.ToString(CultureInfo.InvariantCulture)).ToList();
+        }
+        if (!field.ContainsKey("/BS")) field["/BS"]=new Dictionary<string,object> {["/W"]=width.ToString(CultureInfo.InvariantCulture)};
+        field["/MK"]=appearance;
+        var resources=new Dictionary<string,object>(_resources);
+        var fonts=resources.TryGetValue("/Font",out var faces)?new Dictionary<string,object>(document.Dictionary(faces)):new();
+        if (!fonts.ContainsKey(fontName))
+        {
+            string face=fontName switch {"/Helv"=>"/Helvetica","/TiRo"=>"/Times-Roman","/Cour"=>"/Courier",_=>fontName};
+            fonts[fontName]=new Dictionary<string,object> {["/Subtype"]="/Type1",["/BaseFont"]=face,["/Encoding"]="/WinAnsiEncoding"};
+        }
+        resources["/Font"]=fonts;
+        DrawTextWidget(field,pageTransform,resources);
+    }
+
+    private void DrawTextWidget(Dictionary<string, object> widget, Matrix3x2 pageTransform,Dictionary<string,object>? freeTextResources=null)
     {
         var field = new PdfTextField(document, widget, value=>ReadStream(value).Bytes);
         var (lo, hi) = Box(widget["/Rect"]);
@@ -1100,6 +1155,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _clip = null;
         _softMask = null;
         _alpha = (255, 255, "/Normal");
+        if (widget.TryGetValue("/CA",out var opacity)) _alpha.Fill=_alpha.Stroke=(int)Math.Round(255*Math.Clamp(document.Number(opacity),0,1));
         _components = (new(1), new(1));
         void Rect(Vector2 min, Vector2 max) =>
             AddSubpath([Point(min.X,min.Y), Point(max.X,min.Y), Point(max.X,max.Y), Point(min.X,max.Y), Point(min.X,min.Y)]);
@@ -1160,18 +1216,41 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (mk.TryGetValue("/BC", out var borderColor) && document.ArrayValue(borderColor) is { Count: > 0 } bc)
         {
             border = 1;
+            string borderKind="/S";
+            List<object>? dash=null;
             if (widget.TryGetValue("/BS", out var borderStyle))
             {
                 var bs = document.Dictionary(borderStyle);
-                if (bs.TryGetValue("/S", out var style) && !Equals(document.Resolve(style), "/S"))
-                    throw new NotSupportedException("Unsupported widget border style.");
+                if (bs.TryGetValue("/S",out var style)) borderKind=(string)document.Resolve(style);
+                if (borderKind=="/D") dash=bs.TryGetValue("/D",out var pattern)?document.ArrayValue(pattern):["3"];
                 if (bs.TryGetValue("/W", out var width)) border = document.Number(width);
             }
             if (border < 0) throw new InvalidDataException("Negative widget border.");
             if (border > 0)
             {
                 _stroke = new(Color(bc.Select(document.Number).ToArray()), border, 0, 0, 10);
-                Outline(lo + new Vector2(border / 2), hi - new Vector2(border / 2)); Stroke();
+                if (dash!=null) SetDash(dash,0);
+                if (borderKind=="/U")
+                    AddSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y)]);
+                else if (borderKind is "/S" or "/D")
+                    Outline(lo + new Vector2(border / 2), hi - new Vector2(border / 2));
+                else if (borderKind is not ("/B" or "/I")) throw new InvalidDataException("Invalid widget border style.");
+                if (borderKind is not ("/B" or "/I")) Stroke();
+                if (borderKind is "/B" or "/I")
+                {
+                    float w=Math.Min(border,Math.Min(hi.X-lo.X,hi.Y-lo.Y)/4);
+                    var a=lo;var b=hi;
+                    int dark=(_stroke.Color>>1)&0x7f7f7f;
+                    int light=dark+0x808080;
+                    bool inset=borderKind=="/I";
+                    _color=inset?dark:light;
+                    AddSubpath([Point(a.X,a.Y),Point(a.X,b.Y),Point(b.X,b.Y),Point(b.X-w,b.Y-w),Point(a.X+w,b.Y-w),Point(a.X+w,a.Y+w)]);
+                    Fill(false);ClearPath();
+                    _color=inset?light:dark;
+                    AddSubpath([Point(a.X,a.Y),Point(b.X,a.Y),Point(b.X,b.Y),Point(b.X-w,b.Y-w),Point(b.X-w,a.Y+w),Point(a.X+w,a.Y+w)]);
+                    Fill(false);ClearPath();
+                    border*=2;
+                }
             }
         }
         string text;
@@ -1221,7 +1300,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var (fontName, size, color) = field.Appearance();
         _color = Color(color);
         var previousResources = _resources;
-        _resources = field.Resources;
+        _resources = freeTextResources??field.Resources;
         if (field.Button && !field.Push)
         {
             fontName="/ButtonMark";
@@ -1247,7 +1326,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         float Width(char token)=>encoding?.Width(token)??font.Width(token);
         void PaintLabel(string label)=>ShowText(encoding?.Bytes(label)??label);
         var codes=Encode(text);
-        float margin = Math.Max(1, border) * 2;
+        float margin = freeTextResources==null?Math.Max(1,border)*2:border;
         float available = Math.Max(0, hi.X - lo.X - 2 * margin);
         float height = hi.Y - lo.Y - 2 * margin;
         if (size == 0)
@@ -1266,7 +1345,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 ClearPath();
             }
             _style = _style with { Size = size };
-            float baseline = field.Multiline ? hi.Y - margin - size - border : (hi.Y + lo.Y) / 2 - .375f * size;
+            float baseline = field.Multiline ? hi.Y - margin - size - (freeTextResources==null?border:0) : (hi.Y + lo.Y) / 2 - .375f * size;
             int start = 0;
             if (field.IsList)
             {
@@ -1456,7 +1535,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var subtype = document.Resolve(annotation["/Subtype"]);
         if (subtype is not ("/Square" or "/Circle" or "/Line" or "/Ink" or "/Polygon" or "/PolyLine" or "/Link" or "/Highlight" or "/Underline" or "/StrikeOut" or "/Squiggly"))
             throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
-        PdfDocument.Reject(annotation, "/BE", "/LE", "/LL", "/LLE", "/Cap");
+        PdfDocument.Reject(annotation, "/BE");
+        if (GroupFlag(annotation,"/Cap")) throw new NotSupportedException("Captioned line annotation.");
         var (lo, hi) = Box(annotation["/Rect"]);
         ClearPath();
         _transform = pageTransform;
@@ -1485,6 +1565,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             };
         }
         int? line = Color("/C", 0), fill = Color("/IC", null);
+        float radiusX=0,radiusY=0;
+        bool underline=false;
         _stroke = new(line ?? 0, 1, 0, 0, 10);
         if (annotation.TryGetValue("/BS", out var style))
         {
@@ -1492,15 +1574,17 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (bs.TryGetValue("/W", out var width)) _stroke = _stroke with { Width = document.Number(width) };
             if (bs.TryGetValue("/S", out var borderStyle) && document.Resolve(borderStyle) is not "/S")
             {
-                if (!Equals(document.Resolve(borderStyle), "/D")) throw new NotSupportedException("Unsupported annotation border style.");
-                SetDash(bs.TryGetValue("/D", out var d) ? document.ArrayValue(d) : ["3"], 0);
+                if (Equals(document.Resolve(borderStyle),"/U")) underline=true;
+                else if (Equals(document.Resolve(borderStyle),"/D")) SetDash(bs.TryGetValue("/D",out var d)?document.ArrayValue(d):["3"],0);
+                else throw new NotSupportedException("Unsupported annotation border style.");
             }
         }
         else if (annotation.TryGetValue("/Border", out var border))
         {
             var b = document.ArrayValue(border);
             if (b.Count is < 3 or > 4) throw new InvalidDataException("Invalid annotation border.");
-            if (document.Number(b[0]) != 0 || document.Number(b[1]) != 0) throw new NotSupportedException("Rounded annotation border.");
+            radiusX=document.Number(b[0]); radiusY=document.Number(b[1]);
+            if (radiusX<0 || radiusY<0) throw new InvalidDataException("Negative annotation corner radius.");
             _stroke = _stroke with { Width = document.Number(b[2]) };
             if (b.Count == 4) SetDash(document.ArrayValue(b[3]), 0);
         }
@@ -1594,15 +1678,107 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 Curve(Current[^1], At(-1, -k), At(-k, -1), At(0, -1), 0);
                 Curve(Current[^1], At(k, -1), At(1, -k), At(1, 0), 0);
             }
+            else if (underline) AddSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y)]);
+            else if (radiusX>0 && radiusY>0)
+            {
+                float rx=Math.Min(radiusX,(hi.X-lo.X)/2),ry=Math.Min(radiusY,(hi.Y-lo.Y)/2);
+                const float k=.55228475f;
+                AddSubpath([Point(lo.X+rx,lo.Y),Point(hi.X-rx,lo.Y)]);
+                Curve(Current[^1],Point(hi.X-rx+k*rx,lo.Y),Point(hi.X,lo.Y+ry-k*ry),Point(hi.X,lo.Y+ry),0);
+                LineTo(Point(hi.X,hi.Y-ry));
+                Curve(Current[^1],Point(hi.X,hi.Y-ry+k*ry),Point(hi.X-rx+k*rx,hi.Y),Point(hi.X-rx,hi.Y),0);
+                LineTo(Point(lo.X+rx,hi.Y));
+                Curve(Current[^1],Point(lo.X+rx-k*rx,hi.Y),Point(lo.X,hi.Y-ry+k*ry),Point(lo.X,hi.Y-ry),0);
+                LineTo(Point(lo.X,lo.Y+ry));
+                Curve(Current[^1],Point(lo.X,lo.Y+ry-k*ry),Point(lo.X+rx-k*rx,lo.Y),Current[0],0);
+            }
             else AddSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y), Point(lo.X, lo.Y)]);
         }
         else if (subtype is "/Ink")
         {
             foreach (var stroke in document.ArrayValue(annotation["/InkList"])) Path(stroke, false);
         }
+        else if (Equals(subtype,"/Line") && (annotation.ContainsKey("/LL") || annotation.ContainsKey("/LLE")))
+        {
+            var coords=PdfShadingFunction.Numbers(document,annotation["/L"],4);
+            Vector2 a=new((float)coords[0],(float)coords[1]),b=new((float)coords[2],(float)coords[3]);
+            if (a==b) return;
+            var direction=Vector2.Normalize(b-a);
+            var normal=new Vector2(-direction.Y,direction.X);
+            float leader=annotation.TryGetValue("/LL",out var ll)?document.Number(ll):0;
+            float extension=annotation.TryGetValue("/LLE",out var lle)?document.Number(lle):0;
+            float offset=annotation.TryGetValue("/LLO",out var llo)?document.Number(llo):0;
+            if (extension<0 || offset<0) throw new InvalidDataException("Invalid annotation leader length.");
+            normal*=Math.Sign(leader);
+            float length=Math.Abs(leader);
+            Vector2 Map(Vector2 pt)=>Vector2.Transform(pt,_transform);
+            AddSubpath([Map(a+normal*(length+offset)),Map(b+normal*(length+offset))]);
+            foreach (var pt in new[]{a,b}) AddSubpath([Map(pt+normal*offset),Map(pt+normal*(length+extension+offset))]);
+        }
         else Path(annotation[subtype is "/Line" ? "/L" : "/Vertices"], subtype is "/Polygon");
         if (fill.HasValue && subtype is ("/Circle" or "/Square" or "/Polygon")) { _color = fill.Value; Fill(false); }
         if (line.HasValue && _stroke.Width > 0) Stroke();
+        ClearPath();
+        if (annotation.TryGetValue("/LE",out var endings) && subtype is "/Line" or "/PolyLine")
+        {
+            var pair=document.ArrayValue(endings);
+            var points=document.ArrayValue(annotation[subtype is "/Line"?"/L":"/Vertices"]);
+            if (pair.Count!=2 || points.Count<4) throw new InvalidDataException("Invalid annotation line endings.");
+            Vector2 At(int i)=>new(document.Number(points[i]),document.Number(points[i+1]));
+            Vector2 a=At(0),b=At(points.Count-2),an=At(2),bn=At(points.Count-4);
+            if (subtype is "/Line" && annotation.TryGetValue("/LL",out var ll) && a!=b)
+            {
+                var d=Vector2.Normalize(b-a);
+                float length=document.Number(ll);
+                float offset=annotation.TryGetValue("/LLO",out var llo)?document.Number(llo):0;
+                var shift=new Vector2(-d.Y,d.X)*(length+Math.Sign(length)*offset);
+                a+=shift;b+=shift;an+=shift;bn+=shift;
+            }
+            DrawLineEnding((string)document.Resolve(pair[0]),a,an,line,fill);
+            DrawLineEnding((string)document.Resolve(pair[1]),b,bn,line,fill);
+        }
+    }
+
+    private void DrawLineEnding(string kind,Vector2 end,Vector2 inside,int? stroke,int? fill)
+    {
+        if (kind=="/None" || end==inside) return;
+        Vector2 direction=Vector2.Normalize(inside-end);
+        if (kind is "/ROpenArrow" or "/RClosedArrow") direction=-direction;
+        var normal=new Vector2(-direction.Y,direction.X);
+        float scale=Math.Max(1,_stroke.Width)*3;
+        if (kind is "/Circle" or "/Square" or "/Diamond") end+=direction*scale;
+        Vector2 P(float x,float y)=>Vector2.Transform(end+scale*(direction*x+normal*y),_transform);
+        bool closed=true;
+        switch (kind)
+        {
+            case "/OpenArrow": case "/ROpenArrow": closed=false;goto case "/ClosedArrow";
+            case "/ClosedArrow": case "/RClosedArrow":
+                AddSubpath([P(2,-1.1547f),P(0,0),P(2,1.1547f)]);break;
+            case "/Square": AddSubpath([P(-1,-1),P(1,-1),P(1,1),P(-1,1)]);break;
+            case "/Diamond": AddSubpath([P(-1,0),P(0,-1),P(1,0),P(0,1)]);break;
+            case "/Circle":
+                const float k=.55228475f;
+                AddSubpath([P(1,0)]);
+                Curve(Current[^1],P(1,k),P(k,1),P(0,1),0);
+                Curve(Current[^1],P(-k,1),P(-1,k),P(-1,0),0);
+                Curve(Current[^1],P(-1,-k),P(-k,-1),P(0,-1),0);
+                Curve(Current[^1],P(k,-1),P(1,-k),P(1,0),0);break;
+            case "/Butt": closed=false;AddSubpath([P(0,-1),P(0,1)]);break;
+            case "/Slash": closed=false;AddSubpath([P(-.55f,-1),P(.55f,1)]);break;
+            default: throw new InvalidDataException("Invalid line ending style.");
+        }
+        if (closed)
+        {
+            LineTo(Current[0]);
+            if (fill is int color) {_color=color;Fill(false);}
+        }
+        if (stroke.HasValue && _stroke.Width>0)
+        {
+            var saved=_stroke;
+            _stroke=_stroke with {Color=stroke.Value,Dash=null};
+            Stroke();
+            _stroke=saved;
+        }
         ClearPath();
     }
 

@@ -15,7 +15,14 @@ internal sealed class PdfDocument
     private readonly Dictionary<PdfReference, int> _offsets = new();
     private readonly Dictionary<PdfReference, (byte[] Bytes, int Offset, int End)> _compressed = new();
     private readonly List<Dictionary<string, object>> _pages = new();
-    internal PdfOptionalContent? Layers { get; }
+    private readonly Dictionary<string,object>? _layerProperties;
+    internal PdfOptionalContent? Layers { get; private set; }
+    internal PdfDocument WithLayerView(PdfLayerView settings,CancellationToken cancellation)
+    {
+        var view=ForRender(cancellation);
+        if (_layerProperties!=null) view.Layers=new(view,_layerProperties,settings);
+        return view;
+    }
     internal object? AcroForm { get; }
     internal int Count => _pages.Count;
 
@@ -60,7 +67,11 @@ internal sealed class PdfDocument
         }
         LoadCompressedObjects(groups);
         var catalog = Dictionary(root ?? throw new InvalidDataException("PDF has no catalog."));
-        if (catalog.TryGetValue("/OCProperties",out var layers)) Layers=new(this,Dictionary(layers));
+        if (catalog.TryGetValue("/OCProperties",out var layers))
+        {
+            _layerProperties=Dictionary(layers);
+            Layers=new(this,_layerProperties,new());
+        }
         AcroForm = catalog.GetValueOrDefault("/AcroForm");
         Visit(catalog["/Pages"], new(), new(), 0);
         Budget = new(limits.MaxParsedValues, default);

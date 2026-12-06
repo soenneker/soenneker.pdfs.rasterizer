@@ -18,6 +18,8 @@ internal static class ReferenceRaster
         int page = int.Parse(parts[^1], CultureInfo.InvariantCulture) - 1;
         using var file = open(name + ".pdf");
         var pdf = new PdfRasterizer(file);
+        if (name.StartsWith("layer-context-",StringComparison.Ordinal))
+            pdf=pdf.WithLayerView(new PdfLayerView {Zoom=2,Language=name.EndsWith("preferred",StringComparison.Ordinal)?"en-AU":"en-US",Organization="Green"});
         var rendered = pdf.RenderPage(page, dpi);
         using var golden = open(reference);
         using var unzip = new GZipStream(golden, CompressionMode.Decompress);
@@ -29,11 +31,11 @@ internal static class ReferenceRaster
         var expected = bytes.AsSpan(header.Length).ToArray();
         var actual = rendered.Pixels.ToArray();
         if (expected.Length != actual.Length) throw new Exception("Invalid reference raster.");
-        bool shapes = name.StartsWith("annotation-markup-", StringComparison.Ordinal) || name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name is "triangle" or "annotation-auto-circle";
+        bool shapes = name.StartsWith("annotation-line-",StringComparison.Ordinal) || name.StartsWith("annotation-markup-", StringComparison.Ordinal) || name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name is "triangle" or "annotation-auto-circle";
         bool functionMesh = name.StartsWith("mesh-function-", StringComparison.Ordinal);
         bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
         bool chrome = name == "chrome-photo-record";
-        bool text = chrome || standardFont || name.StartsWith("predefined-", StringComparison.Ordinal) || name.StartsWith("type1-", StringComparison.Ordinal) || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("widget-text", StringComparison.Ordinal) || name.StartsWith("reportlab-", StringComparison.Ordinal);
+        bool text = name.StartsWith("annotation-free-text",StringComparison.Ordinal) || chrome || standardFont || name.StartsWith("predefined-", StringComparison.Ordinal) || name.StartsWith("type1-", StringComparison.Ordinal) || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("widget-text", StringComparison.Ordinal) || name.StartsWith("reportlab-", StringComparison.Ordinal);
         int different = 0;
         long photoError = 0;
         int photoSamples = 0;

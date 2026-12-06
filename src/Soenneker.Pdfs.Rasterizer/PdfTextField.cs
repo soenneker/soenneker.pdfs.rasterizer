@@ -202,7 +202,7 @@ internal sealed class PdfTextField
         }
     }
 
-    private static string Decode(string raw)
+    internal static string Decode(string raw)
     {
         string text;
         if (raw.StartsWith("\u00fe\u00ff", StringComparison.Ordinal))

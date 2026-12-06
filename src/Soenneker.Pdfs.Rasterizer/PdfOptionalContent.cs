@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
@@ -8,7 +9,7 @@ internal sealed class PdfOptionalContent
 {
     private readonly Dictionary<PdfReference,bool> _groups=[];
 
-    internal PdfOptionalContent(PdfDocument document,Dictionary<string,object> properties)
+    internal PdfOptionalContent(PdfDocument document,Dictionary<string,object> properties,PdfLayerView context)
     {
         var config=document.Dictionary(properties["/D"]);
         bool initial=config.GetValueOrDefault("/BaseState") switch
@@ -49,16 +50,67 @@ internal sealed class PdfOptionalContent
         {
             var settings=document.Dictionary(entry);
             if (!Equals(settings.GetValueOrDefault("/Event"),"/View")) continue;
-            foreach (var category in document.ArrayValue(settings["/Category"]))
-                if (!Equals(category,"/View")) throw new NotSupportedException("Context-dependent layer visibility.");
-            var groups=settings.TryGetValue("/OCGs",out var list)?document.ArrayValue(list):document.ArrayValue(properties["/OCGs"]);
-            foreach (var item in groups)
+            var categories=document.ArrayValue(settings["/Category"]);
+            if (!settings.TryGetValue("/OCGs",out var list)) continue;
+            var groups=new Dictionary<PdfReference,Dictionary<string,object>>();
+            foreach (var item in document.ArrayValue(list))
             {
                 if (item is not PdfReference id || !_groups.ContainsKey(id)) throw new InvalidDataException("Undefined layer.");
                 var group=document.Dictionary(item);
-                if (group.TryGetValue("/Usage",out var usageRef) && document.Dictionary(usageRef).TryGetValue("/View",out var view)
-                    && document.Dictionary(view).TryGetValue("/ViewState",out var state))
-                    _groups[id]=state switch {"/ON"=>true,"/OFF"=>false,_=>throw new InvalidDataException("Invalid layer view state.")};
+                if (group.TryGetValue("/Usage",out var usageRef)) groups[id]=document.Dictionary(usageRef);
+            }
+            string Text(object source)
+            {
+                if (document.Resolve(source) is not Memory<byte> literal) throw new InvalidDataException("Invalid optional-content text string.");
+                var reader=new PdfReader(literal.ToArray(),document.Budget);
+                var raw=reader.ReadString(reader.Token());
+                return PdfTextField.Decode(raw);
+            }
+            var languages=new Dictionary<PdfReference,(string Tag,bool Preferred)>();
+            if (context.Language!=null && categories.Contains("/Language"))
+                foreach (var (id,usageDict) in groups)
+                    if (usageDict.TryGetValue("/Language",out var language))
+                    {
+                        var spec=document.Dictionary(language);
+                        languages[id]=(Text(spec["/Lang"]),Equals(spec.GetValueOrDefault("/Preferred"),"/ON"));
+                    }
+            bool exact=languages.Values.Any(x=>string.Equals(x.Tag,context.Language,StringComparison.OrdinalIgnoreCase));
+            foreach (var (id,usageDict) in groups)
+            {
+                bool? state=null;
+                foreach (var category in categories)
+                {
+                    if (category is not string key || !usageDict.TryGetValue(key,out var detail)) continue;
+                    var spec=document.Dictionary(detail);
+                    bool? recommendation=null;
+                    switch (key)
+                    {
+                        case "/Zoom":
+                            double min=spec.TryGetValue("/min",out var start)?document.Number(start):0;
+                            double max=spec.TryGetValue("/max",out var end)?document.Number(end):double.PositiveInfinity;
+                            recommendation=context.Zoom>=min && context.Zoom<max;
+                            break;
+                        case "/View" when spec.TryGetValue("/ViewState",out var v):
+                            recommendation=v switch {"/ON"=>true,"/OFF"=>false,_=>throw new InvalidDataException("Invalid layer view state.")};
+                            break;
+                        case "/Language" when context.Language!=null:
+                            var language=languages[id];
+                            recommendation=exact?string.Equals(language.Tag,context.Language,StringComparison.OrdinalIgnoreCase):
+                                language.Preferred && string.Equals(language.Tag.Split('-')[0],context.Language.Split('-')[0],StringComparison.OrdinalIgnoreCase);
+                            break;
+                        case "/User":
+                            string? subject=spec.GetValueOrDefault("/Type") switch
+                            {"/Ind"=>context.UserName,"/Ttl"=>context.Title,"/Org"=>context.Organization,_=>null};
+                            if (subject!=null)
+                            {
+                                var name=spec["/Name"];
+                                recommendation=document.Resolve(name) is List<object> names?names.Any(item=>Text(item)==subject):Text(name)==subject;
+                            }
+                            break;
+                    }
+                    if (recommendation.HasValue) state=(state??true) && recommendation.Value;
+                }
+                if (state.HasValue) _groups[id]=state.Value;
             }
         }
         foreach (var id in unaffected) _groups[id]=true;

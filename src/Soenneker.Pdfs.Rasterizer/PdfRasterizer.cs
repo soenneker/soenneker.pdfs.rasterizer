@@ -53,6 +53,16 @@ public sealed class PdfRasterizer
         catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF structure.", error); }
     }
 
+    /// <summary>Returns a view of the same document with optional-content visibility evaluated for the supplied viewing conditions.</summary>
+    public PdfRasterizer WithLayerView(PdfLayerView view,CancellationToken cancellationToken=default)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        if (!(view.Zoom>0) || !double.IsFinite(view.Zoom)) throw new ArgumentOutOfRangeException(nameof(view));
+        cancellationToken.ThrowIfCancellationRequested();
+        try { return new PdfRasterizer(_document.WithLayerView(view,cancellationToken)); }
+        catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF layer settings.",error); }
+    }
+
     public int PageCount => _document.Count;
 
     /// <summary>Renders one independent image per page in document order. Each page is rendered when the sequence advances.</summary>
