@@ -206,6 +206,39 @@ def geometric_annotation_fixtures():
             f"<< /Type /Annot /Subtype /{name} /Rect [8 8 80 48] /C [1 0 0] /BS << /W 2 /S /S >> {geometry} >>"])
 
 
+def cmyk_profile_fixture():
+    import struct
+    from PIL import ImageCms
+    # Synthetic ICC v2 CMYK -> Lab LUT. The independent LittleCMS transform
+    # supplies the RGB oracle even on hosts with a different default CMYK profile.
+    pack=lambda fmt,*v: struct.pack(">"+fmt,*v)
+    header=bytearray(128)
+    header[8:12]=bytes.fromhex("02100000")
+    header[12:24]=b"prtrCMYKLab "
+    header[36:40]=b"acsp"
+    header[68:80]=pack("iii",63190,65536,54061)
+    identity=pack("9i",65536,0,0,0,65536,0,0,0,65536)
+    curves=pack("2H",0,65535)
+    clut=bytearray()
+    for i in range(16):
+        L=85-8*((i>>3)&1)-9*((i>>2)&1)-6*((i>>1)&1)-40*(i&1)
+        clut.extend(pack("3H",round(65280*L/100),32768,32768))
+    lut=b"mft2"+bytes(4)+bytes([4,3,2,0])+identity+pack("2H",2,2)+curves*4+clut+curves*3
+    white=b"XYZ "+bytes(4)+header[68:80]
+    tags=pack("I",2)+b"A2B0"+pack("2I",156,len(lut))+b"wtpt"+pack("2I",156+len(lut),len(white))
+    profile=header+tags+lut+white
+    profile[:4]=pack("I",len(profile))
+    samples=bytes.fromhex("001122008000EE906699CCFFEE119922")
+    ink=Image.frombytes("CMYK",(4,1),samples)
+    ref=ImageCms.profileToProfile(ink,ImageCms.ImageCmsProfile(io.BytesIO(profile)),ImageCms.createProfile("sRGB"),
+                                  renderingIntent=1,outputMode="RGB")
+    paint="q 64 0 0 32 16 16 cm /Im Do Q"
+    resource="/Resources << /XObject << /Im 5 0 R >> >>"
+    hdr="/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace "
+    single("icc-cmyk-lut",paint,extra=resource,objects=[stream(samples,hdr+"[/ICCBased 6 0 R]"),stream(profile,"/N 4")])
+    return ref.tobytes()
+
+
 def triangle_mesh_fixtures():
     for kind in (4,5):
         vertices=[(8,8,30,90,150),(80,8,30,90,150),(8,56,30,90,150),(80,56,30,90,150)]
@@ -225,6 +258,7 @@ def blend_fixtures():
 
 def fixtures():
     symbol_fixtures()
+    cmyk_profile_fixture()
     triangle_mesh_fixtures()
     geometric_annotation_fixtures()
     isolated_group_fixture()
@@ -493,6 +527,14 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem=="icc-cmyk-lut":
+                rgb=cmyk_profile_fixture()
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    image.write(rgb)
+                    image.ColorSpace=pikepdf.Name.DeviceRGB
+                    doc.save(reference_pdf)
             if pdf.stem.startswith("device-cmyk-"):
                 # Device previews use the same unprofiled convention as Pillow. Pin that
                 # conversion for the oracle instead of relying on Poppler's local print profile.

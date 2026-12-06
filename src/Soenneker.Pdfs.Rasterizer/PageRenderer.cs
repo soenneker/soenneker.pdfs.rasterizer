@@ -130,6 +130,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             {
                 1 => Component(0) * 0x010101,
                 3 => Component(0) << 16 | Component(1) << 8 | Component(2),
+                4 when space.Profile != null => (Component(0) << 24) | (Component(1) << 16) | (Component(2) << 8) | Component(3),
                 4 => DeviceCmyk.ToRgb(Component(0), Component(1), Component(2), Component(3)),
                 _ => throw new NotSupportedException("Unsupported painting color space.")
             };

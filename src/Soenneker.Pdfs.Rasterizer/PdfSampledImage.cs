@@ -61,7 +61,7 @@ internal sealed class PdfSampledImage
         "/DeviceRGB" => 3,
         "/DeviceCMYK" => 4,
         List<object> indexed when indexed.Count == 4 && Equals(indexed[0], "/Indexed") => 1,
-        List<object> list when list.Count == 2 && Equals(list[0], "/ICCBased") && Integer(doc, doc.Dictionary(list[1])["/N"]) is int channels and (1 or 3) => channels,
+        List<object> list when list.Count == 2 && Equals(list[0], "/ICCBased") && Integer(doc, doc.Dictionary(list[1])["/N"]) is int channels and (1 or 3 or 4) => channels,
         _ => throw new NotSupportedException("Unsupported image color space.")
     };
 
@@ -131,7 +131,7 @@ internal sealed class PdfSampledImage
             if (Stencil) transparent = component >= 128;
             result = result * 256 + component;
         }
-        if (Channels == 4) return DeviceCmyk.ToRgb((int)((uint)result >> 24), (result >> 16) & 255, (result >> 8) & 255, result & 255);
+        if (Channels == 4) return _profile?.Convert(result) ?? DeviceCmyk.ToRgb((int)((uint)result >> 24), (result >> 16) & 255, (result >> 8) & 255, result & 255);
         if (Channels == 1) result *= 0x010101;
         return _profile?.Convert(result) ?? result;
     }
