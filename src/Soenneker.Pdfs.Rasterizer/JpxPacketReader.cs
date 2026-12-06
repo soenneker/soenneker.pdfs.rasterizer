@@ -6,6 +6,9 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class JpxPacketReader(ReadOnlyMemory<byte> data)
 {
+    internal bool NextMarker(int marker) => data.Length - Position >= 2 &&
+        (data.Span[Position] << 8 | data.Span[Position + 1]) == marker;
+
     internal int Position { get; private set; }
     private int _bits, _current;
     internal int Bits(int count)

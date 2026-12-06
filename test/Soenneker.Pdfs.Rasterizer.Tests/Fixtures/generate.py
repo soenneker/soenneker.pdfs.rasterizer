@@ -459,6 +459,49 @@ def jpeg2000_fixtures():
         single("jpx-"+name,f"q {w} 0 0 {h} 4 4 cm /Im Do Q",extra=f"/MediaBox [0 0 {w+8} {h+8}] /Resources << /XObject << /Im 5 0 R >> >>",
                objects=[stream(data.getvalue(),f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /Filter /JPXDecode")])
 
+    # Split OpenJPEG's packets into interleaved tile parts using its PLT packet lengths.
+    # Each packet gets a sequential SOP marker and each tile repeats the default COD.
+    import struct
+    data=io.BytesIO()
+    source=Image.new("RGB",(47,31))
+    source.putdata([((13*x+7*y)%256,(x*y)%256,(x+29*y)%256) for y in range(31) for x in range(47)])
+    source.save(data,format="JPEG2000",plt=True,tile_size=(17,15),num_resolutions=2,quality_layers=[4,1])
+    boxed=data.getvalue()
+    box=boxed.index(b"jp2c")-4
+    raw=boxed[box+8:]
+    pos=raw.index(b"\xff\x90")
+    main=bytearray(raw[:pos])
+    ci=main.index(b"\xff\x52"); main[ci+4]|=2
+    cod=bytes(main[ci:ci+2+int.from_bytes(main[ci+2:ci+4],"big")])
+    pieces=[]
+    while raw[pos:pos+2]==b"\xff\x90":
+        tile,length=struct.unpack(">HI",raw[pos+4:pos+10])
+        end=pos+length
+        h=pos+12
+        packet_sizes=[]
+        while raw[h:h+2]!=b"\xff\x93":
+            size=int.from_bytes(raw[h+2:h+4],"big")
+            if raw[h:h+2]==b"\xff\x58":
+                n=0
+                for b in raw[h+5:h+2+size]:
+                    n=(n<<7)|(b&127)
+                    if b<128: packet_sizes.append(n); n=0
+            h+=2+size
+        h+=2
+        packets=[]
+        for length in packet_sizes: packets.append(raw[h:h+length]); h+=length
+        assert h==end
+        split=len(packets)//2
+        for i,group in enumerate((packets[:split],packets[split:])):
+            body=(cod if i==0 else b"")+b"\xff\x93"+b"".join(b"\xff\x91"+struct.pack(">HH",4,j)+packet for j,packet in enumerate(group))
+            pieces.append((i,tile,b"\xff\x90"+struct.pack(">HHIBB",10,tile,len(body)+12,i,2)+body))
+        pos=end
+    payload=bytes(main)+b"".join(part for _,_,part in sorted(pieces))+b"\xff\xd9"
+    payload=boxed[:box]+struct.pack(">I",len(payload)+8)+b"jp2c"+payload
+    w,h=source.size
+    single("jpx-tile-parts",f"q {w} 0 0 {h} 4 4 cm /Im Do Q",extra=f"/MediaBox [0 0 {w+8} {h+8}] /Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(payload,f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /Filter /JPXDecode")])
+
 
 def triangle_mesh_fixtures():
     for kind in (6,7):

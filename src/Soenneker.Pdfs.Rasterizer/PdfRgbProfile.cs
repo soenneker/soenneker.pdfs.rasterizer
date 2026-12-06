@@ -10,7 +10,49 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PdfRgbProfile
 {
     private readonly CmykLutProfile? _cmyk;
-    private readonly double[,,] _linear = new double[3, 256, 3];
+    private readonly double[] _linear;
+    private static readonly double[] Thresholds = BuildThresholds();
+    private static readonly byte[] LinearBuckets = BuildBuckets();
+
+    private static double[] BuildThresholds()
+    {
+        var result = new double[256];
+        for (int i = 0; i < 255; i++)
+        {
+            double encoded = (i + .5) / 255;
+            result[i] = encoded <= .04045 ? encoded / 12.92 : Math.Pow((encoded + .055) / 1.055, 2.4);
+        }
+        result[255] = double.PositiveInfinity;
+        return result;
+    }
+
+    private static byte[] BuildBuckets()
+    {
+        var result = new byte[4096];
+        byte code = 0;
+        for (int i = 0; i < result.Length; i++)
+        {
+            while (i / 4096d >= Thresholds[code]) code++;
+            result[i] = code;
+        }
+        return result;
+    }
+
+    private static int Encode(double linear)
+    {
+        if (linear <= 0) return 0;
+        if (linear >= 1) return 255;
+        int code = LinearBuckets[(int)(linear * 4096)];
+        // Even the steepest section of the transfer curve crosses at most one
+        // half-byte-level threshold per bucket. Resolve roundoff at ties directly.
+        double threshold = Thresholds[code];
+        if (Math.Abs(linear - threshold) < 1e-14 || code > 0 && Math.Abs(linear - Thresholds[code-1]) < 1e-14)
+        {
+            double encoded = linear <= .0031308 ? 12.92 * linear : 1.055 * Math.Pow(linear, 1 / 2.4) - .055;
+            return (int)Math.Floor(encoded * 255 + .5);
+        }
+        return linear >= threshold ? code + 1 : code;
+    }
     private static readonly double[,] ToSrgb = { { 3.1338561, -1.6168667, -.4906146 }, { -.9787684, 1.9161415, .0334540 }, { .0719453, -.2289914, 1.4052427 } };
 
     internal PdfRgbProfile(byte[] profile, int channels = 3)
@@ -35,9 +77,11 @@ internal sealed class PdfRgbProfile
         {
             if (!tags.TryGetValue("A2B1", out var table) && !tags.TryGetValue("A2B0", out table))
                 throw new NotSupportedException("Missing ICC CMYK lookup transform.");
+            _linear = [];
             _cmyk = new CmykLutProfile(table, lab, data[8]);
             return;
         }
+        _linear = new double[3 * 256 * 3];
         if (channels == 1)
         {
             if (!tags.TryGetValue("kTRC", out var curve)) throw new NotSupportedException("Missing gray ICC tone response.");
@@ -45,7 +89,7 @@ internal sealed class PdfRgbProfile
             {
                 double light = Curve(curve.Span, sample / 255d);
                 if (!double.IsFinite(light)) throw new InvalidDataException("Invalid gray tone response.");
-                for (int c = 0; c < 3; c++) _linear[0, sample, c] = light;
+                for (int c = 0; c < 3; c++) _linear[sample * 3 + c] = light;
             }
             return;
         }
@@ -63,7 +107,7 @@ internal sealed class PdfRgbProfile
                 {
                     double gain = 0;
                     for (int axis = 0; axis < 3; axis++) gain += ToSrgb[to, axis] * Fixed(xyz.Span, 8 + axis * 4);
-                    _linear[c, sample, to] = light * gain;
+                    _linear[(c*256+sample)*3+to] = light * gain;
                 }
             }
         }
@@ -118,13 +162,10 @@ internal sealed class PdfRgbProfile
     internal int Convert(int color)
     {
         if (_cmyk != null) return _cmyk.Convert(color);
-        int result = 0;
-        for (int c = 0; c < 3; c++)
-        {
-            double value = _linear[0, (color >> 16) & 255, c] + _linear[1, (color >> 8) & 255, c] + _linear[2, color & 255, c];
-            double encoded = value <= .0031308 ? 12.92 * value : 1.055 * Math.Pow(value, 1 / 2.4) - .055;
-            result = result * 256 + (int)Math.Floor(255 * Math.Clamp(encoded, 0, 1) + .5);
-        }
-        return result;
+        int r = ((color >> 16) & 255) * 3, g = (256 + ((color >> 8) & 255)) * 3, b = (512 + (color & 255)) * 3;
+        int red = Encode(_linear[r] + _linear[g] + _linear[b]);
+        int green = Encode(_linear[r+1] + _linear[g+1] + _linear[b+1]);
+        int blue = Encode(_linear[r+2] + _linear[g+2] + _linear[b+2]);
+        return red << 16 | green << 8 | blue;
     }
 }

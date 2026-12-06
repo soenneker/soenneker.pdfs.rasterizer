@@ -12,6 +12,7 @@ internal sealed class PdfSampledImage
     private readonly PdfRgbProfile? _profile;
     private readonly int _bits, _maximum, _stride;
     private readonly float[] _decode;
+    private readonly bool _directRgb;
     private readonly int[]? _keyMask;
     internal int Width { get; }
     internal int Height { get; }
@@ -53,6 +54,8 @@ internal sealed class PdfSampledImage
             _keyMask = key.Select(v => Integer(doc, v)).ToArray();
             if (_keyMask.Length != 2 * Channels) throw new InvalidDataException("Invalid image color key.");
         }
+        _directRgb = Channels == 3 && _bits == 8 && _keyMask == null && _palette == null &&
+            _decode[0] == 0 && _decode[1] == 1 && _decode[2] == 0 && _decode[3] == 1 && _decode[4] == 0 && _decode[5] == 1;
     }
 
     internal static int ChannelCount(PdfDocument doc, object space) => space switch
@@ -112,6 +115,13 @@ internal sealed class PdfSampledImage
     {
         int x = Math.Min((int)(u * Width), Width - 1);
         int y = Math.Min((int)((1 - v) * Height), Height - 1);
+        if (_directRgb)
+        {
+            int pos = y * _stride + x * 3;
+            int rgb = _samples[pos] << 16 | _samples[pos+1] << 8 | _samples[pos+2];
+            transparent = false;
+            return _profile?.Convert(rgb) ?? rgb;
+        }
         int result = 0;
         transparent = _keyMask != null;
         for (int c = 0; c < Channels; c++)

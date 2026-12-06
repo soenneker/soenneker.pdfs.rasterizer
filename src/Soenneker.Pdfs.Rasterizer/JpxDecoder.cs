@@ -12,7 +12,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
 {
     private int _channels, _levels, _blockWidth, _blockHeight, _guard, _transform;
     private int _layers, _progression;
-    private bool _reversible;
+    private bool _reversible, _sop, _eph;
     private byte[] _precincts = [];
     private int[] _mantissas = [];
     private int[] _exponents = [];
@@ -47,18 +47,32 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         }
         var data = source.Span;
         if (U16(data) != 0xff4f) throw new InvalidDataException("Missing JPEG 2000 codestream.");
-        int tileEnd=0,tile=-1,tw=0,th=0,gridX=0,gridY=0,imageX=0,imageY=0,columns=0,completed=0;
-        bool[] seen=[];
+        int tileEnd=0,tile=-1,tw=0,th=0,gridX=0,gridY=0,imageX=0,imageY=0,columns=0,totalParts=0;
+        JpxTileParts?[] tiles = [];
         byte[]? result=null;
-        JpxDecoder? current=null;
+        JpxTileParts? current=null;
         bool siz = false, cod = false, qcd = false;
         for (int pos = 2; pos < data.Length;)
         {
             int marker = U16(data[pos..]); pos += 2;
             if(marker==0xffd9)
             {
-                if(pos!=data.Length || current!=null || result==null || completed!=seen.Length)
+                if(pos!=data.Length || current!=null || result==null)
                     throw new InvalidDataException("Incomplete JPEG 2000 tile grid.");
+                for (tile = 0; tile < tiles.Length; tile++)
+                {
+                    var parts = tiles[tile];
+                    if (parts == null || parts.Expected != 0 && parts.Packets.Count != parts.Expected)
+                        throw new InvalidDataException("Missing JPEG 2000 tile part.");
+                    int tx=checked(gridX+tile%columns*tw),ty=checked(gridY+tile/columns*th);
+                    int ex=(int)Math.Min((long)imageX+width,(long)tx+tw),ey=(int)Math.Min((long)imageY+height,(long)ty+th);
+                    tx=Math.Max(tx,imageX);ty=Math.Max(ty,imageY);
+                    var pixels=parts.Decoder.DecodeTile(parts.Packets,tx,ty,ex,ey);
+                    if (tiles.Length == 1) return pixels;
+                    int rowBytes=checked((ex-tx)*_channels);
+                    for(int y=ty;y<ey;y++)
+                        pixels.AsSpan((y-ty)*rowBytes,rowBytes).CopyTo(result.AsSpan(((y-imageY)*width+tx-imageX)*_channels,rowBytes));
+                }
                 return result;
             }
             if(marker==0xff93)
@@ -66,14 +80,8 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                 if(!siz || !cod || !qcd || current==null || tileEnd<pos || tileEnd>data.Length-2)
                     throw new InvalidDataException("Invalid JPEG 2000 tile bounds.");
                 if(colorSpace!=0 && _channels!=(colorSpace==16?3:1)) throw new InvalidDataException("JP2 channel count mismatch.");
-                int tx=checked(gridX+tile%columns*tw),ty=checked(gridY+tile/columns*th);
-                int ex=(int)Math.Min((long)imageX+width,(long)tx+tw),ey=(int)Math.Min((long)imageY+height,(long)ty+th);
-                tx=Math.Max(tx,imageX);ty=Math.Max(ty,imageY);
-                var pixels=current.DecodeTile(source.Slice(pos,tileEnd-pos),tx,ty,ex,ey);
-                int rowBytes=checked((ex-tx)*_channels);
-                for(int y=ty;y<ey;y++)
-                    pixels.AsSpan((y-ty)*rowBytes,rowBytes).CopyTo(result.AsSpan(((y-imageY)*width+tx-imageX)*_channels,rowBytes));
-                pos=tileEnd;current=null;completed++;continue;
+                current.Packets.Add(source.Slice(pos,tileEnd-pos));
+                pos=tileEnd;current=null;continue;
             }
             int size = U16(data[pos..]);
             var body = data.Slice(pos + 2, size - 2); pos += size;
@@ -88,50 +96,68 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if(tw<=0 || th<=0 || gridX>imageX || gridY>imageY || (long)gridX+tw<=imageX || (long)gridY+th<=imageY)
                         throw new InvalidDataException("Invalid JPEG 2000 tile grid.");
                     columns=Ceil(xmax-gridX,tw);
-                    int tiles=checked(columns*Ceil(ymax-gridY,th));
-                    if(tiles>65535) throw new InvalidDataException("Too many JPEG 2000 tiles.");
-                    seen=new bool[tiles];
+                    int count=checked(columns*Ceil(ymax-gridY,th));
+                    if(count>65535) throw new InvalidDataException("Too many JPEG 2000 tiles.");
+                    tiles=new JpxTileParts[count];
                     _channels = U16(body[34..]);
                     if (_channels is not (1 or 3)) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
                     if ((long)width * height * _channels * 32 > budget) throw new InvalidDataException("JPEG 2000 working set exceeds budget.");
                     for (int i = 0; i < _channels; i++) if (!body.Slice(36 + 3 * i, 3).SequenceEqual(new byte[] { 7, 1, 1 })) throw new NotSupportedException("Expected unsigned full-resolution eight-bit components.");
-                    result=new byte[checked(width*height*_channels)];siz = true; break;
+                    result=count == 1 ? [] : new byte[checked(width*height*_channels)];siz = true; break;
                 case 0xff52:
-                    if(current!=null) throw new NotSupportedException("Tile-specific JPEG 2000 coding style.");
-                    if (body.Length < 10 || body[0] > 1 || body[1] > 4 || U16(body[2..]) == 0 || body[4] > 1 || body[8] != 0 || body[9] > 1)
-                        throw new NotSupportedException("Unsupported JPEG 2000 coding style.");
-                    if (body.Length != 10 + (body[0] == 1 ? body[5]+1 : 0)) throw new InvalidDataException("Invalid precinct sizes.");
-                    _precincts = body[10..].ToArray();
-                    _layers=U16(body[2..]);_progression=body[1];
-                    _reversible = body[9] == 1;
-                    _levels = body[5]; _transform = body[4];
-                    if (_levels > 16 || body[6] > 8 || body[7] > 8 || body[6] + body[7] > 8) throw new InvalidDataException("Invalid JPEG 2000 block dimensions.");
-                    _blockWidth = 1 << (body[6] + 2); _blockHeight = 1 << (body[7] + 2);
+                    if (current?.Packets.Count > 0) throw new InvalidDataException("Late JPEG 2000 coding style.");
+                    (current?.Decoder ?? this).Coding(body);
                     cod = true; break;
                 case 0xff5c:
-                    if(current!=null) throw new NotSupportedException("Tile-specific JPEG 2000 quantization.");
-                    int style = body[0] & 31;
-                    if (style is not (0 or 2)) throw new NotSupportedException("Derived JPEG 2000 quantization.");
-                    int bytesPerBand = style == 0 ? 1 : 2;
-                    if ((body.Length - 1) % bytesPerBand != 0) throw new InvalidDataException("Invalid quantization steps.");
-                    _guard = body[0] >> 5; _exponents = new int[(body.Length - 1) / bytesPerBand]; _mantissas = new int[_exponents.Length];
-                    for (int i = 0; i < _exponents.Length; i++)
-                    {
-                        int value = style == 0 ? body[1 + i] << 8 : U16(body[(1 + 2 * i)..]);
-                        _exponents[i] = value >> 11; _mantissas[i] = value & 2047;
-                    }
+                    if (current?.Packets.Count > 0) throw new InvalidDataException("Late JPEG 2000 quantization.");
+                    (current?.Decoder ?? this).Quantization(body);
                     qcd = true; break;
                 case 0xff90:
                     tile=U16(body);
-                    if(!siz || !cod || !qcd || current!=null || (uint)tile>=seen.Length) throw new InvalidDataException("Invalid JPEG 2000 tile header.");
-                    if(body[6]!=0 || body[7]>1 || seen[tile]) throw new NotSupportedException("Multiple parts per JPEG 2000 tile.");
-                    seen[tile]=true;current=this;
+                    if(body.Length!=8 || !siz || !cod || !qcd || current!=null || (uint)tile>=tiles.Length)
+                        throw new InvalidDataException("Invalid JPEG 2000 tile header.");
+                    current = tiles[tile] ??= new JpxTileParts((JpxDecoder)MemberwiseClone());
+                    if (++totalParts > 262144 || current.Packets.Count != body[6] || body[6] == 255 ||
+                        body[7] != 0 && (body[7] <= body[6] || current.Expected != 0 && current.Expected != body[7]))
+                        throw new InvalidDataException("Invalid JPEG 2000 tile-part sequence.");
+                    if (body[7] != 0) current.Expected = body[7];
                     int part = U32(body[2..]); tileEnd = part == 0 ? data.Length - 2 : checked(pos - size - 2 + part); break;
+                case 0xff55: // Tile-part length hints.
+                case 0xff57: // Main-header packet length hints.
+                case 0xff58: // Tile-header packet length hints.
                 case 0xff64: break;
                 default: throw new NotSupportedException($"Unsupported JPEG 2000 marker {marker:X4}.");
             }
         }
         throw new InvalidDataException("Missing JPEG 2000 tile data.");
+    }
+
+    private void Coding(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 10 || body[0] > 7 || body[1] > 4 || U16(body[2..]) == 0 || body[4] > 1 || body[8] != 0 || body[9] > 1)
+            throw new NotSupportedException("Unsupported JPEG 2000 coding style.");
+        if (body.Length != 10 + ((body[0] & 1) != 0 ? body[5]+1 : 0)) throw new InvalidDataException("Invalid precinct sizes.");
+        _precincts = body[10..].ToArray();
+        _sop=(body[0] & 2)!=0; _eph=(body[0] & 4)!=0;
+        _layers=U16(body[2..]);_progression=body[1];
+        _reversible = body[9] == 1;
+        _levels = body[5]; _transform = body[4];
+        if (_levels > 16 || body[6] > 8 || body[7] > 8 || body[6] + body[7] > 8) throw new InvalidDataException("Invalid JPEG 2000 block dimensions.");
+        _blockWidth = 1 << (body[6] + 2); _blockHeight = 1 << (body[7] + 2);
+    }
+
+    private void Quantization(ReadOnlySpan<byte> body)
+    {
+        int style = body[0] & 31;
+        if (style is not (0 or 2)) throw new NotSupportedException("Derived JPEG 2000 quantization.");
+        int bytesPerBand = style == 0 ? 1 : 2;
+        if ((body.Length - 1) % bytesPerBand != 0) throw new InvalidDataException("Invalid quantization steps.");
+        _guard = body[0] >> 5; _exponents = new int[(body.Length - 1) / bytesPerBand]; _mantissas = new int[_exponents.Length];
+        for (int i = 0; i < _exponents.Length; i++)
+        {
+            int value = style == 0 ? body[1 + i] << 8 : U16(body[(1 + 2 * i)..]);
+            _exponents[i] = value >> 11; _mantissas[i] = value & 2047;
+        }
     }
 
     private static ReadOnlyMemory<byte> Box(ReadOnlyMemory<byte> data, ref int pos, out int type)
@@ -144,10 +170,11 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
 
     private static int Ceil(int value,int divisor) => (int)(((long)value+divisor-1)/divisor);
 
-    private byte[] DecodeTile(ReadOnlyMemory<byte> body,int tx,int ty,int ex,int ey)
+    private byte[] DecodeTile(List<ReadOnlyMemory<byte>> parts,int tx,int ty,int ex,int ey)
     {
         if (_exponents.Length != 1 + 3 * _levels || _transform != 0 && _channels != 3) throw new InvalidDataException("Invalid JPEG 2000 component metadata.");
-        var packets = new JpxPacketReader(body);
+        int part = 0, sequence = 0;
+        var packets = new JpxPacketReader(parts[0]);
         var bands = new List<JpxPacketBand>[_levels+1,_channels];
         var packetsByPosition = new List<JpxPrecinct>();
         long totalBlocks=0;
@@ -195,9 +222,21 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         void Packet(JpxPrecinct precinct,int layer)
         {
             cancellation.ThrowIfCancellationRequested();
+            while (packets.Position == parts[part].Length && part + 1 < parts.Count)
+            {
+                packets = new JpxPacketReader(parts[++part]);
+                sequence = 0;
+            }
+            if (_sop && packets.NextMarker(0xff91))
+            {
+                var sop = packets.Take(6).Span;
+                if (U16(sop[2..]) != 4 || U16(sop[4..]) != (sequence & 65535)) throw new InvalidDataException("Invalid JPEG 2000 SOP marker.");
+            }
+            sequence++;
             pending.Clear();
             if(packets.Bits(1)!=0) foreach(var band in precinct.Bands) band.Header(packets,layer,pending);
             packets.Align();
+            if (_eph && U16(packets.Take(2).Span) != 0xff92) throw new InvalidDataException("Missing JPEG 2000 EPH marker.");
             foreach(var piece in pending) piece.Block.Append(packets.Take(piece.Length));
         }
         if (_progression == 0)
@@ -250,7 +289,8 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                 planes[c] = samples;
             }
         }
-        if (packets.Position != body.Length) throw new InvalidDataException($"Unexpected remaining JPEG 2000 packet data in tile {tx},{ty} ({packets.Position}/{body.Length}).");
+        if (packets.Position != parts[part].Length || parts.Skip(part+1).Any(bytes => !bytes.IsEmpty))
+            throw new InvalidDataException("Unexpected remaining JPEG 2000 packet data.");
         var output = new byte[checked(w * h * _channels)];
         for (int i = 0; i < w * h; i++)
         {
