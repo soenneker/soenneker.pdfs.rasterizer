@@ -344,6 +344,12 @@ def supplied_font_fixtures():
             del descriptor["/FontFile3"]
             doc.save(ROOT/("supplied-font-"+name+".pdf"),deterministic_id=True)
 
+def reference_proxy_fixture():
+    single("reference-form-proxy","q 2 0 0 2 8 16 cm /Proxy Do Q",
+           extra="/Resources << /XObject << /Proxy 5 0 R >> >>",
+           objects=[stream("0 0 1 rg 0 0 24 12 re f 1 1 0 rg 4 4 8 4 re f",
+                           "/Type /XObject /Subtype /Form /BBox [0 0 24 12] /Ref << /F (source.pdf) /Page 0 >> /Resources << >>")])
+
 def graphics_state_font_fixture():
     with pikepdf.open(ROOT/"truetype-points.pdf") as doc:
         page=doc.pages[0]
@@ -1292,6 +1298,7 @@ def fixtures():
     opentype_quadratic_fixtures()
     supplied_font_fixtures()
     graphics_state_font_fixture()
+    reference_proxy_fixture()
     image_matte_fixtures()
     jp2_color_fixtures()
     type3_fixtures()

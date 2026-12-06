@@ -1805,7 +1805,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private void DrawForm(Dictionary<string, object> header, byte[] contents, bool glyph = false)
     {
         if (header.TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
-        PdfDocument.Reject(header, "/Ref");
+        // A reference XObject carries its printable proxy in this form stream (ISO 32000-1, 8.10.4).
         bool isolated = false, knockout = false, gray = _grayBlend;
         if (header.TryGetValue("/Group", out var group))
         {
