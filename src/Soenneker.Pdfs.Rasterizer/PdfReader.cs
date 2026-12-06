@@ -120,6 +120,15 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
         throw new InvalidDataException("Unterminated PDF text string.");
     }
 
+    internal Memory<byte> Type1Binary(int length)
+    {
+        if (Position >= _end || !Space(data[Position++]) || length < 0 || length > _end - Position)
+            throw new InvalidDataException("Invalid Type 1 binary string length.");
+        var result = data.AsMemory(Position, length);
+        Position += length;
+        return result;
+    }
+
     internal void Expect(string expected)
     {
         if (Token() != expected) throw new InvalidDataException($"Expected {expected}.");

@@ -8,6 +8,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PdfFont
 {
     private TrueTypeFont? Outlines { get; }
+    internal Type1Font? Type1 { get; }
     internal CffFont? Cff { get; }
     internal float UnitsPerEm => Outlines?.UnitsPerEm ?? 1000;
     internal TrueTypeFont TrueType => Outlines ?? throw new InvalidDataException("Missing TrueType outlines.");
@@ -122,7 +123,15 @@ internal sealed class PdfFont
         {
             Cff = new CffFont(readStream(compact), document.Budget);
             if (Composite != Cff.IsCid) throw new InvalidDataException("CFF charset and PDF font subtype differ.");
-            if (!Composite) _simpleGlyphs = PdfFontEncoding.CffMap(Cff, document, font.GetValueOrDefault("/Encoding"));
+            if (!Composite) _simpleGlyphs = PdfFontEncoding.NamedGlyphMap(Cff.Encoding, Cff.Glyph, document, font.GetValueOrDefault("/Encoding"));
+            return;
+        }
+        if (!Composite && details.TryGetValue("/FontFile", out var type1))
+        {
+            var header = document.Dictionary(type1);
+            Type1 = new Type1Font(readStream(type1), checked((int)document.Number(header["/Length1"])),
+                checked((int)document.Number(header["/Length2"])), document.Budget);
+            _simpleGlyphs = PdfFontEncoding.NamedGlyphMap(Type1.Encoding, Type1.Glyph, document, font.GetValueOrDefault("/Encoding"));
             return;
         }
         if (!details.TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");

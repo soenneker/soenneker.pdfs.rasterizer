@@ -6,9 +6,14 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class JpxCodeBlock(int width, int height, int orientation, CancellationToken cancellation)
 {
+    private const byte Refined = 128;
     private readonly byte[] _lastPlane = new byte[width * height];
+    // Packed horizontal, vertical and diagonal significance counts. A one-cell
+    // border lets each newly significant coefficient update all eight neighbours.
+    private readonly byte[] _neighbours = new byte[checked((width + 2) * (height + 2))];
+    private readonly int _pitch = width + 2;
     private readonly int[] _values = new int[checked(width * height)];
-    private readonly bool[] _visited = new bool[width * height], _refined = new bool[width * height];
+    private readonly bool[] _visited = new bool[width * height];
     private readonly byte[] _states = new byte[19];
     private MqDecoder _mq = null!;
     private int Bit(int context) => _mq.Bit(ref _states[context]);
@@ -16,8 +21,8 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
 
     private int Context(int x, int y)
     {
-        int h = Math.Abs(At(x - 1, y)) + Math.Abs(At(x + 1, y)), v = Math.Abs(At(x, y - 1)) + Math.Abs(At(x, y + 1));
-        int d = Math.Abs(At(x - 1, y - 1)) + Math.Abs(At(x + 1, y - 1)) + Math.Abs(At(x - 1, y + 1)) + Math.Abs(At(x + 1, y + 1));
+        int counts = _neighbours[(y + 1) * _pitch + x + 1];
+        int h = counts & 3, v = (counts >> 2) & 3, d = counts >> 4;
         if (orientation == 3) return d >= 3 ? 8 : d == 2 ? (h + v > 0 ? 7 : 6) : d == 1 ? Math.Min(h + v, 2) + 3 : Math.Min(h + v, 2);
         if (orientation == 1) (h, v) = (v, h);
         return h == 2 ? 8 : h == 1 ? (v > 0 ? 7 : d > 0 ? 6 : 5) : v == 2 ? 4 : v == 1 ? 3 : Math.Min(d, 2);
@@ -30,6 +35,15 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
         if (predictNegative) { h = -h; v = -v; }
         int context = h == 0 ? (v == 0 ? 9 : 10) : (v < 0 ? 11 : v == 0 ? 12 : 13);
         bool negative = (Bit(context) == 1) ^ predictNegative;
+        int center = (y + 1) * _pitch + x + 1;
+        _neighbours[center - 1]++;
+        _neighbours[center + 1]++;
+        _neighbours[center - _pitch] += 4;
+        _neighbours[center + _pitch] += 4;
+        _neighbours[center - _pitch - 1] += 16;
+        _neighbours[center - _pitch + 1] += 16;
+        _neighbours[center + _pitch - 1] += 16;
+        _neighbours[center + _pitch + 1] += 16;
         _lastPlane[y * width + x] = (byte)plane;
         _values[y * width + x] = (negative ? -1 : 1) * (1 << plane);
     }
@@ -71,9 +85,8 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
                         if (pass == 1)
                         {
                             if (_values[i] == 0) continue;
-                            if (Bit(_refined[i] ? 16 : Context(x, y) != 0 ? 15 : 14) != 0) _values[i] += Math.Sign(_values[i]) * (1 << plane);
-                            _lastPlane[i] = (byte)plane;
-                            _refined[i] = true;
+                            if (Bit((_lastPlane[i] & Refined) != 0 ? 16 : Context(x, y) != 0 ? 15 : 14) != 0) _values[i] += Math.Sign(_values[i]) * (1 << plane);
+                            _lastPlane[i] = (byte)(plane | Refined);
                         }
                         else if (_values[i] == 0)
                         {
@@ -89,7 +102,7 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
         var result = new double[_values.Length];
         for (int i = 0; i < result.Length; i++)
         {
-            double midpoint = Math.ScaleB(.5, _lastPlane[i]);
+            double midpoint = Math.ScaleB(.5, _lastPlane[i] & ~Refined);
             if (reversible) midpoint = Math.Floor(midpoint);
             result[i] = (_values[i] + Math.Sign(_values[i]) * midpoint) * step;
         }

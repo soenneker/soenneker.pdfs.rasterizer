@@ -30,17 +30,17 @@ internal static class PdfFontEncoding
         }
     }
 
-    internal static int[] CffMap(CffFont font, PdfDocument doc, object? entry)
+    internal static int[] NamedGlyphMap(int[] builtIn, Func<string, int> glyph, PdfDocument doc, object? entry)
     {
         object? encoding = entry == null ? null : doc.Resolve(entry);
         var dictionary = encoding as Dictionary<string, object>;
         var name = dictionary == null ? encoding : dictionary.GetValueOrDefault("/BaseEncoding");
         var result = name switch
         {
-            null => (int[])font.Encoding.Clone(),
-            "/StandardEncoding" => font.MapNames(GlyphNames[0]),
-            "/WinAnsiEncoding" => font.MapNames(GlyphNames[1]),
-            "/MacRomanEncoding" => font.MapNames(GlyphNames[2]),
+            null => (int[])builtIn.Clone(),
+            "/StandardEncoding" => Array.ConvertAll(GlyphNames[0], name => glyph(name)),
+            "/WinAnsiEncoding" => Array.ConvertAll(GlyphNames[1], name => glyph(name)),
+            "/MacRomanEncoding" => Array.ConvertAll(GlyphNames[2], name => glyph(name)),
             _ => throw new NotSupportedException("Unsupported CFF base encoding.")
         };
         if (dictionary != null && dictionary.TryGetValue("/Differences", out var differences))
@@ -49,7 +49,7 @@ internal static class PdfFontEncoding
             foreach (var item in doc.ArrayValue(differences))
             {
                 string value = (string)doc.Resolve(item);
-                if (value.StartsWith('/')) result[index++] = font.Glyph(value[1..]);
+                if (value.StartsWith('/')) result[index++] = glyph(value[1..]);
                 else index = int.Parse(value, CultureInfo.InvariantCulture);
             }
         }

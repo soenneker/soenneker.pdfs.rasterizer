@@ -755,6 +755,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 void Line(Vector2 p) { Spend(1); LineTo(Map(p)); }
                 if (font.Cff is { } cff)
                     cff.Draw(font.Glyph(code), Move, Line, (b, c, d) => Curve(Current[^1], Map(b), Map(c), Map(d), 0));
+                else if (font.Type1 is { } type1)
+                    type1.Draw(font.Glyph(code), Move, Line, (b,c,d) => Curve(Current[^1], Map(b), Map(c), Map(d), 0));
                 else font.TrueType.Draw(font.Glyph(code), Move, Line, (control, end) =>
                 {
                     var a = Current[^1]; var b = Map(control); var d = Map(end);

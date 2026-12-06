@@ -304,6 +304,44 @@ def pattern_fixtures():
                  "/Coords [0 0 96 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"])
 
 
+def type1_fixtures():
+    def encrypt(payload, key):
+        out=bytearray()
+        for value in payload:
+            cipher=value^(key>>8)
+            out.append(cipher)
+            key=((cipher+key)*52845+22719)&65535
+        return bytes(out)
+
+    def number(v):
+        if -107<=v<=107: return bytes([139+v])
+        n=abs(v)-108
+        return bytes([(247 if v>=0 else 251)+(n>>8),n&255])
+    def op(code,*args):
+        return b"".join(map(number,args))+bytes([code])
+    header=(b"%!PS-AdobeFont-1.0: Fixture 1.0\n10 dict begin /FontName /Fixture def /FontType 1 def "
+            b"/PaintType 0 def /FontMatrix [.001 0 0 .001 0 0] def /FontBBox [0 0 700 800] def /Encoding StandardEncoding def "
+            b"currentdict end currentfile eexec\n")
+    nd=op(13,0,650)+op(14)
+    sub=op(5,260,700)+op(5,260,-700)+op(9)+op(11)
+    glyph=op(13,0,650)+op(21,40,0)+op(10,0)+op(14)
+    for name,hex_mode,padding in [("binary",False,4),("hex",True,-1)]:
+        def block(raw):
+            data=encrypt(bytes(padding)+raw,4330) if padding>=0 else raw
+            return str(len(data)).encode()+b" RD "+data
+        private=(b"dup /Private 10 dict dup begin /RD {string currentfile exch readstring pop} executeonly def "
+                 b"/ND {noaccess def} executeonly def /NP {noaccess put} executeonly def /BlueValues [] def "
+                 b"/lenIV "+str(padding).encode()+b" def /Subrs 1 array dup 0 "+block(sub)+b" NP readonly def "
+                 b"2 index /CharStrings 2 dict dup begin /.notdef "+block(nd)+b" ND /A "+block(glyph)+b" ND end end "
+                 b"readonly put noaccess put dup /FontName get exch definefont pop mark currentfile closefile\n")
+        encrypted=encrypt(bytes(4)+private,55665)
+        if hex_mode: encrypted=encrypted.hex().encode()
+        trailer=b"\n"+b"0"*512+b"\ncleartomark\n"
+        single("type1-"+name,"BT /F 30 Tf 1 0 0 1 8 16 Tm (AAA) Tj ET",extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Fixture /FirstChar 65 /LastChar 65 /Widths [650] /FontDescriptor 6 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Fixture /Flags 32 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 7 0 R >>",
+            stream(header+encrypted+trailer,f"/Length1 {len(header)} /Length2 {len(encrypted)} /Length3 {len(trailer)}")])
+
 def cid_cff_fixture():
     import struct
     # Tiny CID-keyed CFF with two nonconsecutive character identifiers.
@@ -436,6 +474,7 @@ def blend_fixtures():
 def fixtures():
     symbol_fixtures()
     print_state_fixture()
+    type1_fixtures()
     cid_cff_fixture()
     jpeg2000_fixtures()
     pattern_fixtures()
