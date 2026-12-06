@@ -171,15 +171,15 @@ internal sealed class TrueTypeFont
         int points = U16(data, 10 + 2 * (contours - 1)) + 1;
         int pos = 10 + 2 * contours;
         pos += 2 + U16(data, pos);
-        var flags = new byte[points];
+        Span<byte> flags = points <= 96 ? stackalloc byte[points] : new byte[points];
         for (int i = 0; i < points;)
         {
             byte flag = data[pos++];
             int repeat = (flag & 8) == 0 ? 1 : 1 + data[pos++];
-            flags.AsSpan(i, repeat).Fill(flag);
+            flags.Slice(i, repeat).Fill(flag);
             i += repeat;
         }
-        var coords = new Vector2[points];
+        Span<Vector2> coords = points <= 96 ? stackalloc Vector2[points] : new Vector2[points];
         for (int axis = 0; axis < 2; axis++)
         {
             int coordinate = 0, small = 2 << axis, same = 16 << axis;

@@ -26,6 +26,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
     private int _pathPoints;
     private readonly List<List<Vector2>> _paths = new();
+    private readonly Stack<List<Vector2>> _glyphContours = new();
+    private readonly List<(float X, int Direction)> _fillHits = new();
     private Dictionary<string, object> _resources = new();
     private byte[]? _clip;
     private bool? _clipRule;
@@ -382,9 +384,15 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             _streamBudget += length;
             return;
         }
-        var hits = new List<(float X, int Direction)>();
-        int first = Boundary(_paths.Min(p => p.Min(v => v.Y)), _image.Height);
-        int end = Boundary(_paths.Max(p => p.Max(v => v.Y)), _image.Height);
+        var hits = _fillHits;
+        float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+        foreach (var path in _paths)
+        foreach (var point in path)
+        {
+            minY = MathF.Min(minY,point.Y);
+            maxY = MathF.Max(maxY,point.Y);
+        }
+        int first = Boundary(minY, _image.Height), end = Boundary(maxY, _image.Height);
         Spend((long)_pathPoints * (end - first));
         for (int row = first; row < end; row++)
         {
@@ -751,7 +759,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             Vector2 Map(Vector2 p) => Vector2.Transform(p, matrix);
             if (_style.Mode != 3)
             {
-                void Move(Vector2 p) { Spend(1); AddSubpath([Map(p)]); }
+                void Move(Vector2 p)
+                {
+                    Spend(1);
+                    if (!_glyphContours.TryPop(out var contour)) contour = new List<Vector2>(8);
+                    contour.Add(Map(p));
+                    AddSubpath(contour);
+                }
                 void Line(Vector2 p) { Spend(1); LineTo(Map(p)); }
                 if (font.Cff is { } cff)
                     cff.Draw(font.Glyph(code), Move, Line, (b, c, d) => Curve(Current[^1], Map(b), Map(c), Map(d), 0));
@@ -765,6 +779,12 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             if (_style.Mode is 0 or 2) Fill(false);
             if (_style.Mode is 1 or 2) Stroke();
+            else foreach (var path in _paths)
+            {
+                if (_glyphContours.Count >= 32 || path.Capacity > 256) continue;
+                path.Clear();
+                _glyphContours.Push(path);
+            }
             ClearPath();
             float advance = (font.Vertical ? vertical.Advance : font.Width(code)) / 1000 * _style.Size + _style.CharacterSpacing;
             if (i == start + 1 && text[start] == 32) advance += _style.WordSpacing;
