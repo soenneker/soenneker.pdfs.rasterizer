@@ -268,6 +268,19 @@ def symbol_fixtures():
                objects=[f"<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>"])
 
 
+def knockout_fixtures():
+    state="/Resources << /ExtGState << /Half << /ca .5 >> /Clear << /ca 0 >> >> >>"
+    group="/Type /XObject /Subtype /Form /BBox [0 0 96 64] /Group << /S /Transparency /CS /DeviceRGB "
+    paint="1 0 0 rg 8 6 60 46 re f /Half gs 0 1 0 rg 24 12 56 26 re f /Clear gs 42 16 12 10 re f"
+    backdrop=".2 .4 .6 rg 0 0 96 64 re f "
+    for isolate in ("true","false"):
+        single("blend-knockout-"+isolate,backdrop+"/G Do",extra="/Resources << /XObject << /G 5 0 R >> >>",
+               objects=[stream(paint,group+"/K true /I "+isolate+" >> "+state)])
+    single("blend-knockout-page",paint,extra="/Group << /S /Transparency /K true /CS /DeviceRGB >> "+state)
+    single("blend-knockout-nested",backdrop+"/G Do",extra="/Resources << /XObject << /G 5 0 R >> >>",
+           objects=[stream("1 0 0 rg 4 4 82 52 re f /Child Do",group+"/K true /I true >> /Resources << /XObject << /Child 6 0 R >> >>"),
+                    stream("/Half gs 0 1 0 rg 24 12 50 28 re f /Clear gs 36 45 10 8 re f",group+"/I false >> "+state)])
+
 def isolated_group_fixture():
     single("blend-isolated-group",".2 .6 .8 rg 0 0 96 64 re f /Fade gs /Group Do",
            extra="/Resources << /XObject << /Group 5 0 R >> /ExtGState << /Fade << /ca .6 >> >> >>",
@@ -782,6 +795,7 @@ def fixtures():
     for precision in (0,1,2): cmyk_profile_fixture(precision)
     triangle_mesh_fixtures()
     geometric_annotation_fixtures()
+    knockout_fixtures()
     isolated_group_fixture()
     blend_fixtures()
     bars = "0 0 1 rg 8 8 20 16 re f 1 0 0 rg 28 18 20 30 re f"
@@ -1172,6 +1186,21 @@ def references(pattern="*.pdf"):
                 standard_font_reference(pdf,reference_pdf)
             for dpi in (72,144):
                 prefix = Path(temporary) / f"{pdf.stem}-{dpi}"
+                if pdf.stem.startswith("blend-knockout-"):
+                    import os
+                    raster=prefix.with_suffix(".ppm")
+                    subprocess.run([os.environ.get("GHOSTSCRIPT","gs"),"-q","-dBATCH","-dNOPAUSE","-sDEVICE=ppmraw",f"-r{dpi}",f"-sOutputFile={raster}",str(pdf)],check=True)
+                    with Image.open(io.BytesIO(raster.read_bytes())) as image:
+                        if pdf.stem=="blend-knockout-nested":
+                            # ISO 32000-1, intrinsic shape: group shape is the union of its
+                            # objects' shapes. Ghostscript omits this one zero-opacity
+                            # rectangle inside the non-knockout child group.
+                            unit=dpi//72
+                            image.paste((51,102,153),tuple(v*unit for v in (36,11,46,19)))
+                        width,height=image.size
+                        pixels=image.tobytes()
+                    (ROOT/(prefix.name+"-1.ppm.gz")).write_bytes(gzip.compress(f"P6\n{width} {height}\n255\n".encode()+pixels,mtime=0))
+                    continue
                 if pdf.stem=="gradient-cubic":
                     # Sample Ghostscript's cubic function directly via a Separation tint at
                     # each pixel center. This bypasses adaptive shading tessellation.
