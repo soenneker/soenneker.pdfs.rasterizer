@@ -11,7 +11,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class JpxDecoder(int width, int height, long budget, CancellationToken cancellation)
 {
     private int _channels, _levels, _blockWidth, _blockHeight, _transform;
-    private int _layers, _progression;
+    private int _layers, _progression, _blockStyle;
     private bool _reversible, _sop, _eph;
     private byte[] _precincts = [];
     private JpxQuantization? _quantization;
@@ -198,7 +198,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
 
     private void Coding(ReadOnlySpan<byte> body)
     {
-        if (body.Length < 10 || body[0] > 7 || body[1] > 4 || U16(body[2..]) == 0 || body[4] > 1 || body[8] != 0 || body[9] > 1)
+        if (body.Length < 10 || body[0] > 7 || body[1] > 4 || U16(body[2..]) == 0 || body[4] > 1 || body[9] > 1)
             throw new NotSupportedException("Unsupported JPEG 2000 coding style.");
         _sop=(body[0] & 2)!=0; _eph=(body[0] & 4)!=0;
         _layers=U16(body[2..]);_progression=body[1];_transform=body[4];
@@ -210,7 +210,8 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         _levels = parameters[0];
         if (flags > 1 || parameters.Length != 5 + (flags != 0 ? _levels + 1 : 0))
             throw new InvalidDataException("Invalid component precinct sizes.");
-        if (parameters[3] != 0 || parameters[4] > 1) throw new NotSupportedException("JPEG 2000 code-block coding style.");
+        _blockStyle=parameters[3];
+        if (_blockStyle > 63 || parameters[4] > 1) throw new NotSupportedException("JPEG 2000 code-block coding style.");
         _reversible = parameters[4] == 1;
         _precincts = parameters[5..].ToArray();
         if (_levels > 16 || parameters[1] > 8 || parameters[2] > 8 || parameters[1] + parameters[2] > 8)
@@ -288,7 +289,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         int cw=Math.Min(style._blockWidth,r==0?pw:pw/2),ch=Math.Min(style._blockHeight,r==0?ph:ph/2);
                         totalBlocks+=(long)Ceil(bw+sx%cw,cw)*Ceil(bh+sy%ch,ch);
                         if(totalBlocks>250000 || totalBlocks*128>budget) throw new InvalidDataException("JPEG 2000 packet state exceeds budget.");
-                        var state=new JpxPacketBand(sx,sy,bw,bh,cw,ch,band,quant[c].Guard+quant[c].Exponent(r==0?0:3*(r-1)+band)-2,Coord(rx,hx),Coord(ry,hy));
+                        var state=new JpxPacketBand(sx,sy,bw,bh,cw,ch,band,quant[c].Guard+quant[c].Exponent(r==0?0:3*(r-1)+band)-2,style._blockStyle,Coord(rx,hx),Coord(ry,hy));
                         list.Add(state);
                         precinct.Bands.Add(state);
                     }
@@ -296,7 +297,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
             }
         }
         if(Math.Max(totalBlocks,packetsByPosition.Count)*_layers>80_000_000) throw new InvalidDataException("JPEG 2000 packet workload exceeds limit.");
-        var pending=new List<(JpxBlockData Block,int Length)>();
+        var pending=new List<(JpxSegment Segment,int Length)>();
         void Packet(JpxPrecinct precinct,int layer)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -315,7 +316,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
             if(packets.Bits(1)!=0) foreach(var band in precinct.Bands) band.Header(packets,layer,pending);
             packets.Align();
             if (_eph && U16(packets.Take(2).Span) != 0xff92) throw new InvalidDataException("Missing JPEG 2000 EPH marker.");
-            foreach(var piece in pending) piece.Block.Append(packets.Take(piece.Length));
+            foreach(var piece in pending) piece.Segment.Append(packets.Take(piece.Length));
         }
         if (_progression == 0)
             for(int l=0;l<_layers;l++) foreach(var precinct in packetsByPosition) Packet(precinct,l);
@@ -355,7 +356,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     int bandIndex = r == 0 ? 0 : 3 * (r - 1) + b.Band;
                     int gain = b.Band == 0 ? 0 : b.Band == 3 ? 2 : 1;
                     double step = style._reversible ? 1 : Math.ScaleB(1 + quant[c].Mantissa(bandIndex) / 2048d, _precision[c] + gain - quant[c].Exponent(bandIndex));
-                    var decoded = new JpxCodeBlock(b.W, b.H, b.Band, cancellation).Decode(b.Data(), b.Plane, b.Passes, step, style._reversible);
+                    var decoded = new JpxCodeBlock(b.W, b.H, b.Band, style._blockStyle, cancellation).Decode(b, b.Plane, b.Passes, step, style._reversible);
                     if (r == 0) { for (int y = 0; y < b.H; y++) Array.Copy(decoded, y * b.W, samples, (y + b.Y) * w + b.X, b.W); continue; }
                     for (int y = 0; y < b.H; y++) for (int x = 0; x < b.W; x++) samples[(2 * (y + b.Y) + ((b.Band >> 1)^py)) * w + 2 * (x + b.X) + ((b.Band & 1)^px)] = decoded[y * b.W + x];
                 }

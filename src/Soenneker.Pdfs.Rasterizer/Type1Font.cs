@@ -14,6 +14,9 @@ internal sealed class Type1Font
     private readonly Dictionary<int, ReadOnlyMemory<byte>> _subrs = [];
     private readonly PdfParseBudget _budget;
     private Matrix3x2 _matrix = Matrix3x2.Identity;
+    internal bool Stroked { get; }
+    internal float StrokeWidth { get; }
+    internal Matrix3x2 FontMatrix => _matrix;
     internal int[] Encoding { get; }
     internal int Glyph(string name) => _names.GetValueOrDefault(name);
 
@@ -40,7 +43,15 @@ internal sealed class Type1Font
                 header.Expect(open == "[" ? "]" : "}");
                 _matrix = new(m[0],m[1],m[2],m[3],m[4],m[5]);
             }
-            else if (token == "/PaintType" && header.Token() != "0") throw new NotSupportedException("Stroked Type 1 font.");
+            else if (token == "/PaintType") Stroked = header.Token() switch
+            {
+                "0" => false, "2" => true, _ => throw new InvalidDataException("Invalid Type 1 paint type.")
+            };
+            else if (token == "/StrokeWidth")
+            {
+                StrokeWidth=PdfDocument.ParseNumber(header.Token());
+                if (StrokeWidth<0) throw new InvalidDataException("Negative Type 1 stroke width.");
+            }
             else if (token == "/Encoding") encoding = true;
             else if (encoding && token == "StandardEncoding") Array.Copy(PdfFontEncoding.StandardGlyphNames, names, 256);
             else if (encoding && token == "put" && prev.StartsWith('/') && int.TryParse(earlier, out int code) && (uint)code < 256)
@@ -125,7 +136,7 @@ internal sealed class Type1Font
         {
             if (depth > 2) throw new InvalidDataException("Excessive Type 1 glyph composition.");
             Vector2 Map(Vector2 p) => Vector2.Transform(p + offset, _matrix);
-            var interpreter = new Type1Glyph(_budget, _subrs, p => move(Map(p)), p => line(Map(p)),
+            var interpreter = new Type1Glyph(_budget, _subrs, Stroked, p => move(Map(p)), p => line(Map(p)),
                 (a,b,c) => curve(Map(a),Map(b),Map(c)), (code, delta) =>
                 {
                     if ((uint)code >= 256 || !_names.TryGetValue(PdfFontEncoding.StandardGlyphNames[code], out int child))

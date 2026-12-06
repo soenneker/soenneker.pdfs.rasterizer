@@ -6,7 +6,7 @@ using System.Numerics;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnlyMemory<byte>> subrs,
+internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnlyMemory<byte>> subrs, bool stroked,
     Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve,
     Action<int, Vector2> component)
 {
@@ -42,7 +42,7 @@ internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnly
 
     private void Move(float x, float y)
     {
-        if (_flex == null) Close();
+        if (_flex == null && !stroked) Close();
         _point += new Vector2(x,y);
         if (_flex != null) return;
         _start = _point;
@@ -139,7 +139,7 @@ internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnly
                     component(checked((int)a[4]), _bearing + new Vector2(a[1]-a[0],a[2]));
                     return true;
                 case 14:
-                    Count(0); Close(); return true;
+                    Count(0); if (!stroked) Close(); return true;
                 default: throw new NotSupportedException($"Unsupported Type 1 charstring operator {op}.");
             }
             a.Clear();

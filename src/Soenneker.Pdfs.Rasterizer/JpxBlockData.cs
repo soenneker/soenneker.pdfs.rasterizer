@@ -14,25 +14,22 @@ internal sealed class JpxBlockData(int x,int y,int width,int height,int band,int
     internal int Plane {get;set;}=plane;
     internal int Passes {get;set;}
     internal int LengthBase=3;
-    private ReadOnlyMemory<byte> _first;
-    private List<ReadOnlyMemory<byte>>? _more;
-    private int _total;
+    private JpxSegment? _first;
+    private List<JpxSegment>? _additional;
 
-    internal void Append(ReadOnlyMemory<byte> chunk)
+    internal JpxSegment Segment(int index)
     {
-        if(chunk.IsEmpty) return;
-        if(_first.IsEmpty) _first=chunk;
-        else (_more??=[]).Add(chunk);
-        _total=checked(_total+chunk.Length);
+        if (index==0) return _first ??= new JpxSegment();
+        _additional ??= [];
+        if (index==_additional.Count+1) _additional.Add(new());
+        return _additional[index-1];
     }
 
-    internal ReadOnlyMemory<byte> Data()
+    internal static int SegmentIndex(int pass,int style)
     {
-        if(_more==null) return _first;
-        var bytes=new byte[_total];
-        _first.CopyTo(bytes);
-        int offset=_first.Length;
-        foreach(var chunk in _more) {chunk.CopyTo(bytes.AsMemory(offset));offset+=chunk.Length;}
-        return bytes;
+        if ((style&4)!=0) return pass;
+        if ((style&1)==0 || pass<10) return 0;
+        int relative=pass-10;
+        return 1+2*(relative/3)+(relative%3==2?1:0);
     }
 }

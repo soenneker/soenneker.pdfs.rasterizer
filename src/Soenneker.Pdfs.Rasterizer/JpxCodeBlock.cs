@@ -4,7 +4,7 @@ using System.Threading;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-internal sealed class JpxCodeBlock(int width, int height, int orientation, CancellationToken cancellation)
+internal sealed class JpxCodeBlock(int width, int height, int orientation, int style, CancellationToken cancellation)
 {
     private const byte Refined = 128;
     private readonly byte[] _lastPlane = new byte[width * height];
@@ -16,7 +16,25 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
     private readonly bool[] _visited = new bool[width * height];
     private readonly byte[] _states = new byte[19];
     private MqDecoder _mq = null!;
-    private int Bit(int context) => _mq.Bit(ref _states[context]);
+    private ReadOnlyMemory<byte> _rawData;
+    private int _rawOffset,_rawBits,_rawByte;
+    private bool _raw;
+    private int Bit(int context)
+    {
+        if (!_raw) return _mq.Bit(ref _states[context]);
+        if (_rawBits==0)
+        {
+            _rawBits=_rawByte==255?7:8;
+            _rawByte=_rawOffset<_rawData.Length?_rawData.Span[_rawOffset++]:255;
+        }
+        return (_rawByte>>--_rawBits)&1;
+    }
+
+    private void ResetContexts()
+    {
+        Array.Clear(_states);
+        _states[0]=8; _states[17]=6; _states[18]=92;
+    }
     private int At(int x, int y) => (uint)x < (uint)width && (uint)y < (uint)height ? Math.Sign(_values[y * width + x]) : 0;
 
     private int Context(int x, int y)
@@ -30,32 +48,44 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
 
     private void Significant(int x, int y, int plane)
     {
-        int h = Math.Sign(At(x - 1, y) + At(x + 1, y)), v = Math.Sign(At(x, y - 1) + At(x, y + 1));
+        int h = Math.Sign(At(x - 1, y) + At(x + 1, y)), v = Math.Sign(At(x, y - 1) + ((style&8)!=0 && (y&3)==3?0:At(x,y+1)));
         bool predictNegative = h < 0 || h == 0 && v < 0;
         if (predictNegative) { h = -h; v = -v; }
         int context = h == 0 ? (v == 0 ? 9 : 10) : (v < 0 ? 11 : v == 0 ? 12 : 13);
-        bool negative = (Bit(context) == 1) ^ predictNegative;
+        bool negative = (Bit(context) == 1) ^ (!_raw && predictNegative);
         int center = (y + 1) * _pitch + x + 1;
         _neighbours[center - 1]++;
         _neighbours[center + 1]++;
-        _neighbours[center - _pitch] += 4;
+        if ((style&8)==0 || (y&3)!=0)
+        {
+            _neighbours[center - _pitch] += 4;
+            _neighbours[center - _pitch - 1] += 16;
+            _neighbours[center - _pitch + 1] += 16;
+        }
         _neighbours[center + _pitch] += 4;
-        _neighbours[center - _pitch - 1] += 16;
-        _neighbours[center - _pitch + 1] += 16;
         _neighbours[center + _pitch - 1] += 16;
         _neighbours[center + _pitch + 1] += 16;
         _lastPlane[y * width + x] = (byte)plane;
         _values[y * width + x] = (negative ? -1 : 1) * (1 << plane);
     }
 
-    internal double[] Decode(ReadOnlyMemory<byte> body, int plane, int passes, double step, bool reversible)
+    internal double[] Decode(JpxBlockData block, int plane, int passes, double step, bool reversible)
     {
         if (plane is < 0 or > 24 || passes > 3 * plane + 1) throw new InvalidDataException("Invalid JPEG 2000 coding passes.");
-        _mq = new MqDecoder(body);
-        _states[0] = 8; _states[17] = 6; _states[18] = 92;
+        int activeSegment=-1;
+        ResetContexts();
         for (int p = 0; p < passes; p++)
         {
             int pass = (p + 2) % 3;
+            int segment=JpxBlockData.SegmentIndex(p,style);
+            if (segment!=activeSegment)
+            {
+                activeSegment=segment;
+                _raw=(style&1)!=0 && p>=10 && pass!=2;
+                var data=block.Segment(segment).Data();
+                if (_raw) { _rawData=data; _rawBits=_rawOffset=_rawByte=0; }
+                else _mq=new MqDecoder(data);
+            }
             if (pass == 0) { plane--; Array.Clear(_visited); }
             for (int stripe = 0; stripe < height; stripe += 4)
             {
@@ -98,6 +128,9 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
                     }
                 }
             }
+            if ((style&32)!=0 && pass==2 && (Bit(18)<<3|Bit(18)<<2|Bit(18)<<1|Bit(18))!=10)
+                throw new InvalidDataException("Invalid JPEG 2000 segmentation symbol.");
+            if ((style&2)!=0) ResetContexts();
         }
         var result = new double[_values.Length];
         for (int i = 0; i < result.Length; i++)

@@ -1,4 +1,4 @@
-"""Regenerate the corpus with pdftoppm, Pillow, ReportLab, pikepdf, and PyMuPDF."""
+"""Regenerate with Poppler, Ghostscript, OpenJPEG, Pillow, ReportLab, pikepdf, and PyMuPDF."""
 from pathlib import Path
 import base64
 import gzip
@@ -440,7 +440,7 @@ def type1_fixtures():
     nd=op(13,0,650)+op(14)
     sub=op(5,260,700)+op(5,260,-700)+op(9)+op(11)
     glyph=op(13,0,650)+op(21,40,0)+op(10,0)+op(14)
-    for name,hex_mode,padding in [("binary",False,4),("hex",True,-1)]:
+    for name,hex_mode,padding in [("binary",False,4),("hex",True,-1),("stroke",False,4)]:
         def block(raw):
             data=encrypt(bytes(padding)+raw,4330) if padding>=0 else raw
             return str(len(data)).encode()+b" RD "+data
@@ -449,13 +449,14 @@ def type1_fixtures():
                  b"/lenIV "+str(padding).encode()+b" def /Subrs 1 array dup 0 "+block(sub)+b" NP readonly def "
                  b"2 index /CharStrings 2 dict dup begin /.notdef "+block(nd)+b" ND /A "+block(glyph)+b" ND end end "
                  b"readonly put noaccess put dup /FontName get exch definefont pop mark currentfile closefile\n")
+        clear=header.replace(b"/PaintType 0",b"/PaintType 2 def /StrokeWidth 72") if name=="stroke" else header
         encrypted=encrypt(bytes(4)+private,55665)
         if hex_mode: encrypted=encrypted.hex().encode()
         trailer=b"\n"+b"0"*512+b"\ncleartomark\n"
         single("type1-"+name,"BT /F 30 Tf 1 0 0 1 8 16 Tm (AAA) Tj ET",extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
             "<< /Type /Font /Subtype /Type1 /BaseFont /Fixture /FirstChar 65 /LastChar 65 /Widths [650] /FontDescriptor 6 0 R >>",
             "<< /Type /FontDescriptor /FontName /Fixture /Flags 32 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 7 0 R >>",
-            stream(header+encrypted+trailer,f"/Length1 {len(header)} /Length2 {len(encrypted)} /Length3 {len(trailer)}")])
+            stream(clear+encrypted+trailer,f"/Length1 {len(clear)} /Length2 {len(encrypted)} /Length3 {len(trailer)}")])
 
 def cubic_fixture():
     single("gradient-cubic","/S sh",extra="/Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 96 0] /Function 5 0 R >> >> >>",
@@ -599,6 +600,20 @@ def jbig2_symbol_fixture():
     local=segment(2,48,1,[],info)+segment(3,0,1,[],second)+segment(4,7,1,[1,3],region)
     single("jbig2-custom-huffman","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(local,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(globals)])
+
+def jpx_coding_styles():
+    import os
+    with tempfile.TemporaryDirectory() as directory:
+        path=Path(directory)
+        source=Image.new("RGB",(47,31))
+        source.putdata([((y*7+x*11)%256,(x*y*9)%256,(x*3+y*31)%256) for y in range(31) for x in range(47)])
+        source.save(path/"source.ppm")
+        for flags in (1,2,4,8,16,32,63):
+            encoded=path/"image.jp2"
+            subprocess.run([os.environ.get("OPJ_COMPRESS","opj_compress"),"-i",str(path/"source.ppm"),"-o",str(encoded),
+                            "-n","3","-b","16,16","-M",str(flags),"-r","8,3,1"],check=True,stdout=subprocess.DEVNULL)
+            single(f"jpx-style-{flags}","q 47 0 0 31 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+                   objects=[stream(encoded.read_bytes(),"/Type /XObject /Subtype /Image /Width 47 /Height 31 /Filter /JPXDecode")])
 
 def jpx_component_fixtures():
     import struct
@@ -849,6 +864,7 @@ def fixtures():
     cid_cff_fixture()
     predefined_cmap_fixtures()
     jbig2_symbol_fixture()
+    jpx_coding_styles()
     jpx_component_fixtures()
     jpx_quantization_fixtures()
     jpeg2000_fixtures()
@@ -1137,6 +1153,14 @@ def references(pattern="*.pdf"):
                     assert (pix.width,pix.height,pix.n)==(32,22,1)
                     image.write(pix.samples)
                     image.BitsPerComponent=8
+                    doc.save(reference_pdf)
+            if pdf.stem=="type1-stroke":
+                # Poppler fills PaintType 2 glyphs. Render the equivalent stroked
+                # charstring centerlines with the font matrix and advances applied.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    draws=" ".join(f"q .03 0 0 .03 {8+19.5*i} 16 cm 72 w 40 0 m 300 700 l 560 0 l h S Q" for i in range(3))
+                    doc.pages[0].Contents=doc.make_stream(draws.encode())
                     doc.save(reference_pdf)
             if pdf.stem=="jpx-subsampled":
                 # Poppler rejects unequal component dimensions; the fixture's

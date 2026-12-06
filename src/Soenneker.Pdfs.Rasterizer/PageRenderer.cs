@@ -644,14 +644,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         return pieces;
     }
 
-    private void Stroke()
+    private void StrokeOutline(Matrix3x2 transform)
     {
         if (_stroke.Width < 0 || _stroke.MiterLimit < 1 || _stroke.Cap is < 0 or > 2 || _stroke.Join is < 0 or > 2)
             throw new InvalidDataException("Invalid line style.");
         var outlines = _paths.ToArray();
         ClearPath();
         // A zero-width hairline occupies one device pixel even under a scaled CTM.
-        Matrix3x2 matrix = _stroke.Width == 0 ? Matrix3x2.Identity : _transform;
+        Matrix3x2 matrix = _stroke.Width == 0 ? Matrix3x2.Identity : transform;
         if (!Matrix3x2.Invert(matrix, out var inverse)) return;
         float radius = _stroke.Width == 0 ? .5f : _stroke.Width / 2;
 
@@ -734,6 +734,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 else Polygon(p, p + before, p + after);
             }
         }
+    }
+
+    private void Stroke()
+    {
+        StrokeOutline(_transform);
         var fillSpace = _components.Fill;
         _components.Fill = _components.Stroke;
         int fillColor = _color;
@@ -792,6 +797,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     var a = Current[^1]; var b = Map(control); var d = Map(end);
                     Curve(a, Vector2.Lerp(a, b, 2f / 3), Vector2.Lerp(d, b, 2f / 3), d, 0);
                 });
+            }
+            if (font.Type1 is { Stroked: true } stroked && _style.Mode != 3)
+            {
+                var savedStroke=_stroke;
+                _stroke=new(0,stroked.StrokeWidth,0,0,10);
+                StrokeOutline(stroked.FontMatrix*matrix);
+                _stroke=savedStroke;
             }
             if (_style.Mode is 0 or 2) Fill(false);
             if (_style.Mode is 1 or 2) Stroke();

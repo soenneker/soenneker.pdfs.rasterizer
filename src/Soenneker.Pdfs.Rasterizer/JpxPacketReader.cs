@@ -34,7 +34,7 @@ internal sealed class JpxPacketReader(ReadOnlyMemory<byte> data)
     {
         var bytes = data.Slice(Position, count); Position += count; return bytes;
     }
-    internal (int Passes, int Length) Block(ref int lengthBase)
+    internal int BlockPasses(ref int lengthBase)
     {
         int passes = 1;
         if (Bits(1) != 0)
@@ -46,9 +46,14 @@ internal sealed class JpxPacketReader(ReadOnlyMemory<byte> data)
                 if (passes == 6) { passes += Bits(5); if (passes == 37) passes += Bits(7); }
             }
         }
+        while (Bits(1) != 0) if (++lengthBase > 28) throw new InvalidDataException("JPEG 2000 packet length overflow.");
+        return passes;
+    }
+
+    internal int Length(int lengthBase,int passes)
+    {
         int passBits = BitOperations.Log2((uint)passes);
-        while (Bits(1) != 0) if (++lengthBase + passBits > 28) throw new InvalidDataException("JPEG 2000 packet length overflow.");
         if (lengthBase + passBits > 28) throw new InvalidDataException("JPEG 2000 packet length overflow.");
-        return (passes, Bits(lengthBase + passBits));
+        return Bits(lengthBase + passBits);
     }
 }

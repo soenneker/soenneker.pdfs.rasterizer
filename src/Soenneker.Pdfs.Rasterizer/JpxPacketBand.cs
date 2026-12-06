@@ -7,11 +7,12 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class JpxPacketBand
 {
     private readonly JpxTagTree _included,_zero;
-    private readonly int _columns;
+    private readonly int _columns, _style;
     internal JpxBlockData[] Blocks {get;}
 
-    internal JpxPacketBand(int sx,int sy,int w,int h,int blockWidth,int blockHeight,int band,int plane,int originX,int originY)
+    internal JpxPacketBand(int sx,int sy,int w,int h,int blockWidth,int blockHeight,int band,int plane,int style,int originX,int originY)
     {
+        _style=style;
         int offsetX=sx%blockWidth,offsetY=sy%blockHeight;
         _columns=(w+offsetX+blockWidth-1)/blockWidth;
         int rows=(h+offsetY+blockHeight-1)/blockHeight;
@@ -24,7 +25,7 @@ internal sealed class JpxPacketBand
         }
     }
 
-    internal void Header(JpxPacketReader reader,int layer,List<(JpxBlockData Block,int Length)> pending)
+    internal void Header(JpxPacketReader reader,int layer,List<(JpxSegment Segment,int Length)> pending)
     {
         for(int i=0;i<Blocks.Length;i++)
         {
@@ -37,10 +38,18 @@ internal sealed class JpxPacketBand
                 b.Plane-=zeros;
             }
             else if(reader.Bits(1)==0) continue;
-            var contribution=reader.Block(ref b.LengthBase);
-            b.Passes+=contribution.Passes;
+            int pass=b.Passes;
+            b.Passes+=reader.BlockPasses(ref b.LengthBase);
             if(b.Passes>3*b.Plane+1) throw new InvalidDataException("Too many coding passes in JPEG 2000 block.");
-            pending.Add((b,contribution.Length));
+            while (pass<b.Passes)
+            {
+                int index=JpxBlockData.SegmentIndex(pass,_style);
+                int end=pass+1;
+                if ((_style&5)==0) end=b.Passes;
+                else while (end<b.Passes && JpxBlockData.SegmentIndex(end,_style)==index) end++;
+                pending.Add((b.Segment(index),reader.Length(b.LengthBase,end-pass)));
+                pass=end;
+            }
         }
     }
 }
