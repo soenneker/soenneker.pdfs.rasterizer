@@ -38,7 +38,7 @@ internal sealed class PdfRgbProfile
         return result;
     }
 
-    private static int Encode(double linear)
+    internal static int Encode(double linear)
     {
         if (linear <= 0) return 0;
         if (linear >= 1) return 255;
@@ -130,7 +130,7 @@ internal sealed class PdfRgbProfile
     private static int U16(ReadOnlySpan<byte> data, int pos) => BinaryPrimitives.ReadUInt16BigEndian(data[pos..]);
     private static double Fixed(ReadOnlySpan<byte> data, int pos) => BinaryPrimitives.ReadInt32BigEndian(data[pos..]) / 65536d;
 
-    private static double Curve(ReadOnlySpan<byte> data, double x)
+    internal static double Curve(ReadOnlySpan<byte> data, double x)
     {
         if (data.StartsWith("curv"u8))
         {

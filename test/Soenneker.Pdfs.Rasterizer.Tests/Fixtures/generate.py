@@ -311,7 +311,7 @@ def geometric_annotation_fixtures():
             f"<< /Type /Annot /Subtype /{name} /Rect [8 8 80 48] /C [1 0 0] /BS << /W 2 /S /S >> {geometry} >>"])
 
 
-def cmyk_profile_fixture():
+def cmyk_profile_fixture(multistage=0):
     import struct
     from PIL import ImageCms
     # Synthetic ICC v2 CMYK -> Lab LUT. The independent LittleCMS transform
@@ -329,6 +329,23 @@ def cmyk_profile_fixture():
         L=85-8*((i>>3)&1)-9*((i>>2)&1)-6*((i>>1)&1)-40*(i&1)
         clut.extend(pack("3H",round(65280*L/100),32768,32768))
     lut=b"mft2"+bytes(4)+bytes([4,3,2,0])+identity+pack("2H",2,2)+curves*4+clut+curves*3
+    if multistage:
+        import itertools
+        header[8:12]=bytes.fromhex("04300000")
+        output=b"curv"+bytes(8)
+        gamma=b"para"+bytes(8)+pack("i",int(1.5*65536))
+        grid=(3,2,2,2)
+        raw=bytearray()
+        for c,m,y,k in itertools.product(*(range(n) for n in grid)):
+            level=(85-8*c/2-9*m-6*y-40*k)/100
+            if multistage==1: raw.extend(bytes([round(255*level),128,128]))
+            else: raw.extend(pack("3H",round(65535*level),32896,32896))
+        stages=[output*3,pack("12i",62259,0,0,0,65536,0,0,0,65536,0,0,0),output*3,
+                bytes(grid)+bytes(12)+bytes([multistage,0,0,0])+raw,gamma+output*3]
+        offsets=[]; tables=bytearray()
+        for stage in stages:
+            offsets.append(32+len(tables)); tables.extend(stage); tables.extend(bytes((-len(tables))%4))
+        lut=b"mAB "+bytes(4)+bytes([4,3,0,0])+pack("5I",*offsets)+tables
     white=b"XYZ "+bytes(4)+header[68:80]
     tags=pack("I",2)+b"A2B0"+pack("2I",156,len(lut))+b"wtpt"+pack("2I",156+len(lut),len(white))
     profile=header+tags+lut+white
@@ -340,7 +357,7 @@ def cmyk_profile_fixture():
     paint="q 64 0 0 32 16 16 cm /Im Do Q"
     resource="/Resources << /XObject << /Im 5 0 R >> >>"
     hdr="/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace "
-    single("icc-cmyk-lut",paint,extra=resource,objects=[stream(samples,hdr+"[/ICCBased 6 0 R]"),stream(profile,"/N 4")])
+    single("icc-cmyk-mab-"+str(multistage) if multistage else "icc-cmyk-lut",paint,extra=resource,objects=[stream(samples,hdr+"[/ICCBased 6 0 R]"),stream(profile,"/N 4")])
     return ref.tobytes()
 
 
@@ -578,7 +595,7 @@ def fixtures():
     cid_cff_fixture()
     jpeg2000_fixtures()
     pattern_fixtures()
-    cmyk_profile_fixture()
+    for precision in (0,1,2): cmyk_profile_fixture(precision)
     triangle_mesh_fixtures()
     geometric_annotation_fixtures()
     isolated_group_fixture()
@@ -881,8 +898,8 @@ def references(pattern="*.pdf"):
                     font.Encoding.write(font.Encoding.read_bytes().replace(
                         b"1 begincidrange <00> <7F> 0", b"3 begincidrange <00> <34> 0 <35> <35> 54 <36> <7F> 54"))
                     doc.save(reference_pdf)
-            if pdf.stem=="icc-cmyk-lut":
-                rgb=cmyk_profile_fixture()
+            if pdf.stem=="icc-cmyk-lut" or pdf.stem.startswith("icc-cmyk-mab-"):
+                rgb=cmyk_profile_fixture(int(pdf.stem[-1]) if "mab-" in pdf.stem else 0)
                 reference_pdf=Path(temporary)/pdf.name
                 with pikepdf.open(pdf) as doc:
                     image=doc.pages[0].Resources.XObject.Im
