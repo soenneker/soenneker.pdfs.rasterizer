@@ -506,6 +506,27 @@ def print_state_fixture():
                  "/TR /Identity /UCR2 /Default /BG2 /Default >> >> >>")
 
 
+def predefined_cmap_fixtures():
+    import struct
+    cases=[("UniJIS-UTF16-V","Japan1","300c65e5",7911,3284),("90ms-RKSJ-H","Japan1","93fa967b",3284,3722),
+           ("UniKS-UTF16-H","Korea1","d55cae00",3296,1238),("UniCNS-UTF16-H","CNS1","81fa7063",4221,5956),
+           ("UniGB-UTF8-H","GB1","e6b189e5ad97",1905,4659)]
+    for cmap,collection,text,first,second in cases:
+        with pikepdf.open(ROOT/"reportlab-cid-cff.pdf") as doc:
+            page=doc.pages[0]
+            font=page.Resources.Font.F
+            font.Encoding=pikepdf.Name("/"+cmap)
+            descendant=font.DescendantFonts[0]
+            descendant.CIDSystemInfo.Ordering=collection
+            cff=descendant.FontDescriptor.FontFile3
+            program=cff.read_bytes()
+            old=bytes.fromhex("00000A0014")
+            assert program.count(old)==1
+            cff.write(program.replace(old,struct.pack(">BHH",0,first,second)))
+            baseline=54 if cmap.endswith("-V") else 28
+            page.Contents=doc.make_stream(f"BT /F 20 Tf 1 0 0 1 30 {baseline} Tm <{text}> Tj ET".encode())
+            doc.save(ROOT/("predefined-"+cmap+".pdf"),deterministic_id=True)
+
 def jpx_component_fixtures():
     import struct
     def marker(kind,body):
@@ -753,6 +774,7 @@ def fixtures():
     calculator_fixtures()
     simple_cff_fixtures()
     cid_cff_fixture()
+    predefined_cmap_fixtures()
     jpx_component_fixtures()
     jpx_quantization_fixtures()
     jpeg2000_fixtures()

@@ -33,7 +33,7 @@ internal static class ReferenceRaster
         bool functionMesh = name.StartsWith("mesh-function-", StringComparison.Ordinal);
         bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
         bool chrome = name == "chrome-photo-record";
-        bool text = chrome || standardFont || name.StartsWith("type1-", StringComparison.Ordinal) || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("widget-text", StringComparison.Ordinal) || name.StartsWith("reportlab-", StringComparison.Ordinal);
+        bool text = chrome || standardFont || name.StartsWith("predefined-", StringComparison.Ordinal) || name.StartsWith("type1-", StringComparison.Ordinal) || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("widget-text", StringComparison.Ordinal) || name.StartsWith("reportlab-", StringComparison.Ordinal);
         int different = 0;
         long photoError = 0;
         int photoSamples = 0;

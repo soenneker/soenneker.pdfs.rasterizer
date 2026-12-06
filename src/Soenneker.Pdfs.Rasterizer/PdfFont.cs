@@ -33,9 +33,8 @@ internal sealed class PdfFont
         if (Composite)
         {
             object encoding = document.Resolve(font["/Encoding"]);
-            if (encoding is string named && named is not ("/Identity-H" or "/Identity-V")) throw new NotSupportedException($"Unsupported predefined CMap {named}.");
             Vertical = Equals(encoding, "/Identity-V");
-            if (encoding is not string)
+            if (encoding is not ("/Identity-H" or "/Identity-V"))
             {
                 _map = PdfCidMap.Load(document, font["/Encoding"], readStream);
                 Vertical = _map.Vertical;

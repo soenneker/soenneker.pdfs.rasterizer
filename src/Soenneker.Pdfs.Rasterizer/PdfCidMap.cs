@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Collections.Concurrent;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
@@ -16,19 +19,44 @@ internal sealed class PdfCidMap
     private readonly SortedList<ulong, (ulong End, int Cid)> _missing = new();
     private string? _name;
 
+    private static readonly ConcurrentDictionary<string,PdfCidMap> Predefined = new(StringComparer.Ordinal);
+
+    private static PdfCidMap Named(string name) => Predefined.GetOrAdd(name, static key => new PdfCidMap(key));
+
     private PdfCidMap(string name)
     {
-        if (name is not ("/Identity-H" or "/Identity-V")) throw new NotSupportedException($"Unsupported predefined CMap {name}.");
         _name = name;
-        Vertical = name == "/Identity-V";
-        _spaces.Add((0x10000, 0x1ffff));
-        _ranges.Add(0x10000, (0x1ffff, 0));
+        if (name is "/Identity-H" or "/Identity-V")
+        {
+            Vertical = name == "/Identity-V";
+            _spaces.Add((0x10000, 0x1ffff));
+            _ranges.Add(0x10000, (0x1ffff, 0));
+            return;
+        }
+        if (name.Length is < 2 or > 64 || name[0] != '/') throw new NotSupportedException("Unknown predefined CMap.");
+        using var source = typeof(PdfCidMap).Assembly.GetManifestResourceStream("AdobeCMaps.zip")!;
+        using var archive = new ZipArchive(source);
+        var entry = archive.GetEntry(name[1..]) ?? throw new NotSupportedException($"Unknown predefined CMap {name}.");
+        using var reader = new BinaryReader(entry.Open(), Encoding.ASCII);
+        Vertical = reader.ReadByte() != 0;
+        int length = reader.ReadByte();
+        if (length > 0) _parent = Named("/" + Encoding.ASCII.GetString(reader.ReadBytes(length)));
+        int count = reader.ReadInt32();
+        for (int i=0; i<count; i++) _spaces.Add((reader.ReadUInt64(), reader.ReadUInt64()));
+        void ReadRanges(SortedList<ulong,(ulong End,int Cid)> target)
+        {
+            int size = reader.ReadInt32();
+            target.Capacity = size;
+            for (int i=0; i<size; i++) target.Add(reader.ReadUInt64(), (reader.ReadUInt64(), reader.ReadUInt16()));
+        }
+        ReadRanges(_ranges);
+        ReadRanges(_missing);
     }
 
     internal static PdfCidMap Load(PdfDocument doc, object entry, Func<object, byte[]> readStream, int depth = 0)
     {
         if (depth >= 16) throw new InvalidDataException("Excessive CMap inheritance depth.");
-        if (doc.Resolve(entry) is string name) return new PdfCidMap(name);
+        if (doc.Resolve(entry) is string name) return Named(name);
         var settings = doc.Dictionary(entry);
         var parent = settings.TryGetValue("/UseCMap", out var inherited) ? Load(doc, inherited, readStream, depth + 1) : null;
         var result = new PdfCidMap(readStream(entry), doc.Budget, parent);
@@ -66,7 +94,7 @@ internal sealed class PdfCidMap
             if (token == "/WMode") { vertical = reader.Token() switch { "0" => false, "1" => true, _ => throw new InvalidDataException("Invalid CMap writing mode.") }; continue; }
             if (token == "usecmap")
             {
-                _parent ??= new PdfCidMap(lastName);
+                _parent ??= Named(lastName);
                 if (_parent._name != lastName) throw new InvalidDataException("CMap base name differs from its dictionary.");
                 continue;
             }
