@@ -262,6 +262,36 @@ def pattern_fixtures():
                  "/Coords [0 0 72 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> >> >>"])
 
 
+def cid_cff_fixture():
+    import struct
+    # Tiny CID-keyed CFF with two nonconsecutive character identifiers.
+    def index(parts):
+        if not parts: return bytes(2)
+        offsets=[1]
+        for item in parts: offsets.append(offsets[-1]+len(item))
+        return struct.pack(">HB",len(parts),1)+bytes(offsets)+b"".join(parts)
+    num=lambda v:b"\x1d"+struct.pack(">i",v)
+    esc=lambda n:bytes([12,n])
+    prefix=b"\x01\x00\x04\x04"+index([b"ExampleCID"])
+    strings=index([b"Adobe",b"Identity"])
+    def top(charset,chars,fd,select):
+        return index([num(391)+num(392)+num(0)+esc(30)+num(charset)+bytes([15])+num(chars)+bytes([17])
+                      +num(fd)+esc(36)+num(select)+esc(37)])
+    offset=len(prefix+top(0,0,0,0)+strings+index([]))
+    charset=bytes.fromhex("00000A0014")
+    # relative moveto, lines, endchar
+    glyphs=index([bytes([14]),bytes.fromhex("8b8b15f8888b058bf95005fc888b050e"),
+                  bytes.fromhex("8b8b15f9508b05fc88f950050e")])
+    fds=index([b""])
+    payload=prefix+top(offset,offset+len(charset),offset+len(charset+glyphs),offset+len(charset+glyphs+fds))+strings+index([])+charset+glyphs+fds+bytes(4)
+    single("reportlab-cid-cff","BT /F 22 Tf 1 0 0 1 8 18 Tm <000a0014000a> Tj ET",
+      extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
+        "<< /Type /Font /Subtype /Type0 /BaseFont /ExampleCID /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ExampleCID /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 700 /FontDescriptor 7 0 R >>",
+        "<< /Type /FontDescriptor /FontName /ExampleCID /FontBBox [0 0 700 800] /Flags 4 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /ItalicAngle 0 /FontFile3 8 0 R >>",
+        stream(payload,"/Subtype /CIDFontType0C")])
+
+
 def jpeg2000_fixtures():
     for name, mode, levels, boxed, transform in [("gray","L",1,False,0),("rgb","RGB",1,True,0),("wavelet","RGB",4,True,1),("blocks","L",3,True,0),("lossy","RGB",4,True,1)]:
         w,h=(131,91) if name=="blocks" else (31,23)
@@ -314,6 +344,7 @@ def blend_fixtures():
 
 def fixtures():
     symbol_fixtures()
+    cid_cff_fixture()
     jpeg2000_fixtures()
     pattern_fixtures()
     cmyk_profile_fixture()

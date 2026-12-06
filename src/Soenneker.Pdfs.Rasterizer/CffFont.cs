@@ -13,6 +13,11 @@ internal sealed class CffFont
 {
     private static readonly string[] StandardNames = ReadNames();
     private readonly ReadOnlyMemory<byte>[] _glyphs, _global, _local = [];
+    private readonly Dictionary<int, int> _cids = [];
+    private readonly ReadOnlyMemory<byte>[][] _subroutines = [];
+    private readonly byte[] _selection = [];
+    internal bool IsCid { get; }
+    internal int Glyph(int cid) => _cids.GetValueOrDefault(cid);
     private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
     internal int[] Encoding { get; } = new int[256];
     private readonly Matrix3x2 _matrix;
@@ -45,7 +50,7 @@ internal sealed class CffFont
         var tops = Index(data, ref pos);
         if (tops.Length != 1) throw new NotSupportedException("Expected a single CFF font.");
         var dict = Dictionary(tops[0].Span);
-        if (dict.ContainsKey(1230)) throw new NotSupportedException("CID-keyed CFF outlines are unsupported.");
+        IsCid = dict.ContainsKey(1230);
         var matrix = dict.GetValueOrDefault(1207) ?? [.001, 0, 0, .001, 0, 0];
         if (matrix.Length != 6) throw new InvalidDataException("Invalid CFF font matrix.");
         _matrix = new((float)matrix[0] * 1000, (float)matrix[1] * 1000, (float)matrix[2] * 1000, (float)matrix[3] * 1000, (float)matrix[4] * 1000, (float)matrix[5] * 1000);
@@ -54,16 +59,50 @@ internal sealed class CffFont
         pos = checked((int)Operand(dict[17]));
         _glyphs = Index(data, ref pos);
         if (_glyphs.Length == 0) throw new InvalidDataException("Missing CFF glyphs.");
-        if (dict.TryGetValue(18, out var priv))
+        ReadOnlyMemory<byte>[] Local(Dictionary<int, double[]> settings)
         {
+            if (!settings.TryGetValue(18, out var priv)) return [];
             int start = checked((int)priv[1]);
-            var localDict = Dictionary(data.Span.Slice(start, checked((int)priv[0])));
-            if (localDict.TryGetValue(19, out var subrs))
-            {
-                pos = checked(start + (int)Operand(subrs));
-                _local = Index(data, ref pos);
-            }
+            var local = Dictionary(data.Span.Slice(start, checked((int)priv[0])));
+            if (!local.TryGetValue(19, out var subrs)) return [];
+            int position = checked(start + (int)Operand(subrs));
+            return Index(data, ref position);
         }
+        if (IsCid)
+        {
+            pos = checked((int)Operand(dict[1236]));
+            var fds = Index(data, ref pos);
+            if (fds.Length is 0 or > 256) throw new InvalidDataException("Invalid CID font dictionary count.");
+            _subroutines = new ReadOnlyMemory<byte>[fds.Length][];
+            for (int i = 0; i < fds.Length; i++)
+            {
+                var fd = Dictionary(fds[i].Span);
+                if (fd.ContainsKey(1207)) throw new NotSupportedException("Per-dictionary CID font matrices.");
+                _subroutines[i] = Local(fd);
+            }
+            pos = checked((int)Operand(dict[1237]));
+            _selection = new byte[_glyphs.Length];
+            switch (data.Span[pos++])
+            {
+                case 0: data.Span.Slice(pos, _glyphs.Length).CopyTo(_selection); break;
+                case 3:
+                    int runs = U16(data, ref pos), first = U16(data, ref pos);
+                    if (first != 0) throw new InvalidDataException("Invalid CFF FDSelect origin.");
+                    for (int i = 0; i < runs; i++)
+                    {
+                        byte fd = data.Span[pos++];
+                        int end = U16(data, ref pos);
+                        if (end <= first) throw new InvalidDataException("Invalid CFF FDSelect range.");
+                        _selection.AsSpan(first, end - first).Fill(fd);
+                        first = end;
+                    }
+                    if (first != _glyphs.Length) throw new InvalidDataException("Incomplete CFF FDSelect.");
+                    break;
+                default: throw new InvalidDataException("Invalid CFF FDSelect format.");
+            }
+            foreach (byte fd in _selection) if (fd >= fds.Length) throw new InvalidDataException("Missing CID font dictionary.");
+        }
+        else _local = Local(dict);
         string Name(int sid)
         {
             if (sid < StandardNames.Length) return StandardNames[sid];
@@ -81,8 +120,13 @@ internal sealed class CffFont
             int sid = format == -1 ? g : U16(data, ref pos);
             int count = format switch { -1 or 0 => 1, 1 => 1 + data.Span[pos++], 2 => 1 + U16(data, ref pos), _ => throw new InvalidDataException("Invalid CFF charset.") };
             if (count > _glyphs.Length - g) throw new InvalidDataException("Invalid CFF charset range.");
-            for (int j = 0; j < count; j++) _ids.Add(Name(sid + j), g++);
+            for (int j = 0; j < count; j++)
+            {
+                if (IsCid) _cids.Add(sid + j, g++);
+                else _ids.Add(Name(sid + j), g++);
+            }
         }
+        if (IsCid) return;
         pos = checked((int)(dict.GetValueOrDefault(16)?[0] ?? 0));
         if (pos == 0) { Array.Copy(MapNames(PdfFontEncoding.StandardGlyphNames), Encoding, 256); return; }
         if (pos == 1) throw new NotSupportedException("CFF expert encoding is unsupported.");
@@ -103,7 +147,7 @@ internal sealed class CffFont
     internal int[] MapNames(string[] names) => names.Select(n => _ids.GetValueOrDefault(n)).ToArray();
     internal int Glyph(string name) => _ids.GetValueOrDefault(name);
     internal void Draw(int glyph, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve) =>
-        new Type2Glyph(_global, _local, _budget, p => move(Vector2.Transform(p, _matrix)), p => line(Vector2.Transform(p, _matrix)),
+        new Type2Glyph(_global, IsCid ? _subroutines[_selection[glyph]] : _local, _budget, p => move(Vector2.Transform(p, _matrix)), p => line(Vector2.Transform(p, _matrix)),
             (a, b, c) => curve(Vector2.Transform(a, _matrix), Vector2.Transform(b, _matrix), Vector2.Transform(c, _matrix))).Draw(_glyphs[glyph]);
 
     private static double Operand(double[] values) => values.Length == 1 ? values[0] : throw new InvalidDataException("Invalid CFF DICT operand count.");

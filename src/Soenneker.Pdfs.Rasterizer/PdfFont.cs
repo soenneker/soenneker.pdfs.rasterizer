@@ -45,7 +45,7 @@ internal sealed class PdfFont
             var descendants = document.ArrayValue(font["/DescendantFonts"]);
             if (descendants.Count != 1) throw new InvalidDataException("Invalid composite font descendant count.");
             font = document.Dictionary(descendants[0]);
-            if (!Equals(font["/Subtype"], "/CIDFontType2")) throw new NotSupportedException("Expected a CIDFontType2 descendant.");
+            if (font["/Subtype"] is not ("/CIDFontType0" or "/CIDFontType2")) throw new NotSupportedException("Expected a CIDFontType2 descendant.");
             if (font.TryGetValue("/CIDToGIDMap", out var map) && !Equals(map, "/Identity"))
                 _glyphMap = readStream(map);
             if (Vertical)
@@ -121,10 +121,11 @@ internal sealed class PdfFont
         }
         if (!font.TryGetValue("/FontDescriptor", out var descriptor)) throw new NotSupportedException("Missing font descriptor.");
         var details = document.Dictionary(descriptor);
-        if (!Composite && details.TryGetValue("/FontFile3", out var compact) && document.Dictionary(compact).GetValueOrDefault("/Subtype") is "/Type1C" or "/OpenType")
+        if (details.TryGetValue("/FontFile3", out var compact) && document.Dictionary(compact).GetValueOrDefault("/Subtype") is "/Type1C" or "/OpenType" or "/CIDFontType0C")
         {
             Cff = new CffFont(readStream(compact), document.Budget);
-            _simpleGlyphs = PdfFontEncoding.CffMap(Cff, document, font.GetValueOrDefault("/Encoding"));
+            if (Composite != Cff.IsCid) throw new InvalidDataException("CFF charset and PDF font subtype differ.");
+            if (!Composite) _simpleGlyphs = PdfFontEncoding.CffMap(Cff, document, font.GetValueOrDefault("/Encoding"));
             return;
         }
         if (!details.TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");
@@ -149,6 +150,7 @@ internal sealed class PdfFont
     internal int Glyph(int code)
     {
         if (!Composite) return _simpleGlyphs?[code] ?? TrueType.GlyphForByte((byte)code);
+        if (Cff != null) return Cff.Glyph(code);
         return _glyphMap == null ? code : BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * code));
     }
 
