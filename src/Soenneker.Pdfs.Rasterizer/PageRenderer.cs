@@ -1194,33 +1194,28 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             !document.Dictionary(faces).ContainsKey(fontName)))
             _resources=new() { ["/Font"]=new Dictionary<string,object> { [fontName]=new Dictionary<string,object>
                 { ["/Type"]="/Font",["/Subtype"]="/Type1",["/BaseFont"]="/Helvetica" } } };
-        var fontSettings = document.Dictionary(document.Dictionary(_resources["/Font"])[fontName]);
-        if (Equals(fontSettings["/Subtype"], "/Type0")) throw new NotSupportedException("Composite widget font.");
-        var encoding = PdfFontEncoding.Map(document, fontSettings.GetValueOrDefault("/Encoding"));
-        var codeMap = new Dictionary<int, char>(256);
-        for (int i = 0; i < encoding.Length; i++) codeMap.TryAdd(encoding[i], (char)i);
-        char[] Encode(string label)
+        if (field.Styled)
         {
-            var encoded = new char[label.Length];
-            for (int i=0; i<label.Length; i++)
-            {
-                if ((i & 255) == 0) Spend(Math.Min(256, label.Length - i));
-                if (field.Multiline && label[i] == '\n') encoded[i] = '\n';
-                else if (!codeMap.TryGetValue(label[i], out encoded[i])) throw new NotSupportedException("Character missing from widget font encoding.");
-            }
-            return encoded;
+            DrawRichText(field,text,fontName,size,lo,hi,border);
+            _resources=previousResources;
+            return;
         }
-        var codes = field.Button && !field.Push ? text.ToCharArray() : Encode(text);
+        var fontSettings = document.Dictionary(document.Dictionary(_resources["/Font"])[fontName]);
         _style = new(fontName, size, 0, 0, 0, 1, 0);
         _inText = true;
         var font = CurrentFont();
+        var encoding=field.Button && !field.Push?null:new PdfWidgetEncoding(document,fontSettings,font,v=>ReadStream(v).Bytes);
+        char[] Encode(string label)=>encoding?.Encode(label,field.Multiline)??label.ToCharArray();
+        float Width(char token)=>encoding?.Width(token)??font.Width(token);
+        void PaintLabel(string label)=>ShowText(encoding?.Bytes(label)??label);
+        var codes=Encode(text);
         float margin = Math.Max(1, border) * 2;
         float available = Math.Max(0, hi.X - lo.X - 2 * margin);
         float height = hi.Y - lo.Y - 2 * margin;
         if (size == 0)
         {
             float ems = 0;
-            foreach (char c in codes) ems += font.Width(c) / 1000;
+            foreach (char c in codes) ems += Width(c) / 1000;
             size = field.Multiline || field.IsList ? Math.Min(height, 12) : Math.Min(height, ems > 0 ? available / ems : height);
         }
         if (size > 0 && available > 0 && height > 0)
@@ -1252,11 +1247,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     _color = item.Selected ? 0xffffff : normal;
                     var label = new string(Encode(item.Text));
                     float width = 0;
-                    foreach (char c in label) width += font.Width(c)*size/1000;
+                    foreach (char c in label) width += Width(c)*size/1000;
                     float x = field.Alignment switch { 0 => lo.X + margin + border, 1 => (lo.X + hi.X-width)/2,
                         2 => hi.X-margin-border-width, _ => throw new InvalidDataException("Invalid list field alignment.") };
                     _textMatrix = Matrix3x2.CreateTranslation(x,top - .9f*size);
-                    ShowText(label);
+                    PaintLabel(label);
                     top -= rowHeight;
                 }
             }
@@ -1269,8 +1264,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 for (int i = 0; i < visible; i++)
                 {
                     float center = lo.X + border + (first + i + .5f) * cell;
-                    _textMatrix = Matrix3x2.CreateTranslation(center - font.Width(codes[i])*size/2000, baseline);
-                    ShowText(codes[i].ToString());
+                    _textMatrix = Matrix3x2.CreateTranslation(center - Width(codes[i])*size/2000, baseline);
+                    PaintLabel(codes[i].ToString());
                 }
                 start = codes.Length;
             }
@@ -1280,7 +1275,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 float width = 0, beforeSpace = 0;
                 while (end < codes.Length && (!field.Multiline || codes[end] != '\n'))
                 {
-                    float advance = font.Width(codes[end]) * size / 1000;
+                    float advance = Width(codes[end]) * size / 1000;
                     if (field.Multiline && end > start && width + advance > available)
                     {
                         if (space >= start) { end = space; width = beforeSpace; }
@@ -1296,7 +1291,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     _ => throw new InvalidDataException("Invalid widget alignment.")
                 };
                 _textMatrix = Matrix3x2.CreateTranslation(x, baseline);
-                if (end > start) ShowText(new string(codes, start, end - start));
+                if (end > start) PaintLabel(new string(codes, start, end - start));
                 start = end;
                 if (start < codes.Length && codes[start] is '\n' or ' ') start++;
                 baseline -= size;
@@ -1304,6 +1299,117 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         _inText = false;
         _resources = previousResources;
+    }
+
+    private void DrawRichText(PdfTextField field,string text,string defaultName,float defaultSize,Vector2 lo,Vector2 hi,float border)
+    {
+        float margin=Math.Max(1,border)*2;
+        float available=hi.X-lo.X-2*margin;
+        if (available<=0) return;
+        int defaultColor=_color;
+        var faces=new Dictionary<string,object>(document.Dictionary(_resources["/Font"]));
+        _resources=new(_resources) {["/Font"]=faces};
+        _inText=true;
+        var cache=new Dictionary<(string?,bool,bool),(string Name,PdfWidgetEncoding Encoding)>();
+        (string Name,PdfWidgetEncoding Encoding) Face(PdfRichStyle style)
+        {
+            var key=(style.Family,style.Bold,style.Italic);
+            if (cache.TryGetValue(key,out var found)) return found;
+            string name=defaultName;
+            if (style.Family!=null || style.Bold || style.Italic)
+            {
+                string family=style.Family??((string)document.Dictionary(faces[defaultName])["/BaseFont"]).TrimStart('/').ToLowerInvariant();
+                string baseName=family switch
+                {
+                    "helvetica" or "arial" or "sans-serif"=>"Helvetica",
+                    "courier" or "courier new" or "monospace"=>"Courier",
+                    "times" or "times-roman" or "times new roman" or "serif"=>"Times",
+                    _=>family
+                };
+                var suffix=(style.Bold?"Bold":"")+(style.Italic?(baseName=="Times"?"Italic":"Oblique"):"");
+                string requested=baseName+(suffix.Length>0?"-"+suffix:baseName=="Times"?"-Roman":"");
+                name="/"+requested;
+                if (!faces.ContainsKey(name))
+                {
+                    object? matched=null;
+                    foreach (var entry in faces.Values)
+                        if (string.Equals(document.Dictionary(entry).GetValueOrDefault("/BaseFont") as string,name,StringComparison.OrdinalIgnoreCase))
+                        {matched=entry;break;}
+                    faces[name]=matched??new Dictionary<string,object> {["/Subtype"]="/Type1",["/BaseFont"]=name,["/Encoding"]="/WinAnsiEncoding"};
+                }
+            }
+            var dict=document.Dictionary(faces[name]);
+            _style=new(name,0,0,0,0,1,0);
+            found=(name,new(document,dict,CurrentFont(),v=>ReadStream(v).Bytes));
+            cache.Add(key,found);
+            return found;
+        }
+        if ((long)text.Length*40>_streamBudget) throw new InvalidDataException("Rich text layout exceeds render budget.");
+        var glyphs=new (PdfRichStyle Style,string Font,float Size,string Code,float Width)[text.Length];
+        for (int i=0,run=0;i<text.Length;i++)
+        {
+            Spend(1);
+            while (run+1<field.Runs.Count && field.Runs[run+1].Start<=i) run++;
+            var style=field.Runs[run].Style;
+            var face=Face(style);
+            float size=(style.Size??(defaultSize>0?defaultSize:12))*(style.Baseline==0?1:.7f);
+            if (text[i]=='\n') glyphs[i]=(style,face.Name,size,"",0);
+            else
+            {
+                int length=char.IsSurrogatePair(text,i)?2:1;
+                char token=face.Encoding.Encode(text.Substring(i,length),false)[0];
+                glyphs[i]=(style,face.Name,size,face.Encoding.Bytes(token.ToString()),face.Encoding.Width(token)*size/1000);
+                if (length==2) glyphs[++i]=(style,face.Name,size,"",0);
+            }
+        }
+        _clipRule=false;
+        AddSubpath([Point(lo.X+border,lo.Y+border),Point(hi.X-border,lo.Y+border),Point(hi.X-border,hi.Y-border),Point(lo.X+border,hi.Y-border)]);
+        _clip=MakePendingClip();
+        ClearPath();
+        float top=hi.Y-margin-border;
+        for (int start=0;start<glyphs.Length && top>lo.Y;)
+        {
+            int end=start,lastSpace=-1;
+            float width=0;
+            while (end<glyphs.Length && text[end]!='\n')
+            {
+                if (field.Multiline && end>start && width+glyphs[end].Width>available)
+                {
+                    if (lastSpace>=start) end=lastSpace;
+                    break;
+                }
+                if (text[end]==' ') lastSpace=end;
+                width+=glyphs[end++].Width;
+            }
+            width=0;
+            float lineSize=end==start?(defaultSize>0?defaultSize:12):0;
+            for (int i=start;i<end;i++) {width+=glyphs[i].Width;lineSize=Math.Max(lineSize,glyphs[i].Size);}
+            int alignment=glyphs[start].Style.Alignment??field.Alignment;
+            float x=alignment==1?(lo.X+hi.X-width)/2:alignment==2?hi.X-margin-width:lo.X+margin;
+            float baseline=field.Multiline?top-lineSize:(lo.Y+hi.Y)/2-.375f*lineSize;
+            for (int i=start;i<end;i++)
+            {
+                var g=glyphs[i];
+                float y=baseline+g.Style.Baseline*g.Size*.45f;
+                _style=new(g.Font,g.Size,0,0,0,1,0);
+                _textMatrix=Matrix3x2.CreateTranslation(x,y);
+                _color=g.Style.Color??defaultColor;
+                if (g.Code.Length!=0) ShowText(g.Code);
+                void Decorate(float offset)
+                {
+                    float bottom=y+offset,upper=bottom+g.Size*.06f;
+                    AddSubpath([Point(x,bottom),Point(x+g.Width,bottom),Point(x+g.Width,upper),Point(x,upper)]);
+                    Fill(false);ClearPath();
+                }
+                if (g.Style.Underline) Decorate(-g.Size*.13f);
+                if (g.Style.Strike) Decorate(g.Size*.3f);
+                x+=g.Width;
+            }
+            start=end;
+            if (start<glyphs.Length && text[start] is ' ' or '\n') start++;
+            top-=lineSize*1.1f;
+        }
+        _inText=false;
     }
 
     private void DrawSimpleAnnotation(Dictionary<string, object> annotation, Matrix3x2 pageTransform)

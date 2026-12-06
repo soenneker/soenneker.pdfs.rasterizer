@@ -290,6 +290,25 @@ def image_matte_fixtures():
                stream(pixels,f"/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /{space} /BitsPerComponent 8 /SMask 6 0 R"),
                stream(bytes(levels),f"/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte {matte}")])
 
+def composite_widget_fixtures():
+    with pikepdf.open(ROOT/"truetype-points.pdf") as source:
+        raw=source.pages[0].Resources.Font.F.FontDescriptor.FontFile2.read_bytes()
+    for variant in ("bfchar","range","array"):
+        entry={"bfchar":"3 beginbfchar <0100> <0041> <0101> <0042> <0102> <D83DDE00> endbfchar",
+               "range":"1 beginbfrange <0100> <0101> <0041> endbfrange 1 beginbfchar <0102> <D83DDE00> endbfchar",
+               "array":"1 beginbfrange <0100> <0102> [<0041> <0042> <D83DDE00>] endbfrange"}[variant]
+        prefix="/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /WidgetMap def 1 begincodespacerange <0000> <ffff> endcodespacerange "
+        write("widget-cid-"+variant,[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /NeedAppearances true /DR << /Font << /F 6 0 R >> >> /DA (/F 16 Tf 0 g) >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 96 64] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R] >>",stream(""),
+            "<< /Subtype /Widget /FT /Tx /T (Sample) /V <FEFF00410042D83DDE00> /Rect [6 16 90 48] >>",
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Anchors /Encoding 9 0 R /DescendantFonts [7 0 R] /ToUnicode 10 0 R >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Anchors /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 625 /CIDToGIDMap /Identity /FontDescriptor 8 0 R >>",
+            "<< /Type /FontDescriptor /FontName /Anchors /Flags 4 /FontBBox [0 0 500 750] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 11 0 R >>",
+            stream(prefix+"3 begincidchar <0100> 1 <0101> 2 <0102> 3 endcidchar endcmap end end","/Type /CMap /CMapName /WidgetMap"),
+            stream(prefix+entry+" endcmap end end"),stream(raw,f"/Length1 {len(raw)}")])
+
 def jp2_color_fixtures():
     import struct
     from PIL import ImageCms
@@ -422,6 +441,13 @@ def geometric_annotation_fixtures():
     case=widget.copy()
     case[5]=case[5].replace("/FT /Tx","/FT /Tx /Ff 33554432")
     write("widget-text-rich-plain-value",case)
+    for name,ds,markup in [("spans","text-align:left; font-size:16pt; color:#0000ff",
+                        '<body><p>A<span style="color:#f00;font-size:12pt">B</span>C</p></body>'),
+                        ("decorated","font: bold 16pt Courier; text-align:right",
+                        '<body><p><u>AB</u></p></body>')]:
+        case=widget.copy()
+        case[5]=case[5].replace("/V (ACME)",f"/Ff 33554432 /DS ({ds}) /RV ({markup}) /V (Other)")
+        write("widget-text-style-"+name,case)
     for name in ("stream","string"):
         case=widget.copy()
         markup='<body xmlns="http://www.w3.org/1999/xhtml"><p><span>AC</span>ME</p></body>'
@@ -1082,6 +1108,7 @@ def text_clip_fixtures():
 
 def fixtures():
     truetype_attachment_fixtures()
+    composite_widget_fixtures()
     image_matte_fixtures()
     jp2_color_fixtures()
     type3_fixtures()
@@ -1341,6 +1368,17 @@ def standard_font_reference(pdf, destination):
             field.V="ACME"
             field.Ff=0
             del field["/RV"]
+        if pdf.stem.startswith("widget-text-style-"):
+            page=doc.pages[0]
+            del page["/Annots"]
+            page.Resources=q.Dictionary(Font=q.Dictionary(F=font))
+            border="1 g 6 16 84 32 re f 0 G 1 w 6.5 16.5 83 31 re S "
+            if pdf.stem.endswith("decorated"):
+                font.BaseFont=q.Name("/Courier-Bold")
+                content="0 g BT /F 16 Tf 68.8 26 Td (AB) Tj ET 68.8 23.92 19.2 .96 re f"
+            else:
+                content="0 0 1 rg BT /F 16 Tf 8 26 Td (A) Tj ET 1 0 0 rg BT /F 12 Tf 18.672 26 Td (B) Tj ET 0 0 1 rg BT /F 16 Tf 26.676 26 Td (C) Tj ET"
+            page.Contents=doc.make_stream((border+content).encode())
         name = str(font.BaseFont)[1:]
         if name in ("Symbol", "ZapfDingbats"):
             from symbol_fonts import original
@@ -1425,6 +1463,16 @@ def references(pattern="*.pdf"):
                     image.write(rgb.tobytes())
                     image.ColorSpace=pikepdf.Name.DeviceRGB
                     image.BitsPerComponent=8
+                    doc.save(reference_pdf)
+            if pdf.stem.startswith("widget-cid-"):
+                # The field value is A, B and a surrogate-pair character. Draw
+                # their known two-byte PDF codes with the original embedded font.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    page=doc.pages[0]
+                    del page["/Annots"]
+                    page.Resources=doc.Root.AcroForm.DR
+                    page.Contents=doc.make_stream(b"BT /F 16 Tf 8 26 Td <010001010102> Tj ET")
                     doc.save(reference_pdf)
             if pdf.stem=="layer-usage":
                 # pdftoppm uses the base state without applying /AS View events.

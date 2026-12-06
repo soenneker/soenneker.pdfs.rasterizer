@@ -25,6 +25,8 @@ internal sealed class PdfTextField
     internal string Label(object entry) => Decode(Bytes(entry));
     internal bool IsList => _choice && (_flags & (1 << 17)) == 0;
     private readonly string? _richText;
+    internal List<(int Start,PdfRichStyle Style)> Runs { get; } = [];
+    internal bool Styled => (_flags & (1<<13))==0 && Runs.Any(run=>run.Style!=default);
     internal int Cells { get; }
     internal int Alignment { get; }
     internal Dictionary<string, object> Resources => _form.TryGetValue("/DR", out var resources) ? _document.Dictionary(resources) : new();
@@ -50,7 +52,7 @@ internal sealed class PdfTextField
             throw new NotSupportedException("Unsupported widget field type.");
         if (!Button && !_choice && (_flags & (1 << 25)) != 0 && _fields.TryGetValue("/RV",out var rich))
         {
-            if (_fields.ContainsKey("/DS")) throw new NotSupportedException("Styled rich text field.");
+
             string markup=document.Resolve(rich) is Memory<byte>?Label(rich):new UTF8Encoding(false,true).GetString(readStream(rich));
             _richText=ReadRichText(markup);
         }
@@ -73,6 +75,14 @@ internal sealed class PdfTextField
             DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=1_048_576
         });
         var output=new StringBuilder();
+        var styles=new Stack<PdfRichStyle>();
+        var style=default(PdfRichStyle).Apply(_fields.TryGetValue("/DS",out var css)?Label(css):null);
+        void Mark()
+        {
+            if (Runs.Count>0 && Runs[^1].Style==style) return;
+            if (Runs.Count>0 && Runs[^1].Start==output.Length) Runs.RemoveAt(Runs.Count-1);
+            Runs.Add((output.Length,style));
+        }
         bool paragraph=false,pendingSpace=false;
         try
         {
@@ -82,20 +92,32 @@ internal sealed class PdfTextField
                 if (reader.Depth>32) throw new InvalidDataException("Excessive rich text nesting.");
                 if (reader.NodeType==XmlNodeType.Element)
                 {
-                    if (reader.LocalName is not ("body" or "p" or "span" or "br") ||
+                    if (reader.LocalName is not ("body" or "p" or "span" or "br" or "b" or "i" or "strong" or "em" or "sub" or "sup" or "u") ||
                         reader.NamespaceURI is not ("" or "http://www.w3.org/1999/xhtml") ||
-                        reader.GetAttribute("style")!=null || reader.GetAttribute("align")!=null ||
-                        reader.GetAttribute("dir")!=null)
+                        reader.GetAttribute("dir") is not (null or "ltr"))
                         throw new NotSupportedException("Styled rich text field.");
+                    var parent=style;
+                    style=reader.LocalName switch
+                    {
+                        "b" or "strong"=>style with {Bold=true},"i" or "em"=>style with {Italic=true},
+                        "sub"=>style with {Baseline=-1},"sup"=>style with {Baseline=1},"u"=>style with {Underline=true},_=>style
+                    };
+                    if (reader.GetAttribute("align") is {} alignment) style=style.Apply("text-align:"+alignment);
+                    style=style.Apply(reader.GetAttribute("style"));
+                    if (!reader.IsEmptyElement) styles.Push(parent);
+                    Mark();
                     if (reader.LocalName=="br" || reader.LocalName=="p" && paragraph)
                     {
                         output.Append(Multiline?'\n':' ');
                         pendingSpace=false;
                     }
                     if (reader.LocalName=="p") paragraph=true;
+                    if (reader.IsEmptyElement) style=parent;
                 }
+                else if (reader.NodeType==XmlNodeType.EndElement) style=styles.Pop();
                 else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace)
                 {
+                    Mark();
                     foreach (char c in reader.Value)
                     {
                         if (c is ' ' or '\r' or '\n' or '\t') pendingSpace=true;
