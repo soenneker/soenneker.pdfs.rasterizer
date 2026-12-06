@@ -33,7 +33,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly Stack<List<Vector2>> _glyphContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
     private Dictionary<string, object> _resources = new();
-    private byte[]? _clip;
+    private byte[]? _clip, _textClip;
     private bool? _clipRule;
     private int _formDepth;
     private int _stateFloor;
@@ -283,7 +283,21 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     ClearPath();
                     break;
                 case "BT": Count(0); if (_inText) throw new InvalidDataException("Nested text object."); _inText = true; _textMatrix = _lineMatrix = Matrix3x2.Identity; break;
-                case "ET": Count(0); if (!_inText) throw new InvalidDataException("Unexpected ET."); _inText = false; break;
+                case "ET":
+                    Count(0);
+                    if (!_inText) throw new InvalidDataException("Unexpected ET.");
+                    if (_textClip!=null)
+                    {
+                        if (_clip!=null)
+                        {
+                            Spend(_textClip.Length);
+                            for (int i=0;i<_clip.Length;i++) _textClip[i]&=_clip[i];
+                        }
+                        _clip=_textClip;
+                        _textClip=null;
+                    }
+                    _inText=false;
+                    break;
                 case "Tf": Count(2); _style = _style with { Font = args[0], Size = N(1) }; break;
                 case "TL": Count(1); _style = _style with { Leading = N(0) }; break;
                 case "Ts": Count(1); _style = _style with { Rise = N(0) }; break;
@@ -293,7 +307,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "Tr":
                     Count(1);
                     int mode = int.Parse(args[0], CultureInfo.InvariantCulture);
-                    if (mode is < 0 or > 3) throw new NotSupportedException("Text clipping is unsupported.");
+                    if (mode is < 0 or > 7) throw new InvalidDataException("Invalid text rendering mode.");
                     _style = _style with { Mode = mode };
                     break;
                 case "Tm": Count(6); _textMatrix = _lineMatrix = new(N(0), N(1), N(2), N(3), N(4), N(5)); break;
@@ -805,8 +819,26 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 StrokeOutline(stroked.FontMatrix*matrix);
                 _stroke=savedStroke;
             }
-            if (_style.Mode is 0 or 2) Fill(false);
-            if (_style.Mode is 1 or 2) Stroke();
+            if (_style.Mode>=4)
+            {
+                if (_textClip==null)
+                {
+                    int pixels=checked(_image.Width*_image.Height);
+                    if (pixels>_streamBudget) throw new InvalidDataException("Text clip exceeds render budget.");
+                    Spend(pixels);
+                    _streamBudget-=pixels;
+                    _textClip=new byte[pixels];
+                }
+                Fill(false,_textClip);
+            }
+            int paint=_style.Mode&3;
+            if (paint is 0 or 2) Fill(false);
+            if (paint is 1 or 2)
+            {
+                foreach (var path in _paths)
+                    if (path.Count>1 && path[^1]!=path[0]) path.Add(path[0]);
+                Stroke();
+            }
             else foreach (var path in _paths)
             {
                 if (_glyphContours.Count >= 32 || path.Capacity > 256) continue;
@@ -921,7 +953,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void DrawTextWidget(Dictionary<string, object> widget, Matrix3x2 pageTransform)
     {
-        var field = new PdfTextField(document, widget);
+        var field = new PdfTextField(document, widget, value=>ReadStream(value).Bytes);
         var (lo, hi) = Box(widget["/Rect"]);
         if (lo.X == hi.X || lo.Y == hi.Y) return;
         ClearPath();
@@ -1178,7 +1210,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var subtype = document.Resolve(annotation["/Subtype"]);
         if (subtype is not ("/Square" or "/Circle" or "/Line" or "/Ink" or "/Polygon" or "/PolyLine" or "/Link" or "/Highlight" or "/Underline" or "/StrikeOut" or "/Squiggly"))
             throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
-        PdfDocument.Reject(annotation, "/BE", "/LE", "/LL", "/LLE", "/Cap", "/Measure", "/RD");
+        PdfDocument.Reject(annotation, "/BE", "/LE", "/LL", "/LLE", "/Cap");
         var (lo, hi) = Box(annotation["/Rect"]);
         ClearPath();
         _transform = pageTransform;
@@ -1289,6 +1321,17 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         if (subtype is "/Square" or "/Circle" or "/Link")
         {
+            if (subtype is "/Square" or "/Circle" && annotation.TryGetValue("/RD",out var differences))
+            {
+                var inset=document.ArrayValue(differences);
+                if (inset.Count!=4) throw new InvalidDataException("Invalid annotation rectangle differences.");
+                var lowerInset=new Vector2(document.Number(inset[0]),document.Number(inset[3]));
+                var upperInset=new Vector2(document.Number(inset[2]),document.Number(inset[1]));
+                if (lowerInset.X<0 || lowerInset.Y<0 || upperInset.X<0 || upperInset.Y<0)
+                    throw new InvalidDataException("Negative annotation rectangle differences.");
+                lo+=lowerInset;
+                hi-=upperInset;
+            }
             lo += new Vector2(_stroke.Width / 2);
             hi -= new Vector2(_stroke.Width / 2);
             if (hi.X <= lo.X || hi.Y <= lo.Y) return;

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Xml;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
@@ -23,11 +24,12 @@ internal sealed class PdfTextField
     }
     internal string Label(object entry) => Decode(Bytes(entry));
     internal bool IsList => _choice && (_flags & (1 << 17)) == 0;
+    private readonly string? _richText;
     internal int Cells { get; }
     internal int Alignment { get; }
     internal Dictionary<string, object> Resources => _form.TryGetValue("/DR", out var resources) ? _document.Dictionary(resources) : new();
 
-    internal PdfTextField(PdfDocument document, Dictionary<string, object> widget)
+    internal PdfTextField(PdfDocument document, Dictionary<string, object> widget, Func<object,byte[]> readStream)
     {
         _document = document;
         _form = document.AcroForm == null ? new() : document.Dictionary(document.AcroForm);
@@ -46,8 +48,12 @@ internal sealed class PdfTextField
         Button = Equals(type,"/Btn");
         if (type is not ("/Tx" or "/Ch" or "/Btn"))
             throw new NotSupportedException("Unsupported widget field type.");
-        if (!Button && !_choice && (_flags & (1 << 25)) != 0)
-            throw new NotSupportedException("Rich text widget appearance.");
+        if (!Button && !_choice && (_flags & (1 << 25)) != 0 && _fields.TryGetValue("/RV",out var rich))
+        {
+            if (_fields.ContainsKey("/DS")) throw new NotSupportedException("Styled rich text field.");
+            string markup=document.Resolve(rich) is Memory<byte>?Label(rich):new UTF8Encoding(false,true).GetString(readStream(rich));
+            _richText=ReadRichText(markup);
+        }
         if (!Button && !_choice && (_flags & (1 << 24)) != 0)
         {
             Cells = checked((int)document.Number(_fields["/MaxLen"]));
@@ -58,7 +64,54 @@ internal sealed class PdfTextField
             Alignment = checked((int)document.Number(q));
     }
 
-    private static readonly string[] InheritableKeys = ["/FT", "/V", "/Ff", "/DA", "/Q", "/Opt", "/MaxLen", "/TI", "/I"];
+    private static readonly string[] InheritableKeys = ["/FT", "/V", "/RV", "/DS", "/Ff", "/DA", "/Q", "/Opt", "/MaxLen", "/TI", "/I"];
+
+    private string ReadRichText(string markup)
+    {
+        using var reader=XmlReader.Create(new StringReader(markup),new XmlReaderSettings
+        {
+            DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=1_048_576
+        });
+        var output=new StringBuilder();
+        bool paragraph=false,pendingSpace=false;
+        try
+        {
+            while (reader.Read())
+            {
+                _document.Budget.Value();
+                if (reader.Depth>32) throw new InvalidDataException("Excessive rich text nesting.");
+                if (reader.NodeType==XmlNodeType.Element)
+                {
+                    if (reader.LocalName is not ("body" or "p" or "span" or "br") ||
+                        reader.NamespaceURI is not ("" or "http://www.w3.org/1999/xhtml") ||
+                        reader.GetAttribute("style")!=null || reader.GetAttribute("align")!=null ||
+                        reader.GetAttribute("dir")!=null)
+                        throw new NotSupportedException("Styled rich text field.");
+                    if (reader.LocalName=="br" || reader.LocalName=="p" && paragraph)
+                    {
+                        output.Append(Multiline?'\n':' ');
+                        pendingSpace=false;
+                    }
+                    if (reader.LocalName=="p") paragraph=true;
+                }
+                else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace)
+                {
+                    foreach (char c in reader.Value)
+                    {
+                        if (c is ' ' or '\r' or '\n' or '\t') pendingSpace=true;
+                        else
+                        {
+                            if (pendingSpace && output.Length>0 && output[^1] is not ('\n' or ' ')) output.Append(' ');
+                            pendingSpace=false;
+                            output.Append(c);
+                        }
+                    }
+                }
+            }
+        }
+        catch (XmlException ex) { throw new InvalidDataException("Invalid rich text field markup.",ex); }
+        return output.ToString();
+    }
 
     private string Bytes(object value)
     {
@@ -71,6 +124,7 @@ internal sealed class PdfTextField
     {
         get
         {
+            if (_richText!=null) return (_flags & (1<<13))==0?_richText:new string('*',_richText.Length);
             if (!_fields.TryGetValue("/V", out var value)) return "";
             string raw = Bytes(value);
             if (_choice && _fields.TryGetValue("/Opt", out var choices))

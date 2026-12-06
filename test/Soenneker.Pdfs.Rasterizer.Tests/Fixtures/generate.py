@@ -315,6 +315,17 @@ def geometric_annotation_fixtures():
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
     write("widget-text",widget)
     case=widget.copy()
+    case[5]=case[5].replace("/FT /Tx","/FT /Tx /Ff 33554432")
+    write("widget-text-rich-plain-value",case)
+    for name in ("stream","string"):
+        case=widget.copy()
+        markup='<body xmlns="http://www.w3.org/1999/xhtml"><p><span>AC</span>ME</p></body>'
+        value="8 0 R" if name=="stream" else "("+markup+")"
+        case[5]=case[5].replace("/V (ACME)",f"/Ff 33554432 /RV {value} /V (Other)")
+        if name=="stream": case.append(stream(markup))
+        write("widget-text-rich-"+name,case)
+
+    case=widget.copy()
     case[4]=case[4].replace("[6 16 90 48]","[30 4 62 60]").replace("/BG [","/R 90 /BG [")
     write("widget-text-rotated",case)
     for name,field in [
@@ -352,6 +363,8 @@ def geometric_annotation_fixtures():
         write("widget-text-"+name,case)
 
 
+    single("annotation-inset-square","",extra="/Annots [5 0 R]",objects=[
+        "<< /Type /Annot /Subtype /Square /Rect [8 8 80 48] /RD [4 6 8 10] /IC [0 1 0] /C [1 0 0] /BS << /W 2 >> >>"])
     for name, geometry in [("Square","/IC [0 1 0]"),("Circle","/IC [0 1 0]"),
                            ("Line","/L [20 25 72 25]"),("Polygon","/Vertices [20 20 70 20 70 40 20 40] /IC [0 1 0]"),
                            ("PolyLine","/Vertices [20 20 70 20 70 40]"),("Ink","/InkList [[20 20 70 20] [20 32 70 32]]")]:
@@ -928,10 +941,18 @@ def blend_fixtures():
                extra=f"/Resources << /ExtGState << /G << /BM /{mode} /ca .75 >> >> >>")
 
 
+def text_clip_fixtures():
+    for mode in range(4,8):
+        with pikepdf.open(ROOT/"type1-binary.pdf") as doc:
+            ops=f"q 11 4 81 52 re W n 1 0 0 rg 0 0 1 RG 2 w BT /F 30 Tf {mode} Tr 8 16 Td (A) Tj (AA) Tj ET 0 1 0 rg 0 26 96 38 re f Q 0 0 0 rg 87 2 3 3 re f"
+            doc.pages[0].Contents=doc.make_stream(ops.encode())
+            doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
+
 def fixtures():
     symbol_fixtures()
     print_state_fixture()
     type1_fixtures()
+    text_clip_fixtures()
     cubic_fixture()
     calculator_fixtures()
     simple_cff_fixtures()
@@ -1176,6 +1197,11 @@ def standard_font_reference(pdf, destination):
     with q.open(pdf) as doc:
         font = doc.Root.AcroForm.DR.Font.Helv if pdf.stem.startswith("widget-text") else doc.pages[0].Resources.Font.F
         if pdf.stem=="widget-text-button-check": font=doc.Root.AcroForm.DR.Font.ZaDb
+        if pdf.stem in ("widget-text-rich-stream","widget-text-rich-string"):
+            field=doc.Root.AcroForm.Fields[0]
+            field.V="ACME"
+            field.Ff=0
+            del field["/RV"]
         name = str(font.BaseFont)[1:]
         if name in ("Symbol", "ZapfDingbats"):
             from symbol_fonts import original
@@ -1218,6 +1244,26 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem=="annotation-inset-square":
+                # ISO 32000-1 Table 178 defines RD in left, top, right,
+                # bottom order. Poppler's generated appearance ignores RD.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    annot=doc.pages[0].Annots[0]
+                    annot.Rect=[12,18,72,42]
+                    del annot["/RD"]
+                    doc.save(reference_pdf)
+            if pdf.stem.startswith("type1-textclip-"):
+                # Convert the three known charstrings to page paths, so the
+                # reference does not depend on a renderer's font hinting.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    mode=int(pdf.stem[-1])
+                    paths=" ".join(f"{x+1.2} 16 m {x+9} 37 l {x+16.8} 16 l h" for x in [8,27.5,47])
+                    paint={4:"f",5:"S",6:"B",7:"n"}[mode]
+                    ops=f"q 11 4 81 52 re W n 1 0 0 rg 0 0 1 RG 2 w {paths} {paint} {paths} W n 0 1 0 rg 0 26 96 38 re f Q 0 0 0 rg 87 2 3 3 re f"
+                    doc.pages[0].Contents=doc.make_stream(ops.encode())
+                    doc.save(reference_pdf)
             if pdf.stem.startswith("widget-icon-"):
                 # Paint the specified normal icon directly at the analytically
                 # derived device position. The icon's BBox starts at (2,4).
