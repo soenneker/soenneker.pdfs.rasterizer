@@ -52,6 +52,10 @@ def single(name, ops, *, extra="", inherited="", contents="4 0 R", objects=(), c
 
 def preview_fixtures():
     single("subpixel-table-rules","0 g 8 16.0625 64 .125 re f 12.8125 24 .125 24 re f")
+    single("damaged-index-pointer","0 0 1 rg 12 12 44 20 re f")
+    damaged=ROOT/"damaged-index-pointer.pdf"
+    head,tail=damaged.read_bytes().rsplit(b"startxref",1)
+    damaged.write_bytes(head+b"startxref\n999999999\n%%EOF\n")
     write("preview-page-recovery",[
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 96 64] >>",
@@ -1663,6 +1667,13 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem=="damaged-index-pointer":
+                # Restore the original final index pointer for the independent renderer.
+                raw=pdf.read_bytes()
+                head,tail=raw.rsplit(b"startxref",1)
+                address=head.rindex(b"\nxref\n")+1
+                reference_pdf=Path(temporary)/pdf.name
+                reference_pdf.write_bytes(head+b"startxref\n"+str(address).encode()+b"\n%%EOF\n")
             if pdf.stem=="subpixel-table-rules":
                 for dpi in (72,144):
                     scale=dpi//72

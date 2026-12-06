@@ -74,7 +74,11 @@ internal sealed class PdfFont
                             int last = Code(document.Number(item));
                             if (last < first) throw new InvalidDataException("Reversed vertical metric range.");
                             var metrics = (document.Number(items[i++]), document.Number(items[i++]), document.Number(items[i++]));
-                            for (int cid = first; cid <= last; cid++) _vertical.Add(cid, metrics);
+                            for (int cid = first; cid <= last; cid++)
+                            {
+                                document.Budget.Value();
+                                _vertical.Add(cid, metrics);
+                            }
                         }
                     }
                 }
@@ -96,7 +100,11 @@ internal sealed class PdfFont
                         int end = Code(document.Number(item));
                         float width = document.Number(entries[i++]);
                         if (end < first) throw new InvalidDataException("Invalid CID width range.");
-                        for (int code = first; code <= end; code++) _widths.Add(code, width);
+                        for (int code = first; code <= end; code++)
+                        {
+                            document.Budget.Value();
+                            _widths.Add(code, width);
+                        }
                     }
                 }
             }

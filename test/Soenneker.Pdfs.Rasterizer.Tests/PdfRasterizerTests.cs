@@ -18,6 +18,33 @@ public sealed class PdfRasterizerTests
     [Test, MethodDataSource(nameof(References))]
     public void MatchesPoppler(string reference) => ReferenceRaster.Verify(Fixtures, reference);
 
+    [Test]
+    public void IndexRecoveryDoesNotDiscardAnIncompleteLatestRevision()
+    {
+        var original = File.ReadAllBytes(Path.Combine(Fixtures, "damaged-index-pointer.pdf"));
+        using var upload = new MemoryStream();
+        upload.Write(original);
+        upload.Write("trailer\n<< /Size 5 /Encrypt 7 0 R >>\nstartxref\n0\n%%EOF\n"u8);
+        upload.Position = 0;
+        try { _ = new PdfRasterizer(upload); }
+        catch (InvalidDataException) { return; }
+        throw new Exception("Accepted an earlier revision as the final index.");
+    }
+
+    [Test]
+    public void PreviewKeepsCancellationAndArgumentErrorsDistinctFromPageFailures()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "preview-page-recovery.pdf"));
+        var pdf = new PdfRasterizer(input);
+        bool cancelled = false;
+        try { pdf.RenderPagePreview(1, cancellationToken: new System.Threading.CancellationToken(true)); }
+        catch (OperationCanceledException) { cancelled = true; }
+        if (!cancelled) throw new Exception("Expected preview cancellation.");
+        try { pdf.RenderPagePreview(2); }
+        catch (ArgumentOutOfRangeException) { return; }
+        throw new Exception("Expected an invalid page index.");
+    }
+
     [Test, Arguments("invalid-state"), Arguments("invalid-incremental-cycle"), Arguments("invalid-jpeg-truncated"), Arguments("invalid-q-depth"), Arguments("invalid-content-length"), Arguments("invalid-form-cycle"), Arguments("oversized-page"), Arguments("invalid-image"), Arguments("cyclic-tree")]
     public void RejectsInvalidInput(string name)
     {

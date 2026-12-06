@@ -11,6 +11,7 @@ internal sealed class PdfParseBudget(int values, CancellationToken cancellation)
 
     internal void Value()
     {
+        if ((_remaining & 1023) == 0) cancellation.ThrowIfCancellationRequested();
         if (--_remaining < 0) throw new InvalidDataException("PDF parsed value limit exceeded.");
     }
 

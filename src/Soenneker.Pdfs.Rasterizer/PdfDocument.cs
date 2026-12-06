@@ -62,7 +62,9 @@ internal sealed class PdfDocument
         if (start < 0) throw new InvalidDataException("Missing startxref.");
         var reader = new PdfReader(data, Budget, start);
         reader.Expect("startxref");
-        int offset = reader.Integer();
+        bool hasOffset = int.TryParse(reader.Token(), NumberStyles.None, CultureInfo.InvariantCulture, out int offset);
+        bool repaired = !hasOffset || !LooksLikeIndex(data, offset);
+        if (repaired) offset = FindFinalClassicTable(data, start);
         var revisions = new HashSet<int>();
         var groups = new Dictionary<int, Dictionary<int, int>>();
         object? root = null;
@@ -72,6 +74,12 @@ internal sealed class PdfDocument
                 throw new InvalidDataException("Invalid or cyclic PDF revision chain.");
             reader = new PdfReader(data, Budget, offset);
             var trailer = reader.Token() == "xref" ? ReadClassicTable(reader, groups, revisions) : ReadCrossReferenceStream(offset, groups);
+            if (repaired)
+            {
+                if (reader.Token() != "startxref" || reader.Position != start + 9)
+                    throw new InvalidDataException("Recovered cross-reference table does not end at the final trailer.");
+                repaired = false;
+            }
             Reject(trailer, "/Encrypt");
             root ??= trailer.GetValueOrDefault("/Root");
             if (!trailer.TryGetValue("/Prev", out var previous)) break;
@@ -88,6 +96,33 @@ internal sealed class PdfDocument
         AcroForm = catalog.GetValueOrDefault("/AcroForm");
         Visit(catalog["/Pages"], new(), new(), 0);
         Budget = new(limits.MaxParsedValues, default);
+    }
+
+    private static bool LooksLikeIndex(byte[] data, int offset)
+    {
+        if ((uint)offset >= data.Length) return false;
+        var header = data.AsSpan(offset, Math.Min(data.Length - offset, 256));
+        while (!header.IsEmpty && header[0] is 0 or 9 or 10 or 12 or 13 or 32) header = header[1..];
+        return header.StartsWith("xref"u8) || !header.IsEmpty && header[0] is >= (byte)'0' and <= (byte)'9' ||
+               !header.IsEmpty && header[0] == '%';
+    }
+
+    // Accept an intact final classic index with a damaged pointer. Keep recovery
+    // bounded and require the parsed trailer to end at this revision's startxref.
+    private static int FindFinalClassicTable(byte[] data, int start)
+    {
+        int floor = Math.Max(0, start - 1024 * 1024);
+        var tail = data.AsSpan(floor, start - floor);
+        while (!tail.IsEmpty)
+        {
+            int at = tail.LastIndexOf("xref"u8);
+            if (at < 0) break;
+            int pos = floor + at;
+            if (pos > 0 && data[pos-1] is 10 or 13 && data[pos+4] is 9 or 10 or 13 or 32)
+                return pos;
+            tail = tail[..at];
+        }
+        throw new InvalidDataException("Cannot locate the final PDF cross-reference table.");
     }
 
     private Dictionary<string, object> ReadClassicTable(PdfReader reader, Dictionary<int, Dictionary<int, int>> groups, HashSet<int> revisions)
