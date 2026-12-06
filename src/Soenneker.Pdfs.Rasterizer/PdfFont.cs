@@ -8,7 +8,8 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PdfFont
 {
     internal TrueTypeFont Outlines { get; }
-    internal bool TwoByte { get; }
+    private bool Composite { get; }
+    private readonly PdfCidMap? _map;
     private readonly byte[]? _glyphMap;
     private readonly Dictionary<int, float> _widths = new();
     private readonly float _defaultWidth;
@@ -17,10 +18,18 @@ internal sealed class PdfFont
 
     internal PdfFont(PdfDocument document, Dictionary<string, object> font, Func<object, byte[]> readStream)
     {
-        TwoByte = Equals(font["/Subtype"], "/Type0");
-        if (TwoByte)
+        Composite = Equals(font["/Subtype"], "/Type0");
+        if (Composite)
         {
-            if (!Equals(font["/Encoding"], "/Identity-H")) throw new NotSupportedException("Expected an Identity-H composite font.");
+            object encoding = document.Resolve(font["/Encoding"]);
+            if (encoding is string named && named != "/Identity-H") throw new NotSupportedException($"Unsupported predefined CMap {named}.");
+            if (encoding is not string)
+            {
+                var settings = document.Dictionary(font["/Encoding"]);
+                if (settings.ContainsKey("/UseCMap") || settings.TryGetValue("/WMode", out var mode) && document.Number(mode) != 0)
+                    throw new NotSupportedException("Inherited and vertical CMaps are unsupported.");
+                _map = new PdfCidMap(readStream(font["/Encoding"]), document.Budget);
+            }
             var descendants = document.ArrayValue(font["/DescendantFonts"]);
             if (descendants.Count != 1) throw new InvalidDataException("Invalid composite font descendant count.");
             font = document.Dictionary(descendants[0]);
@@ -68,19 +77,27 @@ internal sealed class PdfFont
         }
         if (!font.TryGetValue("/FontDescriptor", out var descriptor)) throw new NotSupportedException("Missing font descriptor.");
         if (!document.Dictionary(descriptor).TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");
-        bool explicitEncoding = !TwoByte && font.ContainsKey("/Encoding");
-        Outlines = new TrueTypeFont(readStream(file), !TwoByte && !explicitEncoding);
+        bool explicitEncoding = !Composite && font.ContainsKey("/Encoding");
+        Outlines = new TrueTypeFont(readStream(file), !Composite && !explicitEncoding);
         if (explicitEncoding) _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font["/Encoding"]));
     }
 
     private static bool HasFontFile(Dictionary<string, object> descriptor) => descriptor.ContainsKey("/FontFile") || descriptor.ContainsKey("/FontFile2") || descriptor.ContainsKey("/FontFile3");
 
+    internal int ReadCode(string text, ref int index)
+    {
+        if (_map != null) return _map.Read(text, ref index);
+        if (!Composite) return text[index++];
+        if (index + 1 >= text.Length) throw new InvalidDataException("Incomplete Identity-H character code.");
+        return (text[index++] << 8) | text[index++];
+    }
+
     internal float Width(int code) => _widths.TryGetValue(code, out var width) ? width :
-        TwoByte ? _defaultWidth : _standard ? Outlines.Advance(Glyph(code)) : throw new NotSupportedException("Missing simple font width.");
+        Composite ? _defaultWidth : _standard ? Outlines.Advance(Glyph(code)) : throw new NotSupportedException("Missing simple font width.");
 
     internal int Glyph(int code)
     {
-        if (!TwoByte) return _simpleGlyphs?[code] ?? Outlines.GlyphForByte((byte)code);
+        if (!Composite) return _simpleGlyphs?[code] ?? Outlines.GlyphForByte((byte)code);
         return _glyphMap == null ? code : BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * code));
     }
 

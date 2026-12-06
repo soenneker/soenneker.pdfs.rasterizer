@@ -1,0 +1,89 @@
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Threading;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal static class Jbig2Decoder
+{
+    private static int Integer(ReadOnlySpan<byte> data) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(data));
+
+    internal static byte[] Decode(ReadOnlyMemory<byte> stream, int width, int height, long budget, CancellationToken cancellation)
+    {
+        if (width is < 1 or > 250000 || height < 1 || (long)width * height > 128000000)
+            throw new InvalidDataException("Invalid JBIG2 page size.");
+        int stride = (width + 7) / 8;
+        int length = checked(stride * height);
+        if (length > budget) throw new InvalidDataException("JBIG2 bitmap exceeds stream budget.");
+        var page = new byte[length];
+        long remainingPixels = 128000000;
+        bool initialized = false, ended = false;
+        int pageFlags = 0, association = 0;
+        uint previous = 0;
+        for (int pos = 0; pos < stream.Length;)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var header = stream.Span[pos..];
+            uint number = BinaryPrimitives.ReadUInt32BigEndian(header);
+            if (number <= previous) throw new InvalidDataException("Unordered JBIG2 segments.");
+            previous = number;
+            int type = header[4] & 63;
+            if ((header[5] >> 5) != 0) throw new NotSupportedException("Referenced JBIG2 segments are unsupported.");
+            int associationLength = (header[4] & 64) == 0 ? 1 : 4;
+            int pageNumber = associationLength == 1 ? header[6] : Integer(header[6..]);
+            int size = Integer(header[(6 + associationLength)..]);
+            pos = checked(pos + 10 + associationLength);
+            var segment = stream.Slice(pos, size);
+            var bytes = segment.Span;
+            pos += size;
+            if (type == 51 && size == 0 && pos == stream.Length) break;
+            if (pageNumber < 1 || initialized && pageNumber != association || ended)
+                throw new InvalidDataException("Unexpected JBIG2 page association.");
+            if (type == 48)
+            {
+                if (initialized || size != 19 || Integer(bytes) != width || Integer(bytes[4..]) != height)
+                    throw new InvalidDataException("Invalid JBIG2 page information.");
+                initialized = true;
+                association = pageNumber;
+                pageFlags = bytes[16];
+                if ((pageFlags & 4) != 0) Array.Fill(page, byte.MaxValue);
+                continue;
+            }
+            if (!initialized) throw new InvalidDataException("Missing JBIG2 page information.");
+            if (type == 49 && size == 0) { ended = true; continue; }
+            if (type is not (38 or 39) || bytes[17] != 1)
+                throw new NotSupportedException("Expected an immediate MMR generic JBIG2 region.");
+            int w = Integer(bytes), h = Integer(bytes[4..]), x = Integer(bytes[8..]), y = Integer(bytes[12..]);
+            if (w < 1 || h < 1 || (long)x + w > width || (long)y + h > height || (remainingPixels -= (long)w * h) < 0)
+                throw new InvalidDataException("Invalid or oversized JBIG2 region.");
+            int op = (pageFlags & 64) != 0 ? bytes[16] & 7 : (pageFlags >> 3) & 3;
+            var region = new FaxDecoder(segment[18..], cancellation).DecodeMmr(w, h, budget - length);
+            int regionStride = (w + 7) / 8;
+            for (int row = 0; row < h; row++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                for (int col = 0; col < w; col++)
+                {
+                    int index = (y + row) * stride + (x + col) / 8;
+                    int mask = 128 >> ((x + col) & 7);
+                    bool a = (page[index] & mask) != 0, b = (region[row * regionStride + col / 8] & (128 >> (col & 7))) != 0;
+                    bool bit = op switch
+                    {
+                        0 => a | b,
+                        1 => a & b,
+                        2 => a ^ b,
+                        3 => a == b,
+                        4 => b,
+                        _ => throw new InvalidDataException("Invalid JBIG2 combination operator.")
+                    };
+                    page[index] = (byte)(bit ? page[index] | mask : page[index] & ~mask);
+                }
+            }
+        }
+        if (!initialized) throw new InvalidDataException("Missing JBIG2 page.");
+        // In PDF image samples zero represents black. JBIG2 page buffers use one for ink.
+        for (int i = 0; i < page.Length; i++) page[i] = (byte)~page[i];
+        return page;
+    }
+}

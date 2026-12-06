@@ -54,14 +54,17 @@ internal static class ReferenceRaster
             if (Same(expected, i, actual, i)) continue;
             if ((name == "alpha-state" || name.StartsWith("gradient-", StringComparison.Ordinal)) && Math.Abs(actual[i] - expected[i]) <= 1 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 1 &&
                 Math.Abs(actual[i + 2] - expected[i + 2]) <= 1) continue;
+            // Independent blend implementations round source, blend and opacity stages separately.
+            if (name.StartsWith("blend-", StringComparison.Ordinal) && Math.Abs(actual[i] - expected[i]) <= 2 &&
+                Math.Abs(actual[i + 1] - expected[i + 1]) <= 2 && Math.Abs(actual[i + 2] - expected[i + 2]) <= 2) continue;
             // Independent IDCT and YCbCr rounding can differ by a few sample levels.
-            if ((name.StartsWith("jpeg-", StringComparison.Ordinal) || name == "device-cmyk-jpeg") &&
+            if ((name.StartsWith("jpeg-", StringComparison.Ordinal) || name is "device-cmyk-jpeg" or "device-cmyk-ycck-jpeg") &&
                 Math.Abs(actual[i] - expected[i]) <= 3 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 3 &&
                 Math.Abs(actual[i + 2] - expected[i + 2]) <= 3) continue;
             different++;
             if (!Nearby(expected, i, actual, rendered.Width, rendered.Height, radius) ||
                 !Nearby(actual, i, expected, rendered.Width, rendered.Height, radius))
-                throw new Exception($"Pixel at ({i / 3 % rendered.Width},{i / 3 / rendered.Width}) differs beyond the {radius}-pixel edge allowance.");
+                throw new Exception($"Pixel at ({i / 3 % rendered.Width},{i / 3 / rendered.Width}) expected RGB ({expected[i]},{expected[i + 1]},{expected[i + 2]}), got ({actual[i]},{actual[i + 1]},{actual[i + 2]}) beyond the {radius}-pixel edge allowance.");
         }
         if (chrome && (photoSamples == 0 || photoError > 4L * photoSamples)) throw new Exception($"Photograph mean channel error: {photoError / (double)photoSamples}.");
         double fraction = different / (double)(rendered.Width * rendered.Height);

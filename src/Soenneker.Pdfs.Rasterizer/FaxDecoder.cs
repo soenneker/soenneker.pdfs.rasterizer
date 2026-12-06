@@ -21,6 +21,13 @@ internal sealed class FaxDecoder(ReadOnlyMemory<byte> input, CancellationToken c
             throw new InvalidDataException("Invalid fax image dimensions.");
         if (Get("/DamagedRowsBeforeError", 0) != 0) throw new NotSupportedException("Damaged fax row recovery is unsupported.");
         bool blackIsOne = Flag("/BlackIs1"), byteAligned = Flag("/EncodedByteAlign"), requireEol = Flag("/EndOfLine");
+        return DecodeRows(width, rows, k, blackIsOne, byteAligned, requireEol, budget);
+    }
+
+    internal byte[] DecodeMmr(int width, int rows, long budget) => DecodeRows(width, rows, -1, true, false, false, budget);
+
+    private byte[] DecodeRows(int width, int rows, int k, bool blackIsOne, bool byteAligned, bool requireEol, long budget)
+    {
         int stride = (width + 7) / 8, length = checked(stride * rows);
         if (length > budget) throw new InvalidDataException("Fax image exceeds stream budget.");
         var output = new byte[length];

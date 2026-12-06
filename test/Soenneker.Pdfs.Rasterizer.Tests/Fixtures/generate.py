@@ -78,6 +78,12 @@ def customer_upload_fixtures():
     ink.save(jpeg,format="JPEG",quality=95)
     single("device-cmyk-jpeg",paint,extra=resources,objects=[stream(jpeg.getvalue(),hdr+" /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]")])
 
+    # Reinterpret the encoded component planes as Y, Cb, Cr, K using the APP14 marker.
+    # Pillow/libjpeg independently decodes the transformed JPEG for the RGB reference.
+    ycck = bytearray(jpeg.getvalue())
+    ycck[ycck.index(b"Adobe")+11] = 2
+    single("device-cmyk-ycck-jpeg",paint,extra=resources,objects=[stream(ycck,hdr+" /Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0]")])
+
     # A classic table gives a conflicting free entry for the compressed page.
     # The supplemental xref stream in this revision takes precedence.
     objects = ["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
@@ -97,6 +103,31 @@ def customer_upload_fixtures():
         data.extend(f"{address:010} 00000 {'n' if address else 'f'} \n".encode())
     data.extend(f"trailer\n<< /Root 1 0 R /Size 7 /XRefStm {offsets[6]} >>\nstartxref\n{start}\n%%EOF\n".encode())
     (ROOT/"hybrid-xref.pdf").write_bytes(data)
+
+
+def embedded_cmap_fixture():
+    import re
+    with pikepdf.open(ROOT / "mupdf-unicode.pdf") as doc:
+        font = doc.pages[0].Resources.Font.Vera
+        mapping = b"""/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def
+/CMapName /TestMixed def /CMapType 1 def /WMode 0 def
+2 begincodespacerange <00> <7F> <810000> <81FFFF> endcodespacerange
+1 begincidrange <00> <7F> 0 endcidrange
+1 begincidrange <810000> <81FFFF> 0 endcidrange
+endcmap CMapName currentdict /CMap defineresource pop end end"""
+        font.Encoding = doc.make_stream(mapping)
+        font.Encoding.Type = pikepdf.Name.CMap
+        font.Encoding.CMapName = pikepdf.Name.TestMixed
+        font.Encoding.CIDSystemInfo = font.DescendantFonts[0].CIDSystemInfo
+        def replace(match):
+            raw = bytes.fromhex(match[1].decode())
+            chars = [int.from_bytes(raw[i:i+2], "big") for i in range(0,len(raw),2)]
+            encoded = b"".join(bytes([n]) if n < 128 and n != 0x70 else bytes([129])+n.to_bytes(2,"big") for n in chars)
+            return b"<"+encoded.hex().encode()+b">"
+        for content in doc.pages[0].Contents:
+            content.write(re.sub(rb"<([0-9a-fA-F]+)>", replace, content.read_bytes()))
+        doc.save(ROOT/"reportlab-mixed-cmap.pdf", deterministic_id=True)
 
 
 def legacy_truetype_fixture():
@@ -139,7 +170,28 @@ def photographic_fixtures():
                    objects=[stream(samples[:-12],hdr+" /Filter /DCTDecode")])
 
 
+def jbig2_fixture():
+    import struct
+    with pikepdf.open(ROOT/"fax-group4.pdf") as doc:
+        fax = doc.pages[0].Resources.XObject.Im.read_raw_bytes()
+    def segment(number, kind, data):
+        return struct.pack(">IBBBI", number, kind, 0, 1, len(data)) + data
+    page = struct.pack(">IIIIBH", 91,47,0,0,0,0)
+    region = struct.pack(">IIIIBB", 91,47,0,0,0,1)+fax
+    payload = segment(1,48,page)+segment(2,38,region)
+    single("jbig2-mmr", "q 91 0 0 47 2 8 cm /Im Do Q", extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 91 /Height 47 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
+
+
+def blend_fixtures():
+    for mode in ("Multiply","Screen","Overlay","Darken","Lighten","ColorDodge","ColorBurn","HardLight",
+                 "SoftLight","Difference","Exclusion","Hue","Saturation","Color","Luminosity"):
+        single("blend-"+mode.lower(), ".2 .6 .8 rg 0 0 96 64 re f q /G gs .9 .4 .1 rg 8 8 64 40 re f Q 0 0 0 rg 72 0 24 16 re f",
+               extra=f"/Resources << /ExtGState << /G << /BM /{mode} /ca .75 >> >> >>")
+
+
 def fixtures():
+    blend_fixtures()
     bars = "0 0 1 rg 8 8 20 16 re f 1 0 0 rg 28 18 20 30 re f"
     customer_upload_fixtures()
     photographic_fixtures()
@@ -222,7 +274,7 @@ def fixtures():
     single("alpha-fill", "/G gs 0 0 10 10 re f",
            extra="/Resources << /ExtGState << /G << /Type /ExtGState /ca 0.5 >> >> >>")
     single("unsupported-transparency", "/G gs 0 0 10 10 re f",
-           extra="/Resources << /ExtGState << /G << /Type /ExtGState /BM /Hue >> >> >>")
+           extra="/Resources << /ExtGState << /G << /Type /ExtGState /BM /UnknownMode >> >> >>")
     resources = "/Resources << /XObject << /Im 5 0 R >> >>"
     paint = "0 1 0 rg 0 0 96 64 re f 1 0 0 rg q 64 0 0 32 12 12 cm /Im Do Q"
     for depth in (1,2,4,16):
@@ -346,6 +398,8 @@ def fixtures():
         page.insert_text((12,80),"Total: €2,345.60",fontname="Vera",fontfile=str(font),fontsize=14)
         document.save(str(ROOT / "mupdf-unicode.pdf"),deflate=True,no_new_id=True)
 
+    jbig2_fixture()
+    embedded_cmap_fixture()
     legacy_truetype_fixture()
     for source in ('nested-pages','reportlab-invoice','rgb-image'):
         with pikepdf.Pdf.open(ROOT / (source+'.pdf')) as pdf:

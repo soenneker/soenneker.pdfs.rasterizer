@@ -49,6 +49,15 @@ internal static class PdfStreamFilters
                         decoded = output.ToArray();
                     }
                     break;
+                case "/JBIG2Decode":
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                        throw new NotSupportedException("JBIG2 decoding requires a final image filter.");
+                    if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
+                        document.Dictionary(parameters[index]).ContainsKey("/JBIG2Globals"))
+                        throw new NotSupportedException("Shared JBIG2 dictionaries are unsupported.");
+                    decoded = Jbig2Decoder.Decode(data, checked((int)document.Number(header["/Width"])),
+                        checked((int)document.Number(header["/Height"])), remaining, cancellation);
+                    break;
                 case "/CCITTFaxDecode":
                     if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
                         throw new NotSupportedException("Fax decoding requires an image XObject.");

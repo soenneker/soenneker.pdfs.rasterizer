@@ -20,16 +20,16 @@ For smoother text and curves, call `RenderAntialiasedPage(pageIndex: 0, dpi: 144
 
 - Classic, stream-based, and hybrid cross-references, compressed objects, incremental revisions, inherited page boxes, rotation, scaling, and multiple content streams.
 - Filled, solid or dashed stroked paths, cubic Béziers, clipping, form XObjects, and linear and radial gradients using exponential or stitched color functions.
-- Baseline and progressive Huffman JPEG images in grayscale or RGB, including chroma subsampling and restart markers. Bilevel fax images support CCITT Group 3 and Group 4.
+- Baseline and progressive Huffman JPEG images in grayscale or RGB, including chroma subsampling and restart markers. Four-channel JPEG supports Adobe CMYK and YCCK. Bilevel images support CCITT Group 3, Group 4, and embedded JBIG2 pages containing immediate MMR generic regions.
 - Grayscale, RGB, and device CMYK images with 1, 2, 4, 8, or 16 bits per component. Supports decode arrays, color-key masks, stencils, explicit masks, grayscale soft masks, and indexed palettes, grayscale tone curves, and RGB matrix/TRC ICC profiles. Device CMYK uses an unprofiled RGB preview. Inline images support fixed-length raw samples and self-terminating ASCIIHex, ASCII85, and RunLength framing.
 - Flate, LZW, RunLength, ASCII85 and ASCIIHex stream filters. TIFF and PNG predictors support packed, eight-bit and sixteen-bit samples.
-- Embedded TrueType fonts including Identity-H CIDFontType2, simple built-in Macintosh byte maps, and Unicode format 4 maps for supported single-byte encodings. Text can be filled, stroked, or invisible.
+- Embedded TrueType fonts including horizontal embedded CID character maps and Identity-H CIDFontType2, simple built-in Macintosh byte maps, and Unicode format 4 maps for supported single-byte encodings. Text can be filled, stroked, or invisible.
 - Unembedded Helvetica, Times, and Courier families in all twelve standard styles. The package includes unmodified Liberation 2.1.5 font data for deterministic substitution. Their SIL Open Font License is included under `licenses/` in the NuGet package. [Font distribution](https://deb.debian.org/debian/pool/main/f/fonts-liberation2/)
-- Tagged content, normal-blend fill and stroke opacity, normal annotation appearance streams, selected appearance states, and borderless link annotations.
+- Tagged content, all sixteen standard RGB blend modes with fill and stroke opacity, normal annotation appearance streams, selected appearance states, and borderless link annotations.
 
 ### Compatibility limits
 
-The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2, profiled CMYK and YCCK JPEGs, embedded Type 1/CFF outlines, Symbol and Zapf Dingbats substitution, arbitrary CMaps, patterns and mesh shading, transparency groups in forms, non-normal blend modes, and annotations that require synthesized appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
+The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2 arithmetic coding and symbol dictionaries, profiled CMYK, embedded Type 1/CFF outlines, Symbol and Zapf Dingbats substitution, vertical, inherited and predefined non-Identity CMaps, patterns and mesh shading, transparency groups in forms, and annotations that require synthesized appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
 
 ## Resource limits
 

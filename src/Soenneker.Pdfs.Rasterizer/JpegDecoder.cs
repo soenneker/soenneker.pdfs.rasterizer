@@ -270,7 +270,8 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
 
     private byte[] ConvertSamples(int? transform)
     {
-        if (_adobe is > 1 || channels == 4 && (_adobe ?? transform ?? 0) != 0 || transform is < 0 or > 1) throw new NotSupportedException("Unsupported JPEG color transform.");
+        if (_adobe is > 2 || _adobe == 2 && channels != 4 || _adobe == 1 && channels == 4 || transform is < 0 or > 1) throw new NotSupportedException("Unsupported JPEG color transform.");
+        bool convert = _adobe.HasValue ? _adobe != 0 : (transform ?? (channels == 3 ? 1 : 0)) == 1;
         foreach (var c in _components)
         {
             c.Samples = new byte[c.Blocks.Length];
@@ -291,21 +292,19 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
                 byte a = Sample(_components[0], x, y);
                 if (channels == 1) { result[pos++] = a; continue; }
                 byte b = Sample(_components[1], x, y), c = Sample(_components[2], x, y);
-                if (channels == 4)
+                if (convert)
                 {
-                    result[pos++] = a;
-                    result[pos++] = b;
-                    result[pos++] = c;
-                    result[pos++] = Sample(_components[3], x, y);
-                    continue;
+                    byte red = Clamp(a + 1.402 * (c - 128));
+                    byte green = Clamp(a - .344136 * (b - 128) - .714136 * (c - 128));
+                    byte blue = Clamp(a + 1.772 * (b - 128));
+                    a = channels == 4 ? (byte)(255 - red) : red;
+                    b = channels == 4 ? (byte)(255 - green) : green;
+                    c = channels == 4 ? (byte)(255 - blue) : blue;
                 }
-                if ((_adobe ?? transform ?? 1) == 0) { result[pos++] = a; result[pos++] = b; result[pos++] = c; }
-                else
-                {
-                    result[pos++] = Clamp(a + 1.402 * (c - 128));
-                    result[pos++] = Clamp(a - .344136 * (b - 128) - .714136 * (c - 128));
-                    result[pos++] = Clamp(a + 1.772 * (b - 128));
-                }
+                result[pos++] = a;
+                result[pos++] = b;
+                result[pos++] = c;
+                if (channels == 4) result[pos++] = Sample(_components[3], x, y);
             }
         }
         return result;

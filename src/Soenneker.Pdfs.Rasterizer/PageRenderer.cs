@@ -15,12 +15,12 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private int _color;
     private (PdfPaintSpace Fill, PdfPaintSpace Stroke) _components = (new(1), new(1));
     private readonly Dictionary<object, PdfRgbProfile> _profiles = new();
-    private (int Fill, int Stroke) _alpha = (255, 255);
+    private (int Fill, int Stroke, string Blend) _alpha = (255, 255, "/Normal");
     private PdfTextStyle _style = new(null, 0, 0, 0, 0, 1, 0);
     private Matrix3x2 _textMatrix, _lineMatrix;
     private bool _inText;
     private readonly Dictionary<object, PdfFont> _fonts = new();
-    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int) Alpha, (PdfPaintSpace, PdfPaintSpace) Components)> _states = new();
+    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components)> _states = new();
     private int _pathPoints;
     private readonly List<List<Vector2>> _paths = new();
     private Dictionary<string, object> _resources = new();
@@ -431,7 +431,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "/ML": _stroke = _stroke with { MiterLimit = document.Number(value) }; break;
                 case "/LC": _stroke = _stroke with { Cap = checked((int)document.Number(value)) }; break;
                 case "/LJ": _stroke = _stroke with { Join = checked((int)document.Number(value)) }; break;
-                case "/BM" when document.Resolve(value) is "/Normal" or "/Compatible": break;
+                case "/BM": _alpha.Blend = PdfBlendMode.Select(document, value); break;
                 case "/SMask" when Equals(document.Resolve(value), "/None"): break;
                 case "/AIS" when Equals(document.Resolve(value), "false"): break;
                 case "/TK" when Equals(document.Resolve(value), "true"): break;
@@ -444,6 +444,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         int i = (y * _image.Width + x) * 3;
         int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
+        if (_alpha.Blend != "/Normal")
+            color = PdfBlendMode.Apply(_alpha.Blend, _image.Buffer.AsSpan(i, 3), color);
         for (int channel = 0; channel < 3; channel++)
         {
             byte source = (byte)(color >> (16 - channel * 8));
@@ -613,11 +615,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             font = new PdfFont(document, document.Dictionary(fontObject), value => ReadStream(value).Bytes);
             _fonts.Add(fontObject, font);
         }
-        if (font.TwoByte && (text.Length & 1) != 0) throw new InvalidDataException("Incomplete Identity-H character code.");
-        for (int i = 0; i < text.Length; i++)
+        for (int i = 0; i < text.Length;)
         {
             Spend(50);
-            int code = font.TwoByte ? (text[i] << 8) | text[++i] : text[i];
+            int start = i;
+            int code = font.ReadCode(text, ref i);
             float scale = _style.Size / font.Outlines.UnitsPerEm;
             var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale, scale) * Matrix3x2.CreateTranslation(0, _style.Rise) * _textMatrix * _transform;
             Vector2 Map(Vector2 p) => Vector2.Transform(p, matrix);
@@ -630,7 +632,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (_style.Mode is 1 or 2) Stroke();
             ClearPath();
             float advance = font.Width(code) / 1000 * _style.Size + _style.CharacterSpacing;
-            if (!font.TwoByte && code == 32) advance += _style.WordSpacing;
+            if (i == start + 1 && text[start] == 32) advance += _style.WordSpacing;
             _textMatrix = Matrix3x2.CreateTranslation(advance * _style.HorizontalScale, 0) * _textMatrix;
         }
     }
@@ -674,7 +676,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         ClearPath();
         _clip = null;
         _color = 0;
-        _alpha = (255, 255);
+        _alpha = (255, 255, "/Normal");
         _components = (new(1), new(1));
         _style = new(null, 0, 0, 0, 0, 1, 0);
         _stroke = new(0, 1, 0, 0, 10);
