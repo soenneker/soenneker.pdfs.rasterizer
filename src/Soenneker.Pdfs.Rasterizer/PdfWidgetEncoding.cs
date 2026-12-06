@@ -104,8 +104,16 @@ internal sealed class PdfWidgetEncoding
                     raw=Encoding.BigEndianUnicode.GetBytes(word);
                 else if (_cmap.Contains("-UTF8-",StringComparison.Ordinal)) raw=Encoding.UTF8.GetBytes(word);
                 else if (_cmap.Contains("-UTF32-",StringComparison.Ordinal)) raw=new UTF32Encoding(true,false).GetBytes(word);
+                else if (_cmap is "/Identity-H" or "/Identity-V")
+                {
+                    int cid = _font.IdentityCidForUnicode(rune.Value);
+                    if (cid < 0) throw new NotSupportedException("Character missing from embedded widget font.");
+                    raw = [(byte)(cid >> 8), (byte)cid];
+                }
                 else throw new NotSupportedException("Composite widget character has no Unicode mapping.");
                 bytes=Encoding.Latin1.GetString(raw);
+                _codewords[word]=bytes;
+                _longest=Math.Max(_longest,len);
             }
             if (!_tokens.TryGetValue(word!,out char id))
             {

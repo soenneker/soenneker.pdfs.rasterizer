@@ -309,6 +309,16 @@ def composite_widget_fixtures():
             stream(prefix+"3 begincidchar <0100> 1 <0101> 2 <0102> 3 endcidchar endcmap end end","/Type /CMap /CMapName /WidgetMap"),
             stream(prefix+entry+" endcmap end end"),stream(raw,f"/Length1 {len(raw)}")])
 
+    for mapped in (False,True):
+        with pikepdf.open(ROOT/"widget-cid-bfchar.pdf") as doc:
+            font=doc.Root.AcroForm.DR.Font.F
+            del font["/ToUnicode"]
+            font.Encoding=pikepdf.Name("/Identity-H")
+            if mapped:
+                font.DescendantFonts[0].CIDToGIDMap=doc.make_stream(bytes.fromhex("0000 0000 0000 0000 0003"))
+            doc.Root.AcroForm.Fields[0].V=pikepdf.String("AA")
+            doc.save(ROOT/("widget-cid-font-"+("mapped" if mapped else "identity")+".pdf"),deterministic_id=True)
+
 def calibrated_fixtures():
     cs={"calgray":"[/CalGray << /WhitePoint [.95047 1 1.08883] /Gamma 2 >>]",
         "calrgb":"[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]",
@@ -1618,7 +1628,8 @@ def references(pattern="*.pdf"):
                     page=doc.pages[0]
                     del page["/Annots"]
                     page.Resources=doc.Root.AcroForm.DR
-                    page.Contents=doc.make_stream(b"BT /F 16 Tf 8 26 Td <010001010102> Tj ET")
+                    codes={"widget-cid-font-identity":"00030003","widget-cid-font-mapped":"00040004"}.get(pdf.stem,"010001010102")
+                    page.Contents=doc.make_stream(f"BT /F 16 Tf 8 26 Td <{codes}> Tj ET".encode())
                     doc.save(reference_pdf)
             if pdf.stem.startswith("layer-context-"):
                 reference_pdf=Path(temporary)/pdf.name

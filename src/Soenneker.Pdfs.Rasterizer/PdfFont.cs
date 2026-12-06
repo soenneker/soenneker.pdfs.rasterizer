@@ -23,6 +23,7 @@ internal sealed class PdfFont
     private bool Composite { get; }
     private readonly PdfCidMap? _map;
     private readonly byte[]? _glyphMap;
+    private Dictionary<int, int>? _cidsByGlyph;
     private readonly Dictionary<int, float> _widths = new();
     private readonly float _defaultWidth;
     private readonly int[]? _simpleGlyphs;
@@ -146,6 +147,26 @@ internal sealed class PdfFont
     }
 
     private static bool HasFontFile(Dictionary<string, object> descriptor) => descriptor.ContainsKey("/FontFile") || descriptor.ContainsKey("/FontFile2") || descriptor.ContainsKey("/FontFile3");
+
+    internal int IdentityCidForUnicode(int scalar)
+    {
+        if (!Composite || _map != null || Outlines == null) return -1;
+        int glyph = Outlines.MapUnicode([scalar])[0];
+        if (glyph == 0 || glyph > ushort.MaxValue) return -1;
+        if (_glyphMap == null) return glyph;
+        if (_cidsByGlyph == null)
+        {
+            if ((_glyphMap.Length & 1) != 0 || _glyphMap.Length > 2 * 65536)
+                throw new InvalidDataException("Invalid CIDToGIDMap length.");
+            _cidsByGlyph = [];
+            for (int cid = 0; cid < _glyphMap.Length / 2; cid++)
+            {
+                int id = BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * cid));
+                if (id != 0) _cidsByGlyph.TryAdd(id, cid);
+            }
+        }
+        return _cidsByGlyph.GetValueOrDefault(glyph, -1);
+    }
 
     internal int ReadCode(string text, ref int index)
     {
