@@ -206,6 +206,16 @@ def geometric_annotation_fixtures():
             f"<< /Type /Annot /Subtype /{name} /Rect [8 8 80 48] /C [1 0 0] /BS << /W 2 /S /S >> {geometry} >>"])
 
 
+def triangle_mesh_fixtures():
+    for kind in (4,5):
+        vertices=[(8,8,30,90,150),(80,8,30,90,150),(8,56,30,90,150),(80,56,30,90,150)]
+        vertices = [(x,y,30+2*x,50+2*y,150) for x,y,*_ in vertices]
+        payload=b"".join((bytes([int(i==3)]) if kind==4 else b"")+bytes(v) for i,v in enumerate(vertices))
+        hdr=f"/ShadingType {kind} /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 255 0 255 0 1 0 1 0 1]"
+        single("mesh-"+str(kind),"/M sh",extra="/Resources << /Shading << /M 5 0 R >> >>",objects=[
+            stream(payload,hdr+(" /BitsPerFlag 8" if kind==4 else " /VerticesPerRow 2"))])
+
+
 def blend_fixtures():
     for mode in ("Multiply","Screen","Overlay","Darken","Lighten","ColorDodge","ColorBurn","HardLight",
                  "SoftLight","Difference","Exclusion","Hue","Saturation","Color","Luminosity"):
@@ -215,6 +225,7 @@ def blend_fixtures():
 
 def fixtures():
     symbol_fixtures()
+    triangle_mesh_fixtures()
     geometric_annotation_fixtures()
     isolated_group_fixture()
     blend_fixtures()

@@ -57,8 +57,8 @@ internal static class ReferenceRaster
             // Independent blend implementations round source, blend and opacity stages separately.
             if (name.StartsWith("blend-", StringComparison.Ordinal) && Math.Abs(actual[i] - expected[i]) <= 2 &&
                 Math.Abs(actual[i + 1] - expected[i + 1]) <= 2 && Math.Abs(actual[i + 2] - expected[i + 2]) <= 2) continue;
-            // Independent IDCT and YCbCr rounding can differ by a few sample levels.
-            if ((name.StartsWith("jpeg-", StringComparison.Ordinal) || name is "device-cmyk-jpeg" or "device-cmyk-ycck-jpeg") &&
+            // Independent IDCT rounding and mesh scanline interpolation can differ by a few sample levels.
+            if ((name.StartsWith("mesh-", StringComparison.Ordinal) || name.StartsWith("jpeg-", StringComparison.Ordinal) || name is "device-cmyk-jpeg" or "device-cmyk-ycck-jpeg") &&
                 Math.Abs(actual[i] - expected[i]) <= 3 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 3 &&
                 Math.Abs(actual[i + 2] - expected[i + 2]) <= 3) continue;
             different++;
