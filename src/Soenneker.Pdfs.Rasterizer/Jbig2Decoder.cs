@@ -24,6 +24,7 @@ internal static class Jbig2Decoder
         var patterns = new Dictionary<uint,Jbig2Patterns>();
         var intermediates = new Dictionary<uint,(byte[] Pixels,int Width,int Height,int X,int Y,int Op)>();
         var huffmanTables = new Dictionary<uint,Jbig2HuffmanTable>();
+        var savedContexts=new Dictionary<uint,Jbig2Contexts>();
         var dictionaries = new Dictionary<uint,Jbig2Symbol[]>();
         long dictionaryBytes = 0;
         if (!globals.IsEmpty) Parse(globals,true);
@@ -54,6 +55,7 @@ internal static class Jbig2Decoder
                 else if (refs is 5 or 6) throw new InvalidDataException("Invalid JBIG2 reference count.");
                 int refSize = number <= 256 ? 1 : number <= 65536 ? 2 : 4;
                 uint reference = 0;
+                Jbig2Contexts? previousContexts=null;
                 List<Jbig2Symbol>? symbols = type is 0 or 4 or 6 or 7 ? [] : null;
                 var tables = new Queue<Jbig2HuffmanTable>();
                 for (int i=0; i<refs; i++,offset+=refSize)
@@ -66,6 +68,7 @@ internal static class Jbig2Decoder
                     if (!dictionaries.TryGetValue(reference,out var imported)) throw new NotSupportedException("Expected JBIG2 symbol dictionary reference.");
                     if (symbols.Count + imported.Length > 65536 || (symbols.Count+imported.Length)*8L > budget-length-dictionaryBytes)
                         throw new InvalidDataException("Too many imported JBIG2 symbols.");
+                    savedContexts.TryGetValue(reference,out previousContexts);
                     symbols.AddRange(imported);
                 }
                 if (symbols == null && refs > 1) throw new InvalidDataException("Unexpected JBIG2 references.");
@@ -90,7 +93,12 @@ internal static class Jbig2Decoder
                 {
                     if ((global ? pageNumber != 0 : initialized && pageNumber != 0 && pageNumber != association) || ended)
                         throw new InvalidDataException("Invalid JBIG2 dictionary association.");
-                    var exported = Jbig2SymbolDictionary.Decode(segment,symbols!,tables,ref remainingPixels,budget-length-dictionaryBytes,out long retained,cancellation);
+                    var exported = Jbig2SymbolDictionary.Decode(segment,symbols!,tables,ref remainingPixels,budget-length-dictionaryBytes,previousContexts,out var saved,out long retained,cancellation);
+                    if (saved!=null)
+                    {
+                        savedContexts.Add(number,saved);
+                        retained+=128L+saved.Generic.Length+saved.Refinement.Length;
+                    }
                     dictionaryBytes += retained;
                     if (dictionaryBytes > budget - length) throw new InvalidDataException("JBIG2 dictionaries exceed budget.");
                     dictionaries.Add(number,exported);

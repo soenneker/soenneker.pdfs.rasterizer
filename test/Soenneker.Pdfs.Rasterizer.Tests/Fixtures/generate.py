@@ -583,6 +583,15 @@ def jbig2_symbol_fixture():
     single("jbig2-arithmetic-symbols","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(local,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(globals)])
 
+    # A retained empty dictionary seeds the arithmetic contexts used by the
+    # first non-empty dictionary. Two later references use its exported symbols.
+    empty=bytes.fromhex("0a0002ff0000000000000000ffac")
+    inherited=bytes.fromhex("0900")+dictionary[2:]
+    shared=segment(0,0,0,[],empty)+segment(1,0,0,[0],inherited)
+    raw=segment(2,48,1,[],info)+segment(3,0,1,[],dictionary)+segment(4,7,1,[1,3],text)
+    single("jbig2-retained-context","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(shared)])
+
     # Annex H page 1 combines a global dictionary, a local collective bitmap,
     # and a text region using Huffman-coded symbol identifiers.
     common=bytes.fromhex("00010000000100000001e9cbf40026af04bff0782fe00040")
@@ -600,6 +609,24 @@ def jbig2_symbol_fixture():
     local=segment(2,48,1,[],info)+segment(3,0,1,[],second)+segment(4,7,1,[1,3],region)
     single("jbig2-custom-huffman","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(local,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(globals)])
+
+    # Aggregate the imported bitmap twice in one 16-by-8 symbol. The region
+    # places that new symbol once, using a one-bit symbol-ID code.
+    aggregated=struct.pack(">HII",0x1003,1,1)+bytes.fromhex("e9e14400023f8420")
+    placed=struct.pack(">IIIIBHHI",16,8,4,4,0,0x11,0,1)+bytes.fromhex("0100000000000000000000000000000000000004")
+    shared=segment(0,0,0,[],bytes.fromhex("00010000000100000001e9cbf40026af04bff0782fe00040"))
+    raw=segment(1,48,1,[],info)+segment(2,0,1,[0],aggregated)+segment(3,7,1,[2],placed)
+    single("jbig2-aggregate-huffman","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(shared)])
+
+    # Complete refinement/aggregation example on page three of ITU-T T.88 Annex H.
+    raw=b"".join([
+        segment(15,48,3,[],bytes.fromhex("00000025000000080000000000000000010000")),
+        segment(16,0,0,[],bytes.fromhex("080002ff00000001000000014fe78d681b142f3fffac")),
+        segment(17,0,3,[16],bytes.fromhex("080202ffffffffff00000003000000024fe9d7d590c3b526a7fb6d14983fffac")),
+        segment(18,7,3,[17],bytes.fromhex("00000025000000080000000000000000008c1200000004a95c8bf4c37d966a28e5768fffac"))])
+    single("jbig2-aggregate","q 74 0 0 16 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 37 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
 
 def jpx_coding_styles():
     import os

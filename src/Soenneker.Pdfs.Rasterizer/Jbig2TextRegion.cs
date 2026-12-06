@@ -14,65 +14,79 @@ internal static class Jbig2TextRegion
     {
         int flags = BinaryPrimitives.ReadUInt16BigEndian(segment.Span[17..]);
         bool huffman=(flags&1)!=0;
-        if ((flags & 0x8002) != 0) throw new NotSupportedException("Unsupported JBIG2 text coding flags.");
-        int instances = BinaryPrimitives.ReadInt32BigEndian(segment.Span[(huffman?21:19)..]);
-        if ((uint)instances > 1000000 || instances != 0 && symbols.Count == 0) throw new InvalidDataException("Invalid JBIG2 instance count.");
-        int strip = 1 << ((flags >> 2) & 3), corner = (flags >> 4) & 3, op = (flags >> 7) & 3;
-        int ds = (short)(flags << 1) >> 11;
-        bool transposed = (flags & 64) != 0, right = (corner & 2) != 0, bottom = (corner & 1) == 0;
-        int idBits = symbols.Count < 2 ? 0 : BitOperations.Log2((uint)symbols.Count - 1) + 1;
-        int stride = (width + 7) / 8, size = checked(stride * height);
-        if ((long)size + (1<<idBits) + 2048 + 8L*symbols.Count > budget) throw new InvalidDataException("JBIG2 text exceeds budget.");
-        var result = new byte[size];
-        if ((flags & 512) != 0) Array.Fill(result,byte.MaxValue);
-        Func<int> deltaT, first, withinStrip, symbolId;
-        Func<int?> deltaS;
+        bool refine=(flags&2)!=0;
+        int template=flags>>15;
+        int offset=huffman?21:19;
+        var adaptive=refine && template==0 ? segment.Slice(offset,4) : default;
+        offset+=adaptive.Length;
+        int instances=BinaryPrimitives.ReadInt32BigEndian(segment.Span[offset..]);
+        int idBits=symbols.Count<2?0:BitOperations.Log2((uint)symbols.Count-1)+1;
+        if ((long)(1<<idBits)+symbols.Count*64L+(refine?16384:4096)>budget) throw new InvalidDataException("JBIG2 text contexts exceed budget.");
+        Jbig2TextCodes codes;
         if (huffman)
         {
             int selectors=BinaryPrimitives.ReadUInt16BigEndian(segment.Span[19..]);
             int fs=selectors&3, dsTable=(selectors>>2)&3, dt=(selectors>>4)&3;
             if (fs==2) throw new InvalidDataException("Invalid JBIG2 strip table.");
-            var reader=new Jbig2BitReader(segment[25..]);
+            var reader=new Jbig2BitReader(segment[(offset+4)..]);
             var labels=SymbolCodes(reader,symbols.Count);
             var tables=Jbig2StandardTables.All;
             var firstTable=fs==3?Jbig2HuffmanTable.Take(customTables):tables[5+fs];
             var nextTable=dsTable==3?Jbig2HuffmanTable.Take(customTables):tables[7+dsTable];
             var stripTable=dt==3?Jbig2HuffmanTable.Take(customTables):tables[10+dt];
-            deltaT=()=>stripTable.Required(reader);
-            first=()=>firstTable.Required(reader);
-            deltaS=()=>nextTable.Read(reader);
-            withinStrip=()=>(int)reader.Read((flags>>2)&3);
-            symbolId=()=>labels.Required(reader);
-        }
-        else
-        {
-            var decoder=new MqDecoder(segment[23..]);
-            deltaT=new Jbig2Integer(decoder).Required;
-            first=new Jbig2Integer(decoder).Required;
-            deltaS=new Jbig2Integer(decoder).Read;
-            withinStrip=new Jbig2Integer(decoder).Required;
-            var ids=new byte[1<<idBits];
-            symbolId=()=>
+            codes=new() { DeltaT=()=>stripTable.Required(reader), FirstS=()=>firstTable.Required(reader),
+                DeltaS=()=>nextTable.Read(reader),Within=()=>(int)reader.Read((flags>>2)&3),SymbolId=()=>labels.Required(reader) };
+            if (refine)
             {
-                int id=1;
-                for (int i=0;i<idBits;i++) id=2*id+decoder.Bit(ref ids[id]);
-                return id-ids.Length;
-            };
+                Func<int> Parameter(int shift)
+                {
+                    int select=(selectors>>shift)&3;
+                    if (select==2) throw new InvalidDataException("Invalid refinement Huffman selector.");
+                    var table=select==3?Jbig2HuffmanTable.Take(customTables):tables[13+select];
+                    return ()=>table.Required(reader);
+                }
+                codes.Refine=()=>(int)reader.Read(1);
+                codes.Dw=Parameter(6);codes.Dh=Parameter(8);codes.Dx=Parameter(10);codes.Dy=Parameter(12);
+                var sizeTable=(selectors&16384)==0?tables[0]:Jbig2HuffmanTable.Take(customTables);
+                codes.BitmapDecoder=()=>new MqDecoder(reader.Bytes(sizeTable.Required(reader)));
+            }
         }
-        int stripT = checked(-deltaT()*strip), firstS=0, decoded=0;
+        else codes=Jbig2TextCodes.Arithmetic(new MqDecoder(segment[(offset+4)..]),idBits);
+        if (refine) codes.Configure(template,adaptive.Span);
+        return Compose(codes,symbols,width,height,flags,instances,budget,ref work,cancellation);
+    }
+
+    internal static byte[] Compose(Jbig2TextCodes codes,List<Jbig2Symbol> symbols,int width,int height,int flags,
+        int instances,long budget,ref long work,CancellationToken cancellation)
+    {
+        if ((uint)instances>1000000 || instances!=0 && symbols.Count==0) throw new InvalidDataException("Invalid JBIG2 instance count.");
+        int strip=1<<((flags>>2)&3),corner=(flags>>4)&3,op=(flags>>7)&3,ds=(short)(flags<<1)>>11;
+        bool transposed=(flags&64)!=0,right=(corner&2)!=0,bottom=(corner&1)==0;
+        int stride=(width+7)/8,size=checked(stride*height);
+        if ((long)size+codes.States.Length+8192>budget) throw new InvalidDataException("JBIG2 text exceeds budget.");
+        var result=new byte[size];
+        if ((flags&512)!=0) Array.Fill(result,byte.MaxValue);
+        int stripT = checked(-codes.DeltaT()*strip), firstS=0, decoded=0;
         while (decoded < instances)
         {
-            stripT = checked(stripT + deltaT()*strip);
-            int s = firstS = checked(firstS + first());
+            stripT = checked(stripT + codes.DeltaT()*strip);
+            int s = firstS = checked(firstS + codes.FirstS());
             while (true)
             {
                 cancellation.ThrowIfCancellationRequested();
-                int t = strip==1 ? 0 : withinStrip();
+                int t = strip==1 ? 0 : codes.Within();
                 if ((uint)t >= strip || ++decoded>instances) throw new InvalidDataException("Invalid JBIG2 strip.");
                 t = checked(stripT+t);
-                int id=symbolId();
+                int id=codes.SymbolId();
                 if ((uint)id >= symbols.Count) throw new InvalidDataException("Invalid JBIG2 symbol identifier.");
                 var glyph=symbols[id];
+                if ((flags&2)!=0 && codes.Refine()!=0)
+                {
+                    int dw=codes.Dw(),dh=codes.Dh(),dx=codes.Dx(),dy=codes.Dy();
+                    int w=checked(glyph.Width+dw),h=checked(glyph.Height+dh);
+                    if (w<1 || h<1 || (work-=(long)w*h)<0) throw new InvalidDataException("Invalid refined symbol.");
+                    glyph=codes.Refined(glyph,w,h,checked((dw>>1)+dx),checked((dh>>1)+dy),budget-size,cancellation);
+                }
                 int advance=(transposed ? glyph.Height : glyph.Width)-1;
                 bool before=transposed ? bottom : right;
                 if (before) s=checked(s+advance);
@@ -93,7 +107,7 @@ internal static class Jbig2TextRegion
                     }
                 }
                 if (!before) s=checked(s+advance);
-                if (deltaS() is not int delta) break;
+                if (codes.DeltaS() is not int delta) break;
                 s=checked(s+delta+ds);
             }
         }
