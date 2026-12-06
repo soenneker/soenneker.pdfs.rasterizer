@@ -19,6 +19,9 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
     private static int U16(ReadOnlySpan<byte> data) => BinaryPrimitives.ReadUInt16BigEndian(data);
     private static int U32(ReadOnlySpan<byte> data) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(data));
     internal int Channels => _channels;
+    internal int Precision { get; private set; }
+    internal int SampleBits => Precision switch {1 or 2 or 4 => Precision, <=8 => 8, _ => 16};
+    private int SampleBytes => Precision <= 8 ? 1 : 2;
 
     internal byte[] Decode(ReadOnlyMemory<byte> source)
     {
@@ -68,12 +71,12 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     int ex=(int)Math.Min((long)imageX+width,(long)tx+tw),ey=(int)Math.Min((long)imageY+height,(long)ty+th);
                     tx=Math.Max(tx,imageX);ty=Math.Max(ty,imageY);
                     var pixels=parts.Decoder.DecodeTile(parts.Packets,tx,ty,ex,ey);
-                    if (tiles.Length == 1) return pixels;
-                    int rowBytes=checked((ex-tx)*_channels);
+                    if (tiles.Length == 1) return PackSamples(pixels);
+                    int rowBytes=checked((ex-tx)*_channels*SampleBytes);
                     for(int y=ty;y<ey;y++)
-                        pixels.AsSpan((y-ty)*rowBytes,rowBytes).CopyTo(result.AsSpan(((y-imageY)*width+tx-imageX)*_channels,rowBytes));
+                        pixels.AsSpan((y-ty)*rowBytes,rowBytes).CopyTo(result.AsSpan(((y-imageY)*width+tx-imageX)*_channels*SampleBytes,rowBytes));
                 }
-                return result;
+                return PackSamples(result);
             }
             if(marker==0xff93)
             {
@@ -100,10 +103,17 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if(count>65535) throw new InvalidDataException("Too many JPEG 2000 tiles.");
                     tiles=new JpxTileParts[count];
                     _channels = U16(body[34..]);
-                    if (_channels is not (1 or 3)) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
+                    if (_channels is not (1 or 3 or 4)) throw new NotSupportedException("Unsupported JPEG 2000 channel count.");
                     if ((long)width * height * _channels * 32 > budget) throw new InvalidDataException("JPEG 2000 working set exceeds budget.");
-                    for (int i = 0; i < _channels; i++) if (!body.Slice(36 + 3 * i, 3).SequenceEqual(new byte[] { 7, 1, 1 })) throw new NotSupportedException("Expected unsigned full-resolution eight-bit components.");
-                    result=count == 1 ? [] : new byte[checked(width*height*_channels)];siz = true; break;
+                    Precision = (body[36] & 127) + 1;
+                    if (Precision > 16) throw new NotSupportedException("JPEG 2000 component precision above 16 bits.");
+                    for (int i = 0; i < _channels; i++)
+                    {
+                        var component = body.Slice(36 + 3 * i, 3);
+                        if (component[0] != body[36] || component[1] != 1 || component[2] != 1)
+                            throw new NotSupportedException("Mixed or subsampled JPEG 2000 components.");
+                    }
+                    result=count == 1 ? [] : new byte[checked(width*height*_channels*SampleBytes)];siz = true; break;
                 case 0xff52:
                     if (current?.Packets.Count > 0) throw new InvalidDataException("Late JPEG 2000 coding style.");
                     (current?.Decoder ?? this).Coding(body);
@@ -276,7 +286,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     if (b.Passes == 0) continue;
                     int bandIndex = r == 0 ? 0 : 3 * (r - 1) + b.Band;
                     int gain = b.Band == 0 ? 0 : b.Band == 3 ? 2 : 1;
-                    double step = _reversible ? 1 : Math.ScaleB(1 + _mantissas[bandIndex] / 2048d, 8 + gain - _exponents[bandIndex]);
+                    double step = _reversible ? 1 : Math.ScaleB(1 + _mantissas[bandIndex] / 2048d, Precision + gain - _exponents[bandIndex]);
                     var decoded = new JpxCodeBlock(b.W, b.H, b.Band, cancellation).Decode(b.Data(), b.Plane, b.Passes, step, _reversible);
                     if (r == 0) { for (int y = 0; y < b.H; y++) Array.Copy(decoded, y * b.W, samples, (y + b.Y) * w + b.X, b.W); continue; }
                     for (int y = 0; y < b.H; y++) for (int x = 0; x < b.W; x++) samples[(2 * (y + b.Y) + ((b.Band >> 1)^py)) * w + 2 * (x + b.X) + ((b.Band & 1)^px)] = decoded[y * b.W + x];
@@ -291,26 +301,47 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         }
         if (packets.Position != parts[part].Length || parts.Skip(part+1).Any(bytes => !bytes.IsEmpty))
             throw new InvalidDataException("Unexpected remaining JPEG 2000 packet data.");
-        var output = new byte[checked(w * h * _channels)];
+        var output = new byte[checked(w * h * _channels * SampleBytes)];
+        int center = 1 << (Precision - 1), max = 2*center - 1, outMax = (1 << SampleBits) - 1;
+        void Store(int index, double sample)
+        {
+            int level = (int)Math.Clamp(Math.Floor(sample + center + .5), 0, max);
+            if (outMax != max) level = (int)(((long)level * outMax + max / 2) / max);
+            if (Precision <= 8) output[index] = (byte)level;
+            else BinaryPrimitives.WriteUInt16BigEndian(output.AsSpan(index*2), (ushort)level);
+        }
         for (int i = 0; i < w * h; i++)
         {
             if ((i & 4095) == 0) cancellation.ThrowIfCancellationRequested();
             if (_transform != 0 && !_reversible)
             {
                 double l = planes[0][i], cb = planes[1][i], cr = planes[2][i];
-                output[3 * i] = Level(l + 1.402 * cr); output[3 * i + 1] = Level(l - .344136 * cb - .714136 * cr); output[3 * i + 2] = Level(l + 1.772 * cb);
+                Store(3 * i, l + 1.402 * cr); Store(3 * i + 1, l - .344136 * cb - .714136 * cr); Store(3 * i + 2, l + 1.772 * cb);
             }
             else if (_transform != 0)
             {
                 double g = planes[0][i] - Math.Floor((planes[1][i] + planes[2][i]) / 4);
-                output[3 * i] = Level(g + planes[2][i]); output[3 * i + 1] = Level(g); output[3 * i + 2] = Level(g + planes[1][i]);
+                Store(3 * i, g + planes[2][i]); Store(3 * i + 1, g); Store(3 * i + 2, g + planes[1][i]);
             }
-            else for (int c = 0; c < _channels; c++) output[i * _channels + c] = Level(planes[c][i]);
+            else for (int c = 0; c < _channels; c++) Store(i * _channels + c, planes[c][i]);
         }
         return output;
     }
 
-    private static byte Level(double sample) => (byte)Math.Clamp(Math.Floor(sample + 128.5), 0, 255);
+    private byte[] PackSamples(byte[] samples)
+    {
+        if (SampleBits >= 8) return samples;
+        int rowSamples = checked(width * _channels), bits = SampleBits;
+        int stride = checked((rowSamples * bits + 7) / 8);
+        var packed = new byte[checked(stride * height)];
+        for (int y=0; y<height; y++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            for (int x=0; x<rowSamples; x++)
+                packed[y*stride+x*bits/8] |= (byte)(samples[y*rowSamples+x] << (8-bits-(x*bits&7)));
+        }
+        return packed;
+    }
 
     private void Inverse(double[] data, int start, int stride, int n,int parity)
     {

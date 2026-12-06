@@ -476,6 +476,34 @@ def jpeg2000_fixtures():
         single("jpx-"+name,f"q {w} 0 0 {h} 4 4 cm /Im Do Q",extra=f"/MediaBox [0 0 {w+8} {h+8}] /Resources << /XObject << /Im 5 0 R >> >>",
                objects=[stream(data.getvalue(),f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /Filter /JPXDecode")])
 
+    for mode in ("I;16","CMYK"):
+        source=Image.new(mode,(35,27))
+        for y in range(source.height):
+            for x in range(source.width):
+                source.putpixel((x,y),((x*3419+y*7753)&65535) if mode=="I;16" else (x*7%256,y*9%256,x*y%256,(x+y)*4%256))
+        data=io.BytesIO()
+        source.save(data,format="JPEG2000",no_jp2=mode=="CMYK",tile_size=(17,13) if mode=="CMYK" else None,num_resolutions=2)
+        if mode=="I;16": assert list(Image.open(io.BytesIO(data.getvalue())).getdata())==list(source.getdata())
+        hdr="/ColorSpace /DeviceCMYK /BitsPerComponent 8" if mode=="CMYK" else "/ColorSpace /DeviceGray /BitsPerComponent 16"
+        single("jpx-"+("gray16" if mode=="I;16" else "cmyk"),"q 70 0 0 54 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(data.getvalue(),"/Type /XObject /Subtype /Image /Width 35 /Height 27 /Filter /JPXDecode "+hdr)])
+
+    for precision in (1,2,4):
+        # Losslessly encode the signed deviations around zero, then describe the
+        # actual precision in both JP2 and SIZ. QCD is unchanged.
+        w,h=29,17
+        source=Image.new("L",(w,h))
+        maximum=(1<<precision)-1
+        values=[(3*x+5*y+x*y)&maximum for y in range(h) for x in range(w)]
+        source.putdata([128-(1<<(precision-1))+v for v in values])
+        blob=io.BytesIO()
+        source.save(blob,format="JPEG2000",num_resolutions=2,tile_size=(15,11))
+        encoded=bytearray(blob.getvalue())
+        encoded[encoded.index(b"ihdr")+14]=precision-1
+        encoded[encoded.index(bytes.fromhex("ff51"))+40]=precision-1
+        single("jpx-packed-"+str(precision),"q 58 0 0 34 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(bytes(encoded),f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /Filter /JPXDecode")])
+
     # Split OpenJPEG's packets into interleaved tile parts using its PLT packet lengths.
     # Each packet gets a sequential SOP marker and each tile repeats the default COD.
     import struct
@@ -876,6 +904,40 @@ def references(pattern="*.pdf"):
                     assert (pix.width,pix.height,pix.n)==(32,22,1)
                     image.write(pix.samples)
                     image.BitsPerComponent=8
+                    doc.save(reference_pdf)
+            if pdf.stem.startswith("jpx-packed-"):
+                # OpenJPEG expands sub-byte samples by left shift. Compare its
+                # recovered codes, then render the same codes with DeviceGray scaling.
+                precision=int(pdf.stem[-1])
+                codes=[(3*x+5*y+x*y)&((1<<precision)-1) for y in range(17) for x in range(29)]
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    decoded=Image.open(io.BytesIO(image.read_raw_bytes()))
+                    recovered=[v>>(8-precision) for v in decoded.convert("L").getdata()]
+                    assert recovered==codes
+                    image.write(bytes(round(255*v/((1<<precision)-1)) for v in codes))
+                    image.BitsPerComponent=8
+                    image.ColorSpace=pikepdf.Name.DeviceGray
+                    doc.save(reference_pdf)
+            if pdf.stem in ("jpx-gray16","jpx-cmyk"):
+                # Render a lossless RGB twin from the original analytic samples. This pins
+                # 16-to-8-bit rounding and the unprofiled CMYK preview convention.
+                reference_pdf = Path(temporary)/pdf.name
+                rgb=Image.new("RGB",(35,27))
+                for y in range(27):
+                    for x in range(35):
+                        if pdf.stem=="jpx-gray16":
+                            v=round(((x*3419+y*7753)&65535)/257)
+                            rgb.putpixel((x,y),(v,v,v))
+                        else:
+                            ink=(x*7%256,y*9%256,x*y%256,(x+y)*4%256)
+                            rgb.putpixel((x,y),tuple(round((255-v)*(255-ink[3])/255) for v in ink[:3]))
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    image.write(rgb.tobytes())
+                    image.BitsPerComponent=8
+                    image.ColorSpace=pikepdf.Name.DeviceRGB
                     doc.save(reference_pdf)
             if pdf.stem == "gradient-pattern-state":
                 # Render the equivalent explicit clip and shading. Poppler skips the

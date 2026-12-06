@@ -75,10 +75,14 @@ internal static class PdfStreamFilters
                         throw new NotSupportedException("JPX decoding requires a final image filter.");
                     var jpx = new JpxDecoder(checked((int)document.Number(header["/Width"])), checked((int)document.Number(header["/Height"])), remaining, cancellation);
                     decoded = jpx.Decode(data);
-                    header.TryAdd("/ColorSpace", jpx.Channels == 1 ? "/DeviceGray" : "/DeviceRGB");
-                    header.TryAdd("/BitsPerComponent", "8");
-                    if (PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"])) != jpx.Channels || document.Number(header["/BitsPerComponent"]) != 8)
+                    if (!header.ContainsKey("/ColorSpace"))
+                        header.Add("/ColorSpace",jpx.Channels switch {1 => "/DeviceGray", 3 => "/DeviceRGB", _ => throw new NotSupportedException("Four-channel JPEG 2000 requires a PDF color space.")});
+                    if (jpx.Precision != jpx.SampleBits && header.TryGetValue("/Mask", out var keyMask) && document.Resolve(keyMask) is List<object>)
+                        throw new NotSupportedException("Color-key mask with scaled JPEG 2000 samples.");
+                    if (PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"])) != jpx.Channels ||
+                        header.TryGetValue("/BitsPerComponent", out var declared) && document.Number(declared) != jpx.Precision)
                         throw new InvalidDataException("PDF image and JPEG 2000 sample metadata differ.");
+                    header["/BitsPerComponent"] = jpx.SampleBits.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     break;
                 case "/DCTDecode":
                     if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
