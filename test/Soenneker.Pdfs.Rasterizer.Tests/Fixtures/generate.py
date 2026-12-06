@@ -438,6 +438,7 @@ def fixtures():
     jbig2_fixture()
     embedded_cmap_fixture()
     legacy_truetype_fixture()
+    standard_font_reference(ROOT/"standard-symbol.pdf",ROOT/"reportlab-embedded-cff.pdf")
     for source in ('nested-pages','reportlab-invoice','rgb-image'):
         with pikepdf.Pdf.open(ROOT / (source+'.pdf')) as pdf:
             pdf.save(ROOT / (source+'-objstm.pdf'), object_stream_mode=pikepdf.ObjectStreamMode.generate, deterministic_id=True)

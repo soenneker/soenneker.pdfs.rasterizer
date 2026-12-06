@@ -39,7 +39,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <EmbeddedResource Include="Fonts\*.ttf;Fonts\*Encodings.txt" LogicalName="%(Filename)%(Extension)" />
+        <EmbeddedResource Include="Fonts\*.ttf;Fonts\*Encodings.txt;Fonts\CffStrings.txt" LogicalName="%(Filename)%(Extension)" />
         <None Update="Fonts\LICENSE-Liberation.txt" Pack="true" PackagePath="licenses/LICENSE-Liberation.txt" />
         <None Update="Fonts\LICENSE-SymbolFonts.txt" Pack="true" PackagePath="licenses/LICENSE-SymbolFonts.txt" />
         <None Include="..\..\README.md" Pack="true" PackagePath="\" />

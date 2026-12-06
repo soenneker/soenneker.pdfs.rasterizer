@@ -638,14 +638,21 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             Spend(50);
             int start = i;
             int code = font.ReadCode(text, ref i);
-            float scale = _style.Size / font.Outlines.UnitsPerEm;
+            float scale = _style.Size / font.UnitsPerEm;
             var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale, scale) * Matrix3x2.CreateTranslation(0, _style.Rise) * _textMatrix * _transform;
             Vector2 Map(Vector2 p) => Vector2.Transform(p, matrix);
-            if (_style.Mode != 3) font.Outlines.Draw(font.Glyph(code), p => { Spend(1); AddSubpath([Map(p)]); }, p => { Spend(1); LineTo(Map(p)); }, (control, end) =>
+            if (_style.Mode != 3)
             {
-                var a = Current[^1]; var b = Map(control); var d = Map(end);
-                Curve(a, Vector2.Lerp(a, b, 2f / 3), Vector2.Lerp(d, b, 2f / 3), d, 0);
-            });
+                void Move(Vector2 p) { Spend(1); AddSubpath([Map(p)]); }
+                void Line(Vector2 p) { Spend(1); LineTo(Map(p)); }
+                if (font.Cff is { } cff)
+                    cff.Draw(font.Glyph(code), Move, Line, (b, c, d) => Curve(Current[^1], Map(b), Map(c), Map(d), 0));
+                else font.TrueType.Draw(font.Glyph(code), Move, Line, (control, end) =>
+                {
+                    var a = Current[^1]; var b = Map(control); var d = Map(end);
+                    Curve(a, Vector2.Lerp(a, b, 2f / 3), Vector2.Lerp(d, b, 2f / 3), d, 0);
+                });
+            }
             if (_style.Mode is 0 or 2) Fill(false);
             if (_style.Mode is 1 or 2) Stroke();
             ClearPath();

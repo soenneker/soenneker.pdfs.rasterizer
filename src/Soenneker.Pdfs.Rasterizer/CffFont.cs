@@ -1,0 +1,184 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Text;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal sealed class CffFont
+{
+    private static readonly string[] StandardNames = ReadNames();
+    private readonly ReadOnlyMemory<byte>[] _glyphs, _global, _local = [];
+    private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
+    internal int[] Encoding { get; } = new int[256];
+    private readonly Matrix3x2 _matrix;
+    private readonly PdfParseBudget _budget;
+
+    private static string[] ReadNames()
+    {
+        using var reader = new StreamReader(typeof(CffFont).Assembly.GetManifestResourceStream("CffStrings.txt")!);
+        return reader.ReadToEnd().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    internal CffFont(byte[] bytes, PdfParseBudget budget)
+    {
+        _budget = budget;
+        ReadOnlyMemory<byte> data = bytes;
+        if (bytes.AsSpan().StartsWith("OTTO"u8))
+        {
+            int n = BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(4));
+            int p = 12;
+            for (int i = 0; i < n; i++, p += 16)
+            {
+                if (!bytes.AsSpan(p, 4).SequenceEqual("CFF "u8)) continue;
+                data = bytes.AsMemory(BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(p + 8)), BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(p + 12)));
+                break;
+            }
+        }
+        if (data.Span[0] != 1) throw new NotSupportedException("Expected a CFF1 font.");
+        int pos = data.Span[2];
+        _ = Index(data, ref pos);
+        var tops = Index(data, ref pos);
+        if (tops.Length != 1) throw new NotSupportedException("Expected a single CFF font.");
+        var dict = Dictionary(tops[0].Span);
+        if (dict.ContainsKey(1230)) throw new NotSupportedException("CID-keyed CFF outlines are unsupported.");
+        var matrix = dict.GetValueOrDefault(1207) ?? [.001, 0, 0, .001, 0, 0];
+        if (matrix.Length != 6) throw new InvalidDataException("Invalid CFF font matrix.");
+        _matrix = new((float)matrix[0] * 1000, (float)matrix[1] * 1000, (float)matrix[2] * 1000, (float)matrix[3] * 1000, (float)matrix[4] * 1000, (float)matrix[5] * 1000);
+        var strings = Index(data, ref pos);
+        _global = Index(data, ref pos);
+        pos = checked((int)Operand(dict[17]));
+        _glyphs = Index(data, ref pos);
+        if (_glyphs.Length == 0) throw new InvalidDataException("Missing CFF glyphs.");
+        if (dict.TryGetValue(18, out var priv))
+        {
+            int start = checked((int)priv[1]);
+            var localDict = Dictionary(data.Span.Slice(start, checked((int)priv[0])));
+            if (localDict.TryGetValue(19, out var subrs))
+            {
+                pos = checked(start + (int)Operand(subrs));
+                _local = Index(data, ref pos);
+            }
+        }
+        string Name(int sid)
+        {
+            if (sid < StandardNames.Length) return StandardNames[sid];
+            var text = strings[sid - StandardNames.Length];
+            if (text.Length > 127) throw new InvalidDataException("Oversized CFF glyph name.");
+            return System.Text.Encoding.ASCII.GetString(text.Span);
+        }
+        _ids[".notdef"] = 0;
+        pos = checked((int)(dict.GetValueOrDefault(15)?[0] ?? 0));
+        if (pos is 1 or 2) throw new NotSupportedException("CFF expert charsets are unsupported.");
+        int format = pos == 0 ? -1 : data.Span[pos++];
+        for (int g = 1; g < _glyphs.Length;)
+        {
+            budget.Value();
+            int sid = format == -1 ? g : U16(data, ref pos);
+            int count = format switch { -1 or 0 => 1, 1 => 1 + data.Span[pos++], 2 => 1 + U16(data, ref pos), _ => throw new InvalidDataException("Invalid CFF charset.") };
+            if (count > _glyphs.Length - g) throw new InvalidDataException("Invalid CFF charset range.");
+            for (int j = 0; j < count; j++) _ids.Add(Name(sid + j), g++);
+        }
+        pos = checked((int)(dict.GetValueOrDefault(16)?[0] ?? 0));
+        if (pos == 0) { Array.Copy(MapNames(PdfFontEncoding.StandardGlyphNames), Encoding, 256); return; }
+        if (pos == 1) throw new NotSupportedException("CFF expert encoding is unsupported.");
+        int kind = data.Span[pos++], records = data.Span[pos++], glyph = 1;
+        for (int i = 0; i < records; i++)
+        {
+            int first = data.Span[pos++];
+            int count = (kind & 127) switch { 0 => 1, 1 => 1 + data.Span[pos++], _ => throw new InvalidDataException("Invalid CFF encoding.") };
+            for (int j = 0; j < count; j++) { if (glyph >= _glyphs.Length) throw new InvalidDataException("CFF encoding exceeds charset."); Encoding[first + j] = glyph++; }
+        }
+        if ((kind & 128) != 0)
+        {
+            int count = data.Span[pos++];
+            for (int j = 0; j < count; j++) { int code = data.Span[pos++]; Encoding[code] = _ids[Name(U16(data, ref pos))]; }
+        }
+    }
+
+    internal int[] MapNames(string[] names) => names.Select(n => _ids.GetValueOrDefault(n)).ToArray();
+    internal int Glyph(string name) => _ids.GetValueOrDefault(name);
+    internal void Draw(int glyph, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve) =>
+        new Type2Glyph(_global, _local, _budget, p => move(Vector2.Transform(p, _matrix)), p => line(Vector2.Transform(p, _matrix)),
+            (a, b, c) => curve(Vector2.Transform(a, _matrix), Vector2.Transform(b, _matrix), Vector2.Transform(c, _matrix))).Draw(_glyphs[glyph]);
+
+    private static double Operand(double[] values) => values.Length == 1 ? values[0] : throw new InvalidDataException("Invalid CFF DICT operand count.");
+
+    private static int U16(ReadOnlyMemory<byte> data, ref int pos)
+    {
+        int result = BinaryPrimitives.ReadUInt16BigEndian(data.Span[pos..]); pos += 2; return result;
+    }
+
+    private static ReadOnlyMemory<byte>[] Index(ReadOnlyMemory<byte> data, ref int pos)
+    {
+        int count = U16(data, ref pos);
+        if (count == 0) return [];
+        int size = data.Span[pos++];
+        if (size is < 1 or > 4) throw new InvalidDataException("Invalid CFF offset size.");
+        int start = checked(pos + size * (count + 1)), previous = 1;
+        var result = new ReadOnlyMemory<byte>[count];
+        for (int i = 0; i <= count; i++)
+        {
+            int offset = 0;
+            for (int j = 0; j < size; j++) offset = checked(offset * 256 + data.Span[pos++]);
+            if (offset < previous || i == 0 && offset != 1) throw new InvalidDataException("Invalid CFF index.");
+            if (i > 0) result[i - 1] = data.Slice(checked(start + previous - 1), offset - previous);
+            previous = offset;
+        }
+        pos = checked(start + previous - 1);
+        return result;
+    }
+
+    private static Dictionary<int, double[]> Dictionary(ReadOnlySpan<byte> data)
+    {
+        var values = new List<double>();
+        var dict = new Dictionary<int, double[]>();
+        for (int i = 0; i < data.Length;)
+        {
+            int op = data[i++];
+            if (op <= 21)
+            {
+                if (op == 12) op = 1200 + data[i++];
+                dict.Add(op, values.ToArray()); values.Clear(); continue;
+            }
+            if (values.Count >= 48) throw new InvalidDataException("CFF DICT stack overflow.");
+            if (op == 30)
+            {
+                var text = new StringBuilder();
+                bool end = false;
+                while (!end)
+                {
+                    int pair = data[i++];
+                    for (int shift = 4; shift >= 0; shift -= 4)
+                    {
+                        int n = (pair >> shift) & 15;
+                        if (n == 15) { end = true; break; }
+                        text.Append(n switch { 10 => ".", 11 => "E", 12 => "E-", 14 => "-", 13 => throw new InvalidDataException("Invalid CFF real."), _ => n.ToString(CultureInfo.InvariantCulture) });
+                    }
+                    if (text.Length > 64) throw new InvalidDataException("Oversized CFF real.");
+                }
+                values.Add(double.Parse(text.ToString(), CultureInfo.InvariantCulture));
+            }
+            else if (op == 29) { values.Add(BinaryPrimitives.ReadInt32BigEndian(data[i..])); i += 4; }
+            else values.Add(Number(op, data, ref i));
+        }
+        return dict;
+    }
+
+    internal static float Number(int op, ReadOnlySpan<byte> data, ref int pos)
+    {
+        if (op == 28) { int v = BinaryPrimitives.ReadInt16BigEndian(data[pos..]); pos += 2; return v; }
+        if (op == 255) { int v = BinaryPrimitives.ReadInt32BigEndian(data[pos..]); pos += 4; return v / 65536f; }
+        return op switch
+        {
+            >= 32 and <= 246 => op - 139,
+            >= 247 and <= 250 => (op - 247) * 256 + data[pos++] + 108,
+            >= 251 and <= 254 => -(op - 251) * 256 - data[pos++] - 108,
+            _ => throw new InvalidDataException("Invalid CFF number.")
+        };
+    }
+}

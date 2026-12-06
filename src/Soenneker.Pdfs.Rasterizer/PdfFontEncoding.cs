@@ -8,6 +8,8 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal static class PdfFontEncoding
 {
     private static readonly int[][] Encodings = [new int[256], new int[256], new int[256], new int[256], new int[256]];
+    private static readonly string[][] GlyphNames = [new string[256], new string[256], new string[256], new string[256], new string[256]];
+    internal static string[] StandardGlyphNames => GlyphNames[0];
     private static readonly Dictionary<string, int> Names = new(StringComparer.Ordinal);
 
     static PdfFontEncoding()
@@ -22,9 +24,36 @@ internal static class PdfFontEncoding
             {
                 int scalar = int.Parse(cells[2 * i + 1], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 Encodings[i][code] = scalar;
+                GlyphNames[i][code] = cells[i * 2];
                 if (scalar != 0) Names.TryAdd("/" + cells[i * 2], scalar);
             }
         }
+    }
+
+    internal static int[] CffMap(CffFont font, PdfDocument doc, object? entry)
+    {
+        object? encoding = entry == null ? null : doc.Resolve(entry);
+        var dictionary = encoding as Dictionary<string, object>;
+        var name = dictionary == null ? encoding : dictionary.GetValueOrDefault("/BaseEncoding");
+        var result = name switch
+        {
+            null => (int[])font.Encoding.Clone(),
+            "/StandardEncoding" => font.MapNames(GlyphNames[0]),
+            "/WinAnsiEncoding" => font.MapNames(GlyphNames[1]),
+            "/MacRomanEncoding" => font.MapNames(GlyphNames[2]),
+            _ => throw new NotSupportedException("Unsupported CFF base encoding.")
+        };
+        if (dictionary != null && dictionary.TryGetValue("/Differences", out var differences))
+        {
+            int index = -1;
+            foreach (var item in doc.ArrayValue(differences))
+            {
+                string value = (string)doc.Resolve(item);
+                if (value.StartsWith('/')) result[index++] = font.Glyph(value[1..]);
+                else index = int.Parse(value, CultureInfo.InvariantCulture);
+            }
+        }
+        return result;
     }
 
     internal static int[] Map(PdfDocument doc, object? entry, string fallback = "/StandardEncoding")
