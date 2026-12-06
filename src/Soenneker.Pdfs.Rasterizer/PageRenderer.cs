@@ -325,7 +325,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     }
                     _inText=false;
                     break;
-                case "Tf": Count(2); _style = _style with { Font = args[0], Size = N(1) }; break;
+                case "Tf": Count(2); _style = _style with { Font = document.Dictionary(_resources["/Font"])[args[0]], Size = N(1) }; break;
                 case "TL": Count(1); _style = _style with { Leading = N(0) }; break;
                 case "Ts": Count(1); _style = _style with { Rise = N(0) }; break;
                 case "Tc": Count(1); _style = _style with { CharacterSpacing = N(0) }; break;
@@ -588,6 +588,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     var dash = document.ArrayValue(value);
                     if (dash.Count != 2) throw new InvalidDataException("Invalid graphics state dash.");
                     SetDash(document.ArrayValue(dash[0]), document.Number(dash[1]));
+                    break;
+                case "/Font":
+                    var selection = document.ArrayValue(value);
+                    if (selection.Count != 2) throw new InvalidDataException("Invalid graphics state font selection.");
+                    _style = _style with { Font = document.Dictionary(selection[0]), Size = document.Number(selection[1]) };
                     break;
                 case "/FL": SetFlatness(document.Number(value)); break;
                 case "/LW": _stroke = _stroke with { Width = document.Number(value) }; break;
@@ -881,8 +886,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private PdfFont CurrentFont()
     {
-        if (!_inText || _style.Font is not string name) throw new InvalidDataException("Missing PDF text state.");
-        var fontObject = document.Dictionary(_resources["/Font"])[name];
+        if (!_inText || _style.Font == null) throw new InvalidDataException("Missing PDF text state.");
+        var fontObject = _style.Font is string name ? document.Dictionary(_resources["/Font"])[name] : _style.Font;
         if (!_fonts.TryGetValue(fontObject, out var font))
         {
             font = new PdfFont(document, document.Dictionary(fontObject), value => ReadStream(value).Bytes);

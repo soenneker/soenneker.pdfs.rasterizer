@@ -344,6 +344,14 @@ def supplied_font_fixtures():
             del descriptor["/FontFile3"]
             doc.save(ROOT/("supplied-font-"+name+".pdf"),deterministic_id=True)
 
+def graphics_state_font_fixture():
+    with pikepdf.open(ROOT/"truetype-points.pdf") as doc:
+        page=doc.pages[0]
+        page.Resources.ExtGState=pikepdf.Dictionary(G=pikepdf.Dictionary(Font=pikepdf.Array([page.Resources.Font.F,16])))
+        del page.Resources["/Font"]
+        page.Contents=doc.make_stream(b"/G gs BT 12 16 Td (A) Tj ET")
+        doc.save(ROOT/"graphics-state-font.pdf",deterministic_id=True)
+
 def calibrated_fixtures():
     cs={"calgray":"[/CalGray << /WhitePoint [.95047 1 1.08883] /Gamma 2 >>]",
         "calrgb":"[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]",
@@ -1283,6 +1291,7 @@ def fixtures():
     composite_widget_fixtures()
     opentype_quadratic_fixtures()
     supplied_font_fixtures()
+    graphics_state_font_fixture()
     image_matte_fixtures()
     jp2_color_fixtures()
     type3_fixtures()
