@@ -52,6 +52,14 @@ def single(name, ops, *, extra="", inherited="", contents="4 0 R", objects=(), c
 
 def preview_fixtures():
     single("subpixel-table-rules","0 g 8 16.0625 64 .125 re f 12.8125 24 .125 24 re f")
+    for name in ("classic","stream"):
+        prefixed=ROOT/("prefixed-index-"+name+".pdf")
+        if name=="classic":
+            single(prefixed.stem,".75 0 0 rg 8 16 32 24 re f")
+        else:
+            with pikepdf.open(io.BytesIO((ROOT/"prefixed-index-classic.pdf").read_bytes().split(b"\r\n",1)[1])) as doc:
+                doc.save(prefixed,object_stream_mode=pikepdf.ObjectStreamMode.generate,deterministic_id=True)
+        prefixed.write_bytes(b"# Print job preamble\r\n"+prefixed.read_bytes())
     single("damaged-index-pointer","0 0 1 rg 12 12 44 20 re f")
     damaged=ROOT/"damaged-index-pointer.pdf"
     head,tail=damaged.read_bytes().rsplit(b"startxref",1)
@@ -1667,6 +1675,9 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem.startswith("prefixed-index-"):
+                reference_pdf=Path(temporary)/pdf.name
+                reference_pdf.write_bytes(pdf.read_bytes().split(b"\r\n",1)[1])
             if pdf.stem=="damaged-index-pointer":
                 # Restore the original final index pointer for the independent renderer.
                 raw=pdf.read_bytes()

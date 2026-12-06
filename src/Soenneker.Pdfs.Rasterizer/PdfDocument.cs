@@ -9,6 +9,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PdfDocument
 {
     private readonly byte[] _data;
+    private readonly int _offsetBase;
     private readonly HashSet<int> _indexed = new();
     private int _xrefEntries;
     private long _xrefBudget = 64 * 1024 * 1024;
@@ -57,13 +58,18 @@ internal sealed class PdfDocument
         Budget = new(limits.MaxParsedValues, cancellation);
         _xrefBudget = Math.Min(_xrefBudget, limits.MaxDecodedBytes);
         cancellation.ThrowIfCancellationRequested();
-        if (!data.AsSpan().StartsWith("%PDF-"u8)) throw new InvalidDataException("Expected a PDF header.");
+        int header = data.AsSpan(0, Math.Min(1024, data.Length)).IndexOf("%PDF-"u8);
+        if (header < 0) throw new InvalidDataException("Expected a PDF header.");
         int start = data.AsSpan().LastIndexOf("startxref"u8);
         if (start < 0) throw new InvalidDataException("Missing startxref.");
         var reader = new PdfReader(data, Budget, start);
         reader.Expect("startxref");
         bool hasOffset = int.TryParse(reader.Token(), NumberStyles.None, CultureInfo.InvariantCulture, out int offset);
-        bool repaired = !hasOffset || !LooksLikeIndex(data, offset);
+        if (header > 0 && (!hasOffset || LooksLikeIndex(data, (long)header + offset) || !LooksLikeIndex(data, offset)))
+            _offsetBase = header;
+        long address = (long)_offsetBase + offset;
+        bool repaired = !hasOffset || !LooksLikeIndex(data, address);
+        if (!repaired) offset = (int)address;
         if (repaired) offset = FindFinalClassicTable(data, start);
         var revisions = new HashSet<int>();
         var groups = new Dictionary<int, Dictionary<int, int>>();
@@ -83,7 +89,7 @@ internal sealed class PdfDocument
             Reject(trailer, "/Encrypt");
             root ??= trailer.GetValueOrDefault("/Root");
             if (!trailer.TryGetValue("/Prev", out var previous)) break;
-            offset = Integer(previous);
+            offset = checked(_offsetBase + Integer(previous));
         }
         LoadCompressedObjects(groups);
         var catalog = Dictionary(root ?? throw new InvalidDataException("PDF has no catalog."));
@@ -98,13 +104,24 @@ internal sealed class PdfDocument
         Budget = new(limits.MaxParsedValues, default);
     }
 
-    private static bool LooksLikeIndex(byte[] data, int offset)
+    private static bool LooksLikeIndex(byte[] data, long offset)
     {
-        if ((uint)offset >= data.Length) return false;
-        var header = data.AsSpan(offset, Math.Min(data.Length - offset, 256));
+        if (offset < 0 || offset >= data.Length) return false;
+        var header = data.AsSpan((int)offset, Math.Min(data.Length - (int)offset, 256));
         while (!header.IsEmpty && header[0] is 0 or 9 or 10 or 12 or 13 or 32) header = header[1..];
-        return header.StartsWith("xref"u8) || !header.IsEmpty && header[0] is >= (byte)'0' and <= (byte)'9' ||
-               !header.IsEmpty && header[0] == '%';
+        if (header.StartsWith("xref"u8) || !header.IsEmpty && header[0] == '%') return true;
+        // A stream index begins with an indirect object declaration. Ordinary
+        // numeric content at a wrong offset must not be mistaken for that header.
+        for (int field = 0; field < 2; field++)
+        {
+            int digits = 0;
+            while (digits < header.Length && header[digits] is >= (byte)'0' and <= (byte)'9') digits++;
+            if (digits == 0 || digits == header.Length || header[digits] is not (0 or 9 or 10 or 12 or 13 or 32 or 37)) return false;
+            header = header[digits..];
+            while (!header.IsEmpty && header[0] is 0 or 9 or 10 or 12 or 13 or 32) header = header[1..];
+            if (!header.IsEmpty && header[0] == '%') return true;
+        }
+        return header.StartsWith("obj"u8);
     }
 
     // Accept an intact final classic index with a damaged pointer. Keep recovery
@@ -139,6 +156,7 @@ internal sealed class PdfDocument
                 int address = reader.Integer();
                 int generation = reader.Integer();
                 string kind = reader.Token();
+                if (kind == "n") address = checked(address + _offsetBase);
                 int number = checked(first + i);
                 if (number < 0 || kind != "f" && (kind != "n" || (uint)address >= _data.Length))
                     throw new InvalidDataException("Invalid xref entry.");
@@ -149,7 +167,7 @@ internal sealed class PdfDocument
         Reject(trailer, "/Encrypt");
         if (trailer.TryGetValue("/XRefStm", out var stream))
         {
-            int offset = Integer(stream);
+            int offset = checked(_offsetBase + Integer(stream));
             if ((uint)offset >= _data.Length || !revisions.Add(offset)) throw new InvalidDataException("Invalid supplemental xref offset.");
             // Supplemental entries override the table in the same revision. Newer revisions still take precedence.
             ReadCrossReferenceStream(offset, groups);
@@ -195,6 +213,7 @@ internal sealed class PdfDocument
                 if (!_indexed.Add(number)) continue;
                 if (type == 1)
                 {
+                    value = checked(value + _offsetBase);
                     if ((uint)value >= _data.Length) throw new InvalidDataException("Invalid xref offset.");
                     _offsets.Add(new(number, extra), value);
                 }
