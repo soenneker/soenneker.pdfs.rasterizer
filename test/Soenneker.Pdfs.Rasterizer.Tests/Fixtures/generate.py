@@ -947,6 +947,13 @@ def blend_fixtures():
                extra=f"/Resources << /ExtGState << /G << /BM /{mode} /ca .75 >> >> >>")
 
 
+def interpolated_images():
+    for kind in ("rgb","stencil"):
+        hdr="/ImageMask true /BitsPerComponent 1" if kind=="stencil" else "/ColorSpace /DeviceRGB /BitsPerComponent 8"
+        data=bytes([64,128]) if kind=="stencil" else bytes([255,0,0,0,255,0,0,0,255,255,255,255])
+        single("interpolation-"+kind,"q 1 0 0 rg 32 0 0 32 4 4 cm /Im Do Q",extra="/MediaBox [0 0 40 40] /Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(data,"/Type /XObject /Subtype /Image /Width 2 /Height 2 /Interpolate true "+hdr)])
+
 def layer_fixtures():
     def create(name,content,config="",group=""):
         write("layer-"+name,[
@@ -969,6 +976,7 @@ def text_clip_fixtures():
             doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
 
 def fixtures():
+    interpolated_images()
     layer_fixtures()
     symbol_fixtures()
     print_state_fixture()
@@ -1265,6 +1273,29 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem.startswith("interpolation-"):
+                # PDF leaves the interpolation kernel to the renderer. Use the
+                # known four texels to independently integrate the bilinear color
+                # or stencil coverage at every device pixel center.
+                import gzip
+                for dpi in (72,144):
+                    scale=dpi//72
+                    n=40*scale
+                    data=bytearray([255])*(n*n*3)
+                    for y in range(4*scale,36*scale):
+                        fy=max(0,min(1,(y+.5-4*scale)/(16*scale)-.5))
+                        for x in range(4*scale,36*scale):
+                            fx=max(0,min(1,(x+.5-4*scale)/(16*scale)-.5))
+                            w=[(1-fx)*(1-fy),fx*(1-fy),(1-fx)*fy,fx*fy]
+                            samples=[w[0]+w[3],fx,fy]
+                            if pdf.stem.endswith("stencil"):
+                                coverage=int(255*(w[0]+w[3])+.5)
+                                pixel=bytes([255,255-coverage,255-coverage])
+                            else: pixel=bytes(int(255*v+.5) for v in samples)
+                            pos=3*(y*n+x)
+                            data[pos:pos+3]=pixel
+                    (ROOT/f"{pdf.stem}-{dpi}-1.ppm.gz").write_bytes(gzip.compress(f"P6\n{n} {n}\n255\n".encode()+data,mtime=0))
+                continue
             if pdf.stem=="layer-usage":
                 # pdftoppm uses the base state without applying /AS View events.
                 # Make the independently known effective View state explicit.

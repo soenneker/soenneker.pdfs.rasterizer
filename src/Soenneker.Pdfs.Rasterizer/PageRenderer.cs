@@ -1685,7 +1685,6 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         var image = new PdfSampledImage(document, header, samples, v => ReadStream(v).Bytes);
         PdfSampledImage? mask = null;
-        byte[]? embeddedOpacity=header.GetValueOrDefault("DecodedJpxOpacity") as byte[];
         bool soft = header.TryGetValue("/SMask", out var maskRef) && !Equals(maskRef, "/None");
         if (soft || header.TryGetValue("/Mask", out maskRef) && document.Resolve(maskRef) is not List<object>)
         {
@@ -1708,15 +1707,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
                 var uv = Vector2.Transform(new(x + .5f, y + .5f), inverse);
                 if (uv.X < 0 || uv.Y < 0 || uv.X >= 1 || uv.Y >= 1) continue;
-                int color = image.Color(uv.X, uv.Y, out bool transparent);
-                if (transparent && !soft) continue;
-                int opacity = embeddedOpacity==null?255:embeddedOpacity[
-                    Math.Min((int)((1-uv.Y)*image.Height),image.Height-1)*image.Width+Math.Min((int)(uv.X*image.Width),image.Width-1)];
-                if (mask != null)
+                int color=image.Color(uv.X,uv.Y,out int opacity,soft);
+                if (opacity==0 && image.HasShapeMask && !soft) continue;
+                if (mask!=null)
                 {
-                    int level = mask.Color(uv.X, uv.Y, out bool unpainted);
-                    if (!soft && unpainted) continue;
-                    if (soft) opacity = level & 255;
+                    int level=mask.Color(uv.X,uv.Y,out int maskCoverage);
+                    opacity=(opacity*(soft?(level&255):maskCoverage)+127)/255;
+                    if (!soft && maskCoverage==0) continue;
                 }
                 Pixel(x, y, image.Stencil ? _color : color, opacity);
             }

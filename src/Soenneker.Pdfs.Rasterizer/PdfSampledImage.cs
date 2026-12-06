@@ -18,12 +18,15 @@ internal sealed class PdfSampledImage
     internal int Height { get; }
     internal int Channels { get; }
     internal bool Stencil { get; }
+    internal bool HasShapeMask => Stencil || _keyMask!=null;
+    private readonly bool _interpolate;
+    private readonly byte[]? _opacity;
 
     internal PdfSampledImage(PdfDocument doc, Dictionary<string, object> header, byte[] samples, Func<object, byte[]> readStream)
     {
         PdfDocument.Reject(header, "/Alternates", "/Matte");
-        if (header.TryGetValue("/Interpolate", out var interpolate) && Equals(doc.Resolve(interpolate), "true"))
-            throw new NotSupportedException("Image interpolation is unsupported.");
+        _interpolate=header.TryGetValue("/Interpolate",out var interpolate) && Equals(doc.Resolve(interpolate),"true");
+        _opacity=header.GetValueOrDefault("DecodedJpxOpacity") as byte[];
         Stencil = header.TryGetValue("/ImageMask", out var stencil) && Equals(doc.Resolve(stencil), "true");
         object space = Stencil ? "/DeviceGray" : doc.Resolve(header["/ColorSpace"]);
         Channels = ChannelCount(doc, space);
@@ -111,10 +114,35 @@ internal sealed class PdfSampledImage
         return checked((int)n);
     }
 
-    internal int Color(float u, float v, out bool transparent)
+    internal int Color(float u,float v,out int opacity,bool ignoreMask=false)
     {
-        int x = Math.Min((int)(u * Width), Width - 1);
-        int y = Math.Min((int)((1 - v) * Height), Height - 1);
+        float x=u*Width,y=(1-v)*Height;
+        if (!_interpolate)
+            return Sample(Math.Min((int)x,Width-1),Math.Min((int)y,Height-1),ignoreMask,out opacity);
+        x=Math.Clamp(x-.5f,0,Width-1);
+        y=Math.Clamp(y-.5f,0,Height-1);
+        int left=(int)x,top=(int)y,right=Math.Min(left+1,Width-1),bottom=Math.Min(top+1,Height-1);
+        float dx=x-left,dy=y-top;
+        int a=Sample(left,top,ignoreMask,out int aa),b=Sample(right,top,ignoreMask,out int ab);
+        int c=Sample(left,bottom,ignoreMask,out int ac),d=Sample(right,bottom,ignoreMask,out int ad);
+        float wa=(1-dx)*(1-dy)*aa,wb=dx*(1-dy)*ab,wc=(1-dx)*dy*ac,wd=dx*dy*ad;
+        float sum=wa+wb+wc+wd;
+        opacity=Math.Clamp((int)(sum+.5f),0,255);
+        if (opacity==0 || Stencil) return 0;
+        int Channel(int shift) => Math.Clamp((int)((wa*((a>>shift)&255)+wb*((b>>shift)&255)+
+            wc*((c>>shift)&255)+wd*((d>>shift)&255))/sum+.5f),0,255);
+        return Channel(16)<<16 | Channel(8)<<8 | Channel(0);
+    }
+
+    private int Sample(int x,int y,bool ignoreMask,out int opacity)
+    {
+        int rgb=Texel(x,y,out bool transparent);
+        opacity=transparent && !ignoreMask?0:_opacity==null?255:_opacity[y*Width+x];
+        return rgb;
+    }
+
+    private int Texel(int x,int y,out bool transparent)
+    {
         if (_directRgb)
         {
             int pos = y * _stride + x * 3;

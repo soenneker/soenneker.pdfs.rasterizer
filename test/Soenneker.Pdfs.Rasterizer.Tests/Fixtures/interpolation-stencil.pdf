@@ -1,0 +1,36 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 96 64]  >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 4 0 R /MediaBox [0 0 40 40] /Resources << /XObject << /Im 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 36  >>
+stream
+q 1 0 0 rg 32 0 0 32 4 4 cm /Im Do Q
+endstream
+endobj
+5 0 obj
+<< /Length 2 /Type /XObject /Subtype /Image /Width 2 /Height 2 /Interpolate true /ImageMask true /BitsPerComponent 1 >>
+stream
+@Ä
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000144 00000 n 
+0000000271 00000 n 
+0000000358 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R  >>
+startxref
+513
+%%EOF
