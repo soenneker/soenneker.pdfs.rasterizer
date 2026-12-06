@@ -22,6 +22,7 @@ internal static class Jbig2Decoder
         bool initialized = false, ended = false;
         int pageFlags = 0, association = 0;
         var patterns = new Dictionary<uint,Jbig2Patterns>();
+        var intermediates = new Dictionary<uint,(byte[] Pixels,int Width,int Height,int X,int Y,int Op)>();
         long dictionaryBytes = 0;
         if (!globals.IsEmpty) Parse(globals,true);
         Parse(stream,false);
@@ -68,7 +69,7 @@ internal static class Jbig2Decoder
                     continue;
                 }
                 if (global) throw new NotSupportedException("Unsupported JBIG2 global segment.");
-                if (refs != 0 && type is not (22 or 23)) throw new NotSupportedException("Unsupported JBIG2 segment reference.");
+                if (refs != 0 && type is not (20 or 22 or 23 or 40 or 42 or 43)) throw new NotSupportedException("Unsupported JBIG2 segment reference.");
                 if (pageNumber < 1 || initialized && pageNumber != association || ended)
                     throw new InvalidDataException("Unexpected JBIG2 page association.");
                 if (type == 48)
@@ -83,22 +84,44 @@ internal static class Jbig2Decoder
                 }
                 if (!initialized) throw new InvalidDataException("Missing JBIG2 page information.");
                 if (type == 49 && size == 0) { ended = true; continue; }
-                if (type is not (22 or 23 or 38 or 39))
-                    throw new NotSupportedException("Expected an immediate generic JBIG2 region.");
+                if (type is not (20 or 22 or 23 or 36 or 38 or 39 or 40 or 42 or 43))
+                    throw new NotSupportedException("Unsupported JBIG2 segment type.");
                 int w = Integer(bytes), h = Integer(bytes[4..]), x = Integer(bytes[8..]), y = Integer(bytes[12..]);
                 if (w < 1 || h < 1 || (long)x + w > width || (long)y + h > height || (remainingPixels -= (long)w * h) < 0)
                     throw new InvalidDataException("Invalid or oversized JBIG2 region.");
                 int op = (pageFlags & 64) != 0 ? bytes[16] & 7 : (pageFlags >> 3) & 3;
                 long available = budget - length - dictionaryBytes;
                 byte[] region;
-                if (type is 22 or 23)
+                if (type is 20 or 22 or 23)
                 {
                     if (refs != 1 || !patterns.TryGetValue(reference, out var pattern))
                         throw new InvalidDataException("Missing JBIG2 halftone pattern dictionary.");
                     region = pattern.Halftone(segment,w,h,available,ref remainingPixels,cancellation);
                 }
+                else if (type is 40 or 42 or 43)
+                {
+                    if (refs == 0)
+                    {
+                        if ((bytes[16] & 7) != 4) throw new InvalidDataException("Expected page refinement to replace its source.");
+                        region = Jbig2Refinement.Decode(segment,w,h,page,stride,x,y,available,cancellation);
+                    }
+                    else
+                    {
+                        if (!intermediates.TryGetValue(reference, out var source) ||
+                            (source.Width,source.Height,source.X,source.Y,source.Op) != (w,h,x,y,bytes[16]&7))
+                            throw new InvalidDataException("Invalid JBIG2 refinement reference.");
+                        region = Jbig2Refinement.Decode(segment,w,h,source.Pixels,(w+7)/8,0,0,available,cancellation);
+                    }
+                }
                 else region = bytes[17] == 1 ? new FaxDecoder(segment[18..], cancellation).DecodeMmr(w, h, available)
                     : Jbig2GenericRegion.Decode(segment, w, h, available, cancellation);
+                if (type is 20 or 36 or 40)
+                {
+                    dictionaryBytes += region.Length + 96L;
+                    if (dictionaryBytes > budget - length) throw new InvalidDataException("JBIG2 intermediate bitmaps exceed budget.");
+                    intermediates.Add(number,(region,w,h,x,y,bytes[16]&7));
+                    continue;
+                }
                 int regionStride = (w + 7) / 8;
                 for (int row = 0; row < h; row++)
                 {

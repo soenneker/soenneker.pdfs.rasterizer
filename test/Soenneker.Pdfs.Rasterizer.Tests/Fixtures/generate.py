@@ -236,6 +236,30 @@ def jbig2_fixture():
     single("jbig2-halftone-arithmetic","q 32 0 0 36 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 32 /Height 36 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
 
+    from random import Random
+    for template in (0,1):
+        for intermediate in (True,False):
+            rng=Random(70+template)
+            w,h=26,18
+            page=segment(1,48,struct.pack(">IIIIBH",32,22,0,0,66,0))
+            info=struct.pack(">IIIIB",w,h,3,2,4)
+            seed=segment(2,36 if intermediate else 38,info+bytes([1])+mmr(w,h,lambda x,y: (x//5+y//4)%2))
+            if intermediate: seed=seed[:5]+bytes([1])+seed[6:]
+            encoded=bytes(rng.randrange(255) for _ in range(54+template))+bytes.fromhex("ffac")
+            body=info+bytes([template])+(bytes.fromhex("fffffffe") if template==0 else b"")+encoded
+            region=(struct.pack(">IBBBBI",3,42,32,2,1,len(body))+body) if intermediate else segment(3,42,body)
+            single("jbig2-refine-"+str(template)+("-buffer" if intermediate else "-page"),"q 64 0 0 44 4 4 cm /Im Do Q",
+                extra="/Resources << /XObject << /Im 5 0 R >> >>",objects=[stream(page+seed+region,
+                "/Type /XObject /Subtype /Image /Width 32 /Height 22 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
+
+            if not intermediate:
+                predicted=body[:8]+bytes(8)+body[16:17]+bytes([template+2])+body[18:]
+                seed=segment(2,38,predicted[:17]+bytes([1])+mmr(w,h,lambda x,y: (x//5+y//4)%2))
+                region=segment(3,42,predicted)
+                single("jbig2-refine-typical-"+str(template),"q 64 0 0 44 4 4 cm /Im Do Q",
+                    extra="/Resources << /XObject << /Im 5 0 R >> >>",objects=[stream(page+seed+region,
+                    "/Type /XObject /Subtype /Image /Width 32 /Height 22 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
+
 
 def symbol_fixtures():
     for name in ("Symbol", "ZapfDingbats"):
@@ -782,6 +806,17 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem.startswith("jbig2-refine-typical"):
+                # Use MuPDF's standalone JBIG2 decoder for typical refinement.
+                # Poppler produces a different bitmap for these two segments.
+                reference_pdf = Path(temporary)/pdf.name
+                with pymupdf.open(pdf) as src, pikepdf.open(pdf) as doc:
+                    image = doc.pages[0].Resources.XObject.Im
+                    pix = pymupdf.Pixmap(src,image.objgen[0])
+                    assert (pix.width,pix.height,pix.n)==(32,22,1)
+                    image.write(pix.samples)
+                    image.BitsPerComponent=8
+                    doc.save(reference_pdf)
             if pdf.stem == "gradient-pattern-state":
                 # Render the equivalent explicit clip and shading. Poppler skips the
                 # pattern dictionary's ExtGState when drawing the original pattern.
