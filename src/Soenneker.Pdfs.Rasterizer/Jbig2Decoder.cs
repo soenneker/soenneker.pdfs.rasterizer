@@ -52,13 +52,14 @@ internal static class Jbig2Decoder
             }
             if (!initialized) throw new InvalidDataException("Missing JBIG2 page information.");
             if (type == 49 && size == 0) { ended = true; continue; }
-            if (type is not (38 or 39) || bytes[17] != 1)
-                throw new NotSupportedException("Expected an immediate MMR generic JBIG2 region.");
+            if (type is not (38 or 39))
+                throw new NotSupportedException("Expected an immediate generic JBIG2 region.");
             int w = Integer(bytes), h = Integer(bytes[4..]), x = Integer(bytes[8..]), y = Integer(bytes[12..]);
             if (w < 1 || h < 1 || (long)x + w > width || (long)y + h > height || (remainingPixels -= (long)w * h) < 0)
                 throw new InvalidDataException("Invalid or oversized JBIG2 region.");
             int op = (pageFlags & 64) != 0 ? bytes[16] & 7 : (pageFlags >> 3) & 3;
-            var region = new FaxDecoder(segment[18..], cancellation).DecodeMmr(w, h, budget - length);
+            var region = bytes[17] == 1 ? new FaxDecoder(segment[18..], cancellation).DecodeMmr(w, h, budget - length)
+                : Jbig2GenericRegion.Decode(segment, w, h, budget - length, cancellation);
             int regionStride = (w + 7) / 8;
             for (int row = 0; row < h; row++)
             {

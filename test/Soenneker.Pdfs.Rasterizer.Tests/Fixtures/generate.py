@@ -261,6 +261,25 @@ def triangle_mesh_fixtures():
             stream(payload,hdr+(" /BitsPerFlag 8" if kind==4 else " /VerticesPerRow 2"))])
 
 
+def jbig2_arithmetic_fixtures():
+    import struct
+    from random import Random
+    def segment(n,t,data):
+        return struct.pack(">IBBBI",n,t,0,1,len(data))+data
+    for template in range(4):
+        w,h=54,44
+        page=struct.pack(">IIIIBH",w,h,0,0,0,0)
+        params=bytes.fromhex("03fffdff02fefefe") if template==0 else bytes([3 if template==1 else 2,255])
+        # Annex H.2 segment 11 contains a TPGD-coded region for template zero.
+        # For the other templates use deterministic MQ decisions and Poppler as oracle.
+        rng=Random(template)
+        encoded=bytes.fromhex("04eeed87fbcb2bffac") if template==0 else bytes(rng.randrange(255) for _ in range((0,196,119,133)[template]))+bytes.fromhex("ffac")
+        region=struct.pack(">IIIIBB",w,h,0,0,0,8+2*template)+params+encoded
+        payload=segment(1,48,page)+segment(2,39,region)
+        single("jbig2-arith-"+str(template),"q 54 0 0 44 8 8 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 54 /Height 44 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
+
+
 def blend_fixtures():
     for mode in ("Multiply","Screen","Overlay","Darken","Lighten","ColorDodge","ColorBurn","HardLight",
                  "SoftLight","Difference","Exclusion","Hue","Saturation","Color","Luminosity"):
@@ -483,6 +502,7 @@ def fixtures():
         document.save(str(ROOT / "mupdf-unicode.pdf"),deflate=True,no_new_id=True)
 
     jbig2_fixture()
+    jbig2_arithmetic_fixtures()
     embedded_cmap_fixture()
     legacy_truetype_fixture()
     standard_font_reference(ROOT/"standard-symbol.pdf",ROOT/"reportlab-embedded-cff.pdf")
