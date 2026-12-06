@@ -262,6 +262,20 @@ def pattern_fixtures():
                  "/Coords [0 0 72 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> >> >>"])
 
 
+def jpeg2000_fixtures():
+    for name, mode, levels, boxed, transform in [("gray","L",1,False,0),("rgb","RGB",1,True,0),("wavelet","RGB",4,True,1),("blocks","L",3,True,0)]:
+        w,h=(131,91) if name=="blocks" else (31,23)
+        source=Image.new(mode,(w,h))
+        for y in range(h):
+            for x in range(w):
+                value=(x*23+y*13+x*y*7)%256
+                source.putpixel((x,y),value if mode=="L" else (value,(x*3+y*23)%256,(x*y*5+y)%256))
+        data=io.BytesIO()
+        source.save(data,format="JPEG2000",no_jp2=not boxed,num_resolutions=levels,irreversible=False,mct=transform,codeblock_size=(16,16))
+        single("jpx-"+name,f"q {w} 0 0 {h} 4 4 cm /Im Do Q",extra=f"/MediaBox [0 0 {w+8} {h+8}] /Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(data.getvalue(),f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /Filter /JPXDecode")])
+
+
 def triangle_mesh_fixtures():
     for kind in (4,5):
         vertices=[(8,8,30,90,150),(80,8,30,90,150),(8,56,30,90,150),(80,56,30,90,150)]
@@ -300,6 +314,7 @@ def blend_fixtures():
 
 def fixtures():
     symbol_fixtures()
+    jpeg2000_fixtures()
     pattern_fixtures()
     cmyk_profile_fixture()
     triangle_mesh_fixtures()

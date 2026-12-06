@@ -1,0 +1,87 @@
+using System;
+using System.IO;
+using System.Threading;
+
+namespace Soenneker.Pdfs.Rasterizer;
+
+internal sealed class JpxCodeBlock(int width, int height, int orientation, CancellationToken cancellation)
+{
+    private readonly int[] _values = new int[checked(width * height)];
+    private readonly bool[] _visited = new bool[width * height], _refined = new bool[width * height];
+    private readonly byte[] _states = new byte[19];
+    private MqDecoder _mq = null!;
+    private int Bit(int context) => _mq.Bit(ref _states[context]);
+    private int At(int x, int y) => (uint)x < (uint)width && (uint)y < (uint)height ? Math.Sign(_values[y * width + x]) : 0;
+
+    private int Context(int x, int y)
+    {
+        int h = Math.Abs(At(x - 1, y)) + Math.Abs(At(x + 1, y)), v = Math.Abs(At(x, y - 1)) + Math.Abs(At(x, y + 1));
+        int d = Math.Abs(At(x - 1, y - 1)) + Math.Abs(At(x + 1, y - 1)) + Math.Abs(At(x - 1, y + 1)) + Math.Abs(At(x + 1, y + 1));
+        if (orientation == 3) return d >= 3 ? 8 : d == 2 ? (h + v > 0 ? 7 : 6) : d == 1 ? Math.Min(h + v, 2) + 3 : Math.Min(h + v, 2);
+        if (orientation == 1) (h, v) = (v, h);
+        return h == 2 ? 8 : h == 1 ? (v > 0 ? 7 : d > 0 ? 6 : 5) : v == 2 ? 4 : v == 1 ? 3 : Math.Min(d, 2);
+    }
+
+    private void Significant(int x, int y, int plane)
+    {
+        int h = Math.Sign(At(x - 1, y) + At(x + 1, y)), v = Math.Sign(At(x, y - 1) + At(x, y + 1));
+        bool predictNegative = h < 0 || h == 0 && v < 0;
+        if (predictNegative) { h = -h; v = -v; }
+        int context = h == 0 ? (v == 0 ? 9 : 10) : (v < 0 ? 11 : v == 0 ? 12 : 13);
+        bool negative = (Bit(context) == 1) ^ predictNegative;
+        _values[y * width + x] = (negative ? -1 : 1) * (1 << plane);
+    }
+
+    internal int[] Decode(ReadOnlyMemory<byte> body, int plane, int passes)
+    {
+        if (plane is < 0 or > 24 || passes > 3 * plane + 1) throw new InvalidDataException("Invalid JPEG 2000 coding passes.");
+        _mq = new MqDecoder(body);
+        _states[0] = 8; _states[17] = 6; _states[18] = 92;
+        for (int p = 0; p < passes; p++)
+        {
+            int pass = (p + 2) % 3;
+            if (pass == 0) { plane--; Array.Clear(_visited); }
+            for (int stripe = 0; stripe < height; stripe += 4)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                for (int x = 0; x < width; x++)
+                {
+                    int end = Math.Min(stripe + 4, height), y = stripe;
+                    if (pass == 2 && end - stripe == 4)
+                    {
+                        bool run = true;
+                        for (int row = y; row < end; row++)
+                        {
+                            int index = row * width + x;
+                            if (_visited[index] || _values[index] != 0 || Context(x, row) != 0) { run = false; break; }
+                        }
+                        if (run)
+                        {
+                            if (Bit(17) == 0) continue;
+                            y += 2 * Bit(18) + Bit(18);
+                            Significant(x, y++, plane);
+                        }
+                    }
+                    for (; y < end; y++)
+                    {
+                        int i = y * width + x;
+                        if (_visited[i]) continue;
+                        int context = Context(x, y);
+                        if (pass == 1)
+                        {
+                            if (_values[i] == 0) continue;
+                            if (Bit(_refined[i] ? 16 : context != 0 ? 15 : 14) != 0) _values[i] += Math.Sign(_values[i]) * (1 << plane);
+                            _refined[i] = true;
+                        }
+                        else if (_values[i] == 0 && (pass == 2 || context != 0))
+                        {
+                            if (Bit(context) != 0) Significant(x, y, plane);
+                            if (pass == 0) _visited[i] = true;
+                        }
+                    }
+                }
+            }
+        }
+        return _values;
+    }
+}
