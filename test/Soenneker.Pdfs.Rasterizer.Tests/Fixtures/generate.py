@@ -292,6 +292,12 @@ def cid_cff_fixture():
         stream(payload,"/Subtype /CIDFontType0C")])
 
 
+def print_state_fixture():
+    single("print-rgb-state","/Print gs q .2 i 0 .4 .8 rg 8 8 40 28 re f Q",
+           extra="/Resources << /ExtGState << /Print << /SA false /OP false /op false /SM .02 /FL 1 "
+                 "/TR /Identity /UCR2 /Default /BG2 /Default >> >> >>")
+
+
 def jpeg2000_fixtures():
     for name, mode, levels, boxed, transform in [("gray","L",1,False,0),("rgb","RGB",1,True,0),("wavelet","RGB",4,True,1),("blocks","L",3,True,0),("lossy","RGB",4,True,1)]:
         w,h=(131,91) if name=="blocks" else (31,23)
@@ -344,6 +350,7 @@ def blend_fixtures():
 
 def fixtures():
     symbol_fixtures()
+    print_state_fixture()
     cid_cff_fixture()
     jpeg2000_fixtures()
     pattern_fixtures()

@@ -14,6 +14,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private RasterImage _image = null!;
     private Matrix3x2 _transform, _defaultMatrix;
     private int _color;
+    private float _flatnessSquared = .0625f;
     private (PdfPaintSpace Fill, PdfPaintSpace Stroke) _components = (new(1), new(1));
     private readonly Dictionary<object, PdfRgbProfile> _profiles = new();
     private (int Fill, int Stroke, string Blend) _alpha = (255, 255, "/Normal");
@@ -21,7 +22,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private Matrix3x2 _textMatrix, _lineMatrix;
     private bool _inText;
     private readonly Dictionary<object, PdfFont> _fonts = new();
-    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components)> _states = new();
+    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
     private int _pathPoints;
     private readonly List<List<Vector2>> _paths = new();
     private Dictionary<string, object> _resources = new();
@@ -203,8 +204,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     if (op is "BDC" or "BMC") markedDepth++;
                     break;
                 case "EMC": Count(0); if (--markedDepth < 0) throw new InvalidDataException("Unbalanced marked content."); break;
-                case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _alpha, _components)); break;
-                case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _alpha, _components) = state; break;
+                case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _alpha, _components, _flatnessSquared)); break;
+                case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _alpha, _components, _flatnessSquared) = state; break;
                 case "cm": Count(6); _transform = new Matrix3x2(N(0), N(1), N(2), N(3), N(4), N(5)) * _transform; break;
                 case "cs":
                 case "CS":
@@ -228,6 +229,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     _stroke = _stroke with { Color = baseColor };
                     break;
                 case "SCN": case "SC": _stroke = _stroke with { Color = Color(_components.Stroke) }; break;
+                case "i": Count(1); SetFlatness(N(0)); break;
                 case "w": Count(1); _stroke = _stroke with { Width = N(0) }; break;
                 case "J": Count(1); _stroke = _stroke with { Cap = int.Parse(args[0], CultureInfo.InvariantCulture) }; break;
                 case "j": Count(1); _stroke = _stroke with { Join = int.Parse(args[0], CultureInfo.InvariantCulture) }; break;
@@ -336,8 +338,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private void Curve(Vector2 a, Vector2 b, Vector2 c, Vector2 d, int depth)
     {
         Spend(20);
-        if (depth == 12 || (Vector2.DistanceSquared(b, Vector2.Lerp(a, d, 1f / 3)) <= .0625f &&
-                            Vector2.DistanceSquared(c, Vector2.Lerp(a, d, 2f / 3)) <= .0625f))
+        if (depth == 12 || (Vector2.DistanceSquared(b, Vector2.Lerp(a, d, 1f / 3)) <= _flatnessSquared &&
+                            Vector2.DistanceSquared(c, Vector2.Lerp(a, d, 2f / 3)) <= _flatnessSquared))
         {
             LineTo(d);
             return;
@@ -451,6 +453,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
     }
 
+    private void SetFlatness(float value)
+    {
+        if (value is < 0 or > 100) throw new InvalidDataException("Invalid curve flatness.");
+        float tolerance = value == 0 ? .25f : Math.Min(value, .25f);
+        _flatnessSquared = tolerance * tolerance;
+    }
+
     private void SetGraphicsState(string name)
     {
         var state = document.Dictionary(document.Dictionary(_resources["/ExtGState"])[name]);
@@ -460,6 +469,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             switch (key)
             {
                 case "/Type": break;
+                case "/SA" or "/OP" or "/op" when Equals(document.Resolve(value), "false"): break;
+                case "/TR" when Equals(document.Resolve(value), "/Identity"): break;
+                case "/TR2" when document.Resolve(value) is "/Identity" or "/Default": break;
+                // Black generation and undercolor removal apply when converting into process CMYK;
+                // the output surface uses RGB. Shadings are sampled directly at pixel centers.
+                case "/BG" or "/BG2" or "/UCR" or "/UCR2": break;
+                case "/SM" when document.Number(value) is >= 0 and <= 1: break;
                 case "/ca": _alpha.Fill = Alpha(value); break;
                 case "/CA": _alpha.Stroke = Alpha(value); break;
                 case "/D":
@@ -467,6 +483,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     if (dash.Count != 2) throw new InvalidDataException("Invalid graphics state dash.");
                     SetDash(document.ArrayValue(dash[0]), document.Number(dash[1]));
                     break;
+                case "/FL": SetFlatness(document.Number(value)); break;
                 case "/LW": _stroke = _stroke with { Width = document.Number(value) }; break;
                 case "/ML": _stroke = _stroke with { MiterLimit = document.Number(value) }; break;
                 case "/LC": _stroke = _stroke with { Cap = checked((int)document.Number(value)) }; break;
@@ -866,7 +883,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         if (++_formDepth > 32) throw new InvalidDataException("Form nesting limit exceeded.");
         if (_inText || _paths.Count > 0 || _clipRule != null) throw new NotSupportedException("Form inside an unfinished drawing operation.");
-        var saved = (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components);
+        var saved = (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components, _flatnessSquared);
         _stateFloor = _states.Count;
         if (header.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
         if (_resources.TryGetValue("/ColorSpace", out var spaces))
@@ -882,7 +899,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         else Execute(new PdfReader(contents, document.Budget));
         if (_inText || _states.Count != _stateFloor || _clipRule != null) throw new InvalidDataException("Unbalanced form graphics state.");
         ClearPath();
-        (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components) = saved;
+        (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components, _flatnessSquared) = saved;
         _defaultMatrix = defaultMatrix;
         _formDepth--;
     }
