@@ -32,12 +32,12 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly List<List<Vector2>> _paths = new();
     private readonly Stack<List<Vector2>> _glyphContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
+    private float[]? _strokeCoverage;
     private Dictionary<string, object> _resources = new();
     private PdfClip? _clip;
     private byte[]? _textClip, _softMask;
     private bool _visible=true;
-    private bool LayerVisible(object layer) => document.Layers?.Visible(document,layer) ??
-        throw new InvalidDataException("Missing optional-content configuration.");
+    private bool LayerVisible(object layer) => (document.Layers ?? PdfOptionalContent.Unconfigured).Visible(document, layer);
     private bool? _clipRule;
     private int _formDepth;
     private int _stateFloor;
@@ -46,18 +46,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private (Dictionary<string, object> Header, byte[] Bytes) ReadStream(object value) => document.ReadStream(value, cancellation, ref _streamBudget, ResolveColorSpace);
     private long _budget = document.Limits.MaxDrawingWork;
 
-    internal RasterImage Render(int index, int dpi)
+    internal bool ReducedPageSize { get; private set; }
+    internal bool UsesRgbGroupApproximation { get; private set; }
+
+    internal RasterImage Render(int index, int dpi, int? longestEdgePixels = null, bool fitPreview = false)
     {
-        if (document.NeedsDynamicLayout) throw new NotSupportedException("This form requires dynamic layout before its pages can be rendered.");
+        if (document.DynamicLayoutFailure is { } failure) throw new NotSupportedException(failure);
         var page = document.Page(index);
-        if (page.TryGetValue("/Group", out var group))
+        if (page.TryGetValue("/Group", out var group) && document.OptionalValue(group) is { } value && !Equals(value, "null"))
         {
-            var settings = document.Dictionary(group);
+            var settings = value as Dictionary<string, object> ?? throw new InvalidDataException("Invalid page group.");
             _knockout = GroupFlag(settings, "/K");
-            _grayBlend = Equals(settings.GetValueOrDefault("/CS"), "/DeviceGray");
-            if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
-                settings.TryGetValue("/CS", out var space) && document.Resolve(space) is not ("/DeviceRGB" or "/DeviceGray"))
-                throw new NotSupportedException("Unsupported page group blending space.");
+            _grayBlend = GroupGray(settings, false);
         }
         var media = Box(page["/MediaBox"]);
         var crop = page.TryGetValue("/CropBox", out var box) ? Box(box) : media;
@@ -67,7 +67,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int rotation = page.TryGetValue("/Rotate", out var angle) ? int.Parse((string)document.Resolve(angle), CultureInfo.InvariantCulture) : 0;
         rotation = (rotation % 360 + 360) % 360;
         if (page.TryGetValue("/UserUnit", out var unit)) scale *= document.Number(unit);
-        if (size.X <= 0 || size.Y <= 0 || !(scale > 0)) throw new InvalidDataException("Invalid page geometry.");
+        if (size.X <= 0 || size.Y <= 0 || !float.IsFinite(size.X) || !float.IsFinite(size.Y) || !(scale > 0) || !float.IsFinite(scale)) throw new InvalidDataException("Invalid page geometry.");
         Matrix3x2 orient = rotation switch
         {
             0 => new(1, 0, 0, -1, 0, size.Y),
@@ -76,14 +76,45 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             270 => new(0, -1, -1, 0, size.Y, size.X),
             _ => throw new InvalidDataException("Invalid page rotation.")
         };
-        _transform = Matrix3x2.CreateTranslation(-origin) * orient * Matrix3x2.CreateScale(scale);
         if (rotation is 90 or 270) size = new(size.Y, size.X);
-        int width = checked((int)Math.Ceiling(size.X * scale)), height = checked((int)Math.Ceiling(size.Y * scale));
+        int width, height;
+        if (longestEdgePixels is int edge)
+        {
+            double fit = (double)edge / Math.Max(size.X, size.Y);
+            width = Math.Max(1, checked((int)Math.Round(size.X * fit)));
+            height = Math.Max(1, checked((int)Math.Round(size.Y * fit)));
+            scale = (float)fit;
+            if (!float.IsFinite(scale)) throw new InvalidDataException("Invalid fitted page scale.");
+        }
+        else
+        {
+            if (fitPreview && Math.Ceiling((double)size.X * scale) * Math.Ceiling((double)size.Y * scale) > document.Limits.MaxPixels)
+            {
+                // Search in longest-edge pixels; ceil both dimensions before accepting a scale.
+                double longest = Math.Max(size.X, size.Y);
+                int low = 1, high = Math.Min(2048, document.Limits.MaxPixels);
+                while (low < high)
+                {
+                    int mid = low + (high - low + 1) / 2;
+                    double area = Math.Ceiling(mid * (size.X / longest)) * Math.Ceiling(mid * (size.Y / longest));
+                    if (area <= document.Limits.MaxPixels) low = mid;
+                    else high = mid - 1;
+                }
+                scale = (float)(low / longest);
+                // Rounding the affine scale upward must not add another row or column.
+                if (scale > low / longest) scale = MathF.BitDecrement(scale);
+                ReducedPageSize = true;
+            }
+            width = checked((int)Math.Ceiling(size.X * scale));
+            height = checked((int)Math.Ceiling(size.Y * scale));
+        }
+        _transform = Matrix3x2.CreateTranslation(-origin) * orient * Matrix3x2.CreateScale(scale);
         if ((long)width * height > document.Limits.MaxPixels) throw new InvalidDataException("Page pixel limit exceeded.");
         _image = new RasterImage(width, height);
         if (page.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
         var pageTransform = _defaultMatrix = _transform;
-        if (page.TryGetValue("/Contents", out var content))
+        if (document.XfaPage(index) is { } xfa) DrawXfaPage(xfa, media.Max.Y);
+        else if (page.TryGetValue("/Contents", out var content))
         {
             var parts = document.Resolve(content) as List<object>;
             if (parts != null && parts.Count != 1)
@@ -113,6 +144,48 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 DrawAnnotation(document.Dictionary(annotation), pageTransform);
         }
         return _image;
+    }
+
+    private void DrawXfaPage(XfaPage xfa, float pageHeight)
+    {
+        _inText = true;
+        foreach (var mark in xfa.Marks)
+        {
+            Spend(1);
+            float y = pageHeight - mark.Y;
+            if (mark is XfaTextRun line)
+            {
+                float left = line.X + line.ClipX, top = y - line.ClipY;
+                float bottom = line.ClipHeight > 0 ? top - line.ClipHeight : 0;
+                var lo = Point(left, top);
+                var hi = Point(left + line.ClipWidth, bottom);
+                _clip = new PdfClip(Boundary(lo.X, _image.Width), Boundary(lo.Y, _image.Height), Boundary(hi.X, _image.Width), Boundary(hi.Y, _image.Height));
+                _color = line.Color;
+                _style = _style with { Font = line.Font, Size = line.Size };
+                _textMatrix = Matrix3x2.CreateTranslation(line.X, y);
+                ShowText(line.Text);
+                _clip = null;
+            }
+            else if (mark is XfaSegment segment)
+            {
+                AddSubpath([Point(segment.X, y), Point(segment.X + segment.Dx, y - segment.Dy)]);
+                _stroke = _stroke with { Width = segment.Thickness, Color = segment.Color };
+                Stroke();
+            }
+            else if (mark is XfaRectangle rect)
+            {
+                float right = rect.X + rect.Width, bottom = y - rect.Height;
+                AddSubpath([Point(rect.X,y), Point(right,y), Point(right,bottom), Point(rect.X,bottom), Point(rect.X,y)]);
+                if (rect.Fill is int fill) { _color = fill; Fill(false); }
+                if (rect.Thickness > 0)
+                {
+                    _stroke = _stroke with { Width = rect.Thickness, Color = rect.Stroke };
+                    Stroke();
+                }
+                else ClearPath();
+            }
+        }
+        _inText = false;
     }
 
     private (Vector2 Min, Vector2 Max) Box(object value)
@@ -179,6 +252,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             return space.Profile?.Convert(color) ?? color;
         }
         Vector2 P(int i) => Point(N(i), N(i + 1));
+        PdfPaintSpace SelectPattern(PdfPaintSpace space, out int color)
+        {
+            Count(space.Channels + 1);
+            object pattern = document.Dictionary(_resources["/Pattern"])[args[^1]];
+            args.RemoveAt(args.Count - 1);
+            color = space.Channels == 0 ? 0 : Color(space);
+            return space with { Pattern = pattern };
+        }
         void Count(int count)
         {
             if (args.Count != count) throw new InvalidDataException("Invalid graphics operands.");
@@ -212,15 +293,42 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     SetDash(items, phase);
                     continue;
                 }
-                for (string entry = reader.Token(); entry != "]"; entry = reader.Token())
+                void Shift(string number)
+                {
+                    float distance = -PdfDocument.ParseNumber(number) / 1000 * _style.Size;
+                    if (distance != 0)
+                        _textMatrix = (CurrentFont().Vertical ? Matrix3x2.CreateTranslation(0, distance) :
+                            Matrix3x2.CreateTranslation(distance * _style.HorizontalScale, 0)) * _textMatrix;
+                }
+                string firstEntry = reader.Token();
+                List<object>? numbers = null;
+                while (firstEntry is not ("(" or "<" or "]"))
+                {
+                    if (firstEntry.Length == 0) throw new InvalidDataException("Unterminated graphics array.");
+                    document.Budget.Value();
+                    if (numbers?.Count >= 250_000) throw new InvalidDataException("Graphics array exceeds the item limit.");
+                    (numbers ??= []).Add(firstEntry);
+                    firstEntry = reader.Token();
+                }
+                if (firstEntry == "]")
+                {
+                    string next = reader.Token();
+                    if (next == "TJ")
+                    {
+                        if (numbers != null) foreach (string number in numbers) Shift(number);
+                        continue;
+                    }
+                    float phase = PdfDocument.ParseNumber(next);
+                    reader.Expect("d");
+                    SetDash(numbers ?? [], phase);
+                    continue;
+                }
+                if (numbers != null) foreach (string number in numbers) Shift(number);
+                for (string entry = firstEntry; entry != "]"; entry = reader.Token())
                 {
                     Spend(10);
                     if (entry is "(" or "<") ShowText(reader.ReadString(entry));
-                    else
-                    {
-                        float shift = -PdfDocument.ParseNumber(entry) / 1000 * _style.Size;
-                        _textMatrix = (CurrentFont().Vertical ? Matrix3x2.CreateTranslation(0, shift) : Matrix3x2.CreateTranslation(shift * _style.HorizontalScale, 0)) * _textMatrix;
-                    }
+                    else Shift(entry);
                 }
                 reader.Expect("TJ");
                 continue;
@@ -240,6 +348,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             switch (op)
             {
+                case "ri":
+                    Count(1);
+                    if (!args[0].StartsWith('/')) throw new InvalidDataException("Expected a rendering intent name.");
+                    break;
                 case "BX":
                     Count(0);
                     if (++compatibilityDepth > 256) throw new InvalidDataException("Excessive compatibility section nesting.");
@@ -278,14 +390,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "rg": _components.Fill = DeviceSpace("/DeviceRGB",3); goto case "sc";
                 case "k": _components.Fill = DeviceSpace("/DeviceCMYK",4); goto case "sc";
                 case "scn" when _components.Fill.IsPattern:
-                    _components.Fill = SelectPattern(_components.Fill, args, out _color);
+                    _components.Fill = SelectPattern(_components.Fill, out _color);
                     break;
                 case "scn": case "sc": _color = Color(_components.Fill); break;
                 case "G": _components.Stroke = DeviceSpace("/DeviceGray",1); goto case "SC";
                 case "RG": _components.Stroke = DeviceSpace("/DeviceRGB",3); goto case "SC";
                 case "K": _components.Stroke = DeviceSpace("/DeviceCMYK",4); goto case "SC";
                 case "SCN" when _components.Stroke.IsPattern:
-                    _components.Stroke = SelectPattern(_components.Stroke, args, out var baseColor);
+                    _components.Stroke = SelectPattern(_components.Stroke, out var baseColor);
                     _stroke = _stroke with { Color = baseColor };
                     break;
                 case "SCN": case "SC": _stroke = _stroke with { Color = Color(_components.Stroke) }; break;
@@ -429,20 +541,17 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private static int Boundary(float coordinate, int limit) => (int)Math.Clamp(MathF.Ceiling(coordinate - .5f), 0, limit);
 
-    private void Fill(bool evenOdd, byte[]? coverage = null)
+    private void Fill(bool evenOdd, byte[]? coverage = null, PdfClip? target = null)
     {
         if (_paths.Count == 0 || (!_visible || _components.Fill.Tint?.Invisible==true) && coverage==null) return;
         if (coverage == null && _components.Fill.IsPattern)
         {
             if (_components.Fill.Pattern == null) return;
-            int length = checked(_image.Width * _image.Height);
-            Spend(length);
-            if (length > _streamBudget) throw new InvalidDataException("Pattern exceeds render budget.");
-            _streamBudget -= length;
-            var mask = new byte[length];
-            Fill(evenOdd, mask);
             var clip = _clip;
-            _clip = new PdfClip(0, 0, _image.Width, _image.Height, mask);
+            _clip = PathMask(evenOdd);
+            if (_clip.Left >= _clip.Right || _clip.Top >= _clip.Bottom) { _clip = clip; return; }
+            int length = _clip.Mask!.Length;
+            _streamBudget -= length;
             PaintPattern(_components.Fill.Pattern);
             _clip = clip;
             _streamBudget += length;
@@ -461,14 +570,33 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int left = _clip?.Left ?? 0, right = _clip?.Right ?? _image.Width;
         first = Math.Max(first, _clip?.Top ?? 0);
         end = Math.Min(end, _clip?.Bottom ?? _image.Height);
+        if (target != null)
+        {
+            first = Math.Max(first, target.Top);
+            end = Math.Min(end, target.Bottom);
+            left = Math.Max(left, target.Left);
+            right = Math.Min(right, target.Right);
+        }
         if (first >= end || left >= right) return;
-        Spend((long)_pathPoints * (end - first));
+        long visits = (long)_pathPoints * (end - first);
+        PdfScanEdges? edges = null;
+        if (_pathPoints >= 32 && visits > 8192)
+        {
+            Spend(_pathPoints * (1L + BitOperations.Log2((uint)_pathPoints)));
+            edges = new PdfScanEdges(_paths);
+        }
+        else Spend(visits);
         for (int row = first; row < end; row++)
         {
             cancellation.ThrowIfCancellationRequested();
             float y = row + .5f;
             hits.Clear();
-            foreach (var path in _paths)
+            if (edges != null)
+            {
+                edges.Intersections(y, hits);
+                Spend(1 + hits.Count);
+            }
+            else foreach (var path in _paths)
             {
                 var a = path[^1];
                 foreach (var b in path)
@@ -487,7 +615,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 {
                     Spend(stop - start);
                     if (_clip?.Mask == null && coverage != null)
-                        coverage.AsSpan(row * _image.Width + start, stop - start).Fill(1);
+                        coverage.AsSpan(target?.Index(start, row, _image.Width) ?? row * _image.Width + start, stop - start).Fill(1);
                     else if (_clip?.Mask == null && coverage == null && _softMask == null && !_grayBlend && _alpha is (255, _, "/Normal"))
                     {
                         int offset = row * _image.Width + start;
@@ -499,8 +627,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     else for (int x = start; x < stop; x++)
                     {
                         int i = row * _image.Width + x;
-                        if (_clip?.Mask != null && _clip.Mask[i] == 0) continue;
-                        if (coverage != null) coverage[i] = 1;
+                        if (_clip?.Mask != null && !_clip.Contains(x, row, _image.Width)) continue;
+                        if (coverage != null) coverage[target?.Index(x, row, _image.Width) ?? i] = 1;
                         else Pixel(x, row, _color);
                     }
                 }
@@ -513,7 +641,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private static bool RectangleBounds(List<Vector2> path, out Vector2 lo, out Vector2 hi)
     {
         lo = hi = default;
-        if (path.Count != 4 && (path.Count != 5 || path[4] != path[0])) return false;
+        if (path.Count != 4 && (path.Count != 5 || path[4] != path[0]))
+            return SplitRectangleBounds(path, out lo, out hi);
         var a = path[0];
         var b = path[1];
         var c = path[2];
@@ -525,9 +654,52 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         return true;
     }
 
+    // Some producers split a rectangular clip at the center of each side.
+    private static bool SplitRectangleBounds(List<Vector2> path, out Vector2 lo, out Vector2 hi)
+    {
+        lo = hi = default;
+        if (path.Count is < 5 or > 32) return false;
+        lo = hi = path[0];
+        foreach (var point in path)
+        {
+            lo = Vector2.Min(lo, point);
+            hi = Vector2.Max(hi, point);
+        }
+        if (lo.X == hi.X || lo.Y == hi.Y) return false;
+        int winding = 0, first = -1, previous = -1, turns = 0;
+        var a = path[^1];
+        foreach (var b in path)
+        {
+            if (a == b) continue;
+            int edge, direction;
+            if (a.Y == b.Y && (a.Y == lo.Y || a.Y == hi.Y))
+            {
+                edge = a.Y == lo.Y ? 0 : 2;
+                direction = (b.X > a.X) == (edge == 0) ? 1 : -1;
+            }
+            else if (a.X == b.X && (a.X == lo.X || a.X == hi.X))
+            {
+                edge = a.X == hi.X ? 1 : 3;
+                direction = (b.Y > a.Y) == (edge == 1) ? 1 : -1;
+            }
+            else return false;
+            if (winding != 0 && winding != direction) return false;
+            winding = direction;
+            if (first < 0) first = edge;
+            else if (edge != previous) turns++;
+            previous = edge;
+            a = b;
+        }
+        return turns + (first == previous ? 0 : 1) == 4;
+    }
+
     private bool FillThinRectangle(List<Vector2> path)
     {
-        if (!RectangleBounds(path, out var lo, out var hi)) return false;
+        return RectangleBounds(path, out var lo, out var hi) && FillThinRectangle(lo, hi, _color, 255);
+    }
+
+    private bool FillThinRectangle(Vector2 lo, Vector2 hi, int color, int opacity)
+    {
         if (hi.X - lo.X >= 1 && hi.Y - lo.Y >= 1) return false;
         // Preserve the ordinary center-sampled fill whenever it produces pixels.
         // Recover area coverage for rules that would disappear between samples.
@@ -545,8 +717,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             {
                 if (_clip != null && !_clip.Contains(x, y, _image.Width)) continue;
                 float width = Math.Min(hi.X, x+1) - Math.Max(lo.X, x);
-                int alpha = (int)MathF.Round(255 * width * height);
-                if (alpha > 0) Pixel(x, y, _color, alpha);
+                int alpha = (int)MathF.Round(opacity * width * height);
+                if (alpha > 0) Pixel(x, y, color, alpha);
             }
         }
         return true;
@@ -582,10 +754,31 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             int top = Boundary(lo.Y, _image.Height), bottom = Boundary(hi.Y, _image.Height);
             return _clip?.Intersect(left, top, right, bottom) ?? new PdfClip(left, top, right, bottom);
         }
-        Spend((long)_image.Width * _image.Height);
-        var mask = new byte[_image.Width * _image.Height];
-        Fill(rule, mask);
-        return new PdfClip(0, 0, _image.Width, _image.Height, mask);
+        return PathMask(rule);
+    }
+
+    private PdfClip PathMask(bool evenOdd)
+    {
+        var lo = new Vector2(float.PositiveInfinity);
+        var hi = new Vector2(float.NegativeInfinity);
+        foreach (var path in _paths)
+        foreach (var point in path)
+        {
+            lo = Vector2.Min(lo, point);
+            hi = Vector2.Max(hi, point);
+        }
+        int left = Math.Max(_clip?.Left ?? 0, Boundary(lo.X, _image.Width));
+        int right = Math.Min(_clip?.Right ?? _image.Width, Boundary(hi.X, _image.Width));
+        int top = Math.Max(_clip?.Top ?? 0, Boundary(lo.Y, _image.Height));
+        int bottom = Math.Min(_clip?.Bottom ?? _image.Height, Boundary(hi.Y, _image.Height));
+        if (right <= left || bottom <= top) return new PdfClip(left, top, left, top);
+        int length = checked((right - left) * (bottom - top));
+        Spend(length);
+        if (length > _streamBudget) throw new InvalidDataException("Path mask exceeds render budget.");
+        var mask = new byte[length];
+        var clip = new PdfClip(left, top, right, bottom, mask, left, top, right - left);
+        Fill(evenOdd, mask, clip);
+        return clip;
     }
 
     private void Shade(string name)
@@ -620,10 +813,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         var shading = new PdfShading(document, settings, f => ReadStream(f).Bytes);
         if (!Matrix3x2.Invert(_transform, out var inverse)) return;
-        for (int y = 0; y < _image.Height; y++)
+        int left = _clip?.Left ?? 0, right = _clip?.Right ?? _image.Width;
+        for (int y = _clip?.Top ?? 0; y < (_clip?.Bottom ?? _image.Height); y++)
         {
-            Spend(_image.Width);
-            for (int x = 0; x < _image.Width; x++)
+            Spend(right - left);
+            for (int x = left; x < right; x++)
             {
                 if (_clip != null && !_clip.Contains(x, y, _image.Width)) continue;
                 var point = Vector2.Transform(new(x + .5f, y + .5f), inverse);
@@ -646,8 +840,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             switch (key)
             {
-                case "/Type": break;
-                case "/SA" or "/OP" or "/op" when Equals(document.Resolve(value), "false"): break;
+                case "/Type" or "/Name" or "/AAPL:AA": break;
+                // The screen surface is continuous-tone RGB. It has no device halftone or ink separations.
+                case "/OP" or "/op" when document.Resolve(value) is "true" or "false": break;
+                case "/OPM" when document.Number(value) is 0 or 1: break;
+                case "/HT" or "/HT2" when Equals(document.Resolve(value), "/Default"): break;
+                case "/RI" when document.Resolve(value) is string intent && intent.StartsWith('/'): break;
+                case "/SA" when document.Resolve(value) is "true" or "false": break;
                 case "/TR" when Equals(document.Resolve(value), "/Identity"): break;
                 case "/TR2" when document.Resolve(value) is "/Identity" or "/Default": break;
                 // Black generation and undercolor removal apply when converting into process CMYK;
@@ -719,6 +918,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             FillRgb(child._image.Buffer, backdrop);
         }
         child.DrawForm(header, contents);
+        UsesRgbGroupApproximation |= child.UsesRgbGroupApproximation;
         _budget = child._budget;
         _streamBudget = child._streamBudget + 3L * pixels;
         var coverage = child._groupOpacity ?? new byte[pixels];
@@ -848,7 +1048,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         return pieces;
     }
 
-    private void StrokeOutline(Matrix3x2 transform)
+    private void StrokeOutline(Matrix3x2 transform, Action? flush = null)
     {
         if (_stroke.Width < 0 || _stroke.MiterLimit < 1 || _stroke.Cap is < 0 or > 2 || _stroke.Join is < 0 or > 2)
             throw new InvalidDataException("Invalid line style.");
@@ -861,6 +1061,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
         void Polygon(params Vector2[] points)
         {
+            if (_pathPoints > 240_000) flush?.Invoke();
             Spend(points.Length);
             double area = 0;
             for (int i = 0; i < points.Length; i++)
@@ -872,10 +1073,12 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             AddSubpath(points.Select(p => Vector2.Transform(p, matrix)).ToList());
         }
 
+        float deviceRadius = radius * (new Vector2(matrix.M11, matrix.M12).Length() + new Vector2(matrix.M21, matrix.M22).Length());
+        // Four sides keep radial error below a tenth of a pixel for a subpixel join.
+        int minimum = deviceRadius <= .5f ? 4 : 12;
+        int steps = (int)Math.Clamp(MathF.Ceiling(MathF.PI * MathF.Sqrt(deviceRadius * 2)), minimum, 512);
         void Disk(Vector2 center)
         {
-            float deviceRadius = radius * (new Vector2(matrix.M11, matrix.M12).Length() + new Vector2(matrix.M21, matrix.M22).Length());
-            int steps = (int)Math.Clamp(MathF.Ceiling(MathF.PI * MathF.Sqrt(deviceRadius * 2)), 12, 512);
             var vertices = new Vector2[steps];
             for (int i = 0; i < steps; i++)
             {
@@ -929,8 +1132,25 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 var before = normals[(i + segments - 1) % segments];
                 var after = normals[i];
                 if (before == after) continue;
-                if (_stroke.Join == 1) { Disk(p); continue; }
-                if (before.X * after.Y - before.Y * after.X > 0) { before = -before; after = -after; }
+                float cross = before.X * after.Y - before.Y * after.X;
+                if (cross > 0) { before = -before; after = -after; }
+                if (_stroke.Join == 1)
+                {
+                    if (cross == 0) { Disk(p); continue; }
+                    float sweep = MathF.Atan2(cross, Vector2.Dot(before, after));
+                    int pieces = Math.Max(1, (int)MathF.Ceiling(Math.Abs(sweep) * steps / MathF.Tau));
+                    var fan = new Vector2[pieces + 2];
+                    fan[0] = p;
+                    fan[1] = p + before;
+                    for (int j = 1; j < pieces; j++)
+                    {
+                        var (sin, cos) = MathF.SinCos(sweep * j / pieces);
+                        fan[j + 1] = p + new Vector2(before.X * cos - before.Y * sin, before.X * sin + before.Y * cos);
+                    }
+                    fan[^1] = p + after;
+                    Polygon(fan);
+                    continue;
+                }
                 var mid = (before + after) / 2;
                 float squared = mid.LengthSquared();
                 if (_stroke.Join == 0 && squared > 0 && radius / MathF.Sqrt(squared) <= _stroke.MiterLimit)
@@ -942,18 +1162,114 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void Stroke()
     {
-        StrokeOutline(_transform);
+        bool cappedSegment = _stroke.Cap == 1 && _stroke.Dash is not { Length: > 0 } &&
+            _paths.Count == 1 && _paths[0].Count == 2;
+        byte[]? strokeMask = null;
+        void FlushOutline()
+        {
+            // Stroke polygons share a winding. Union each batch before applying opacity once.
+            if (strokeMask == null)
+            {
+                int length = checked(_image.Width * _image.Height);
+                if (length > _streamBudget) throw new InvalidDataException("Stroke mask exceeds render budget.");
+                _streamBudget -= length;
+                Spend(length);
+                strokeMask = new byte[length];
+            }
+            Fill(false, strokeMask);
+            ClearPath();
+        }
+        StrokeOutline(_transform, _pathPoints > 1000 && !_components.Stroke.IsPattern ? FlushOutline : null);
         var fillSpace = _components.Fill;
         _components.Fill = _components.Stroke;
         int fillColor = _color;
         int fillAlpha = _alpha.Fill;
         _alpha.Fill = _alpha.Stroke;
         _color = _stroke.Color;
-        Fill(false);
+        // The two round caps are separate outlines. Preserve a subpixel rule even when its
+        // body and both caps miss every pixel center.
+        float width = _stroke.Width * MathF.Max(new Vector2(_transform.M11, _transform.M12).Length(),
+            new Vector2(_transform.M21, _transform.M22).Length());
+        if (strokeMask != null)
+        {
+            FlushOutline();
+            if (_visible && _components.Fill.Tint?.Invisible != true)
+                for (int y = 0; y < _image.Height; y++)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    for (int x = 0; x < _image.Width; x++)
+                        if (strokeMask[y * _image.Width + x] != 0) Pixel(x, y, _color);
+                }
+            _streamBudget += strokeMask.Length;
+        }
+        else if (width is > 0 and < 1 && _visible && !_components.Fill.IsPattern &&
+            _components.Fill.Tint?.Invisible != true && _paths.Count > 0 && _image.Width <= 32768)
+            FillFineStroke();
+        else if (!(cappedSegment && _paths.Count == 3 && _visible && !_components.Fill.IsPattern &&
+              _components.Fill.Tint?.Invisible != true && FillThinRectangle(_paths[0])))
+            Fill(false);
         _alpha.Fill = fillAlpha;
         _color = fillColor;
         _components.Fill = fillSpace;
         ClearPath();
+    }
+
+    // Integrate horizontal coverage of the complete outline so overlapping caps and joins paint only once.
+    private void FillFineStroke()
+    {
+        const int samples = 8;
+        int left = _clip?.Left ?? 0, right = _clip?.Right ?? _image.Width;
+        if (left >= right) return;
+        float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+        foreach (var path in _paths)
+        foreach (var point in path)
+        {
+            minY = Math.Min(minY, point.Y);
+            maxY = Math.Max(maxY, point.Y);
+        }
+        int first = (int)Math.Clamp(MathF.Floor(minY), _clip?.Top ?? 0, _clip?.Bottom ?? _image.Height);
+        int end = (int)Math.Clamp(MathF.Ceiling(maxY), _clip?.Top ?? 0, _clip?.Bottom ?? _image.Height);
+        if (first >= end) return;
+        Spend(_pathPoints * (1L + BitOperations.Log2((uint)_pathPoints)));
+        var edges = new PdfScanEdges(_paths);
+        var area = _strokeCoverage;
+        if (area == null || area.Length < right) area = _strokeCoverage = new float[right];
+        for (int y = first; y < end; y++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            int lo = right, hi = left;
+            for (int sample = 0; sample < samples; sample++)
+            {
+                _fillHits.Clear();
+                edges.Intersections(y + (sample + .5f) / samples, _fillHits);
+                Spend(1 + _fillHits.Count);
+                _fillHits.Sort();
+                int winding = 0;
+                float start = 0;
+                foreach (var (x, direction) in _fillHits)
+                {
+                    if (winding == 0) start = Math.Clamp(x, left, right);
+                    winding += direction;
+                    if (winding != 0) continue;
+                    float stop = Math.Clamp(x, left, right);
+                    if (stop <= start) continue;
+                    int from = (int)start, until = (int)MathF.Ceiling(stop);
+                    Spend(until - from);
+                    lo = Math.Min(lo, from);
+                    hi = Math.Max(hi, until);
+                    for (int col = from; col < until; col++)
+                        area[col] += MathF.Min(stop, col + 1) - MathF.Max(start, col);
+                }
+            }
+            Spend(Math.Max(0, hi - lo));
+            for (int x = lo; x < hi; x++)
+            {
+                int opacity = (int)MathF.Round(area[x] * (255f / samples));
+                area[x] = 0;
+                if (opacity > 0 && (_clip == null || _clip.Contains(x, y, _image.Width)))
+                    Pixel(x, y, _color, Math.Min(255, opacity));
+            }
+        }
     }
 
     private PdfFont CurrentFont()
@@ -997,7 +1313,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             float scale = _style.Size / font.UnitsPerEm;
             var vertical = font.Vertical ? font.VerticalMetrics(code) : default;
             var origin = new Vector2(-vertical.X * _style.Size * _style.HorizontalScale / 1000, _style.Rise - vertical.Y * _style.Size / 1000);
-            var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale, scale) * Matrix3x2.CreateTranslation(origin) * _textMatrix * _transform;
+            var matrix = Matrix3x2.CreateScale(scale * _style.HorizontalScale * font.OutlineWidthScale, scale) * Matrix3x2.CreateTranslation(origin) * _textMatrix * _transform;
             Vector2 Map(Vector2 p) => Vector2.Transform(p, matrix);
             if (_style.Mode != 3)
             {
@@ -1096,14 +1412,17 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         object normal = document.Dictionary(appearance)["/N"];
         var dictionary = document.Dictionary(normal);
-        if (!Equals(dictionary.GetValueOrDefault("/Subtype"), "/Form"))
+        if (!dictionary.ContainsKey("/BBox") && !Equals(dictionary.GetValueOrDefault("/Subtype"), "/Form"))
         {
-            if (!annotation.TryGetValue("/AS", out var state) || !dictionary.TryGetValue((string)document.Resolve(state), out var selected))
+            string? state = annotation.TryGetValue("/AS", out var entry) ? document.Resolve(entry) as string : null;
+            if (state == "/Off" && !dictionary.ContainsKey(state) && Equals(annotation.GetValueOrDefault("/Subtype"), "/Widget"))
+                return;
+            if (state == null || !dictionary.TryGetValue(state, out var selected))
                 throw new NotSupportedException("Missing selected annotation appearance.");
             normal = selected;
         }
         var (header, bytes) = ReadStream(normal);
-        if (!Equals(header.GetValueOrDefault("/Subtype"), "/Form")) throw new InvalidDataException("Invalid appearance stream.");
+        if (header.TryGetValue("/Subtype", out var subtype) && !Equals(subtype, "/Form")) throw new InvalidDataException("Invalid appearance stream.");
         var (a, b) = Box(header["/BBox"]);
         var matrix = FormMatrix(header);
         Vector2[] corners = [Vector2.Transform(a,matrix),Vector2.Transform(b,matrix),
@@ -1868,6 +2187,41 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             document.Number(m[3]), document.Number(m[4]), document.Number(m[5]));
     }
 
+    private bool GroupGray(Dictionary<string, object> settings, bool inherited)
+    {
+        if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency"))
+            throw new NotSupportedException("Unsupported group type.");
+        if (!settings.TryGetValue("/CS", out var entry)) return inherited;
+        object space = ResolveColorSpace(entry);
+        if (Equals(space, "/DeviceGray")) return true;
+        if (Equals(space, "/DeviceRGB")) return false;
+        if (Equals(space, "/DeviceCMYK") && document.PreviewSubstitutions != null)
+        {
+            UsesRgbGroupApproximation = true;
+            return false;
+        }
+        if (space is List<object> { Count: 2 } icc && Equals(icc[0], "/ICCBased") &&
+            PdfSampledImage.ChannelCount(document, space) == 3)
+        {
+            if (ColorProfile(icc[1], 3).IsSrgb) return false;
+            if (document.PreviewSubstitutions != null)
+            {
+                UsesRgbGroupApproximation = true;
+                return false;
+            }
+        }
+        throw new NotSupportedException("Unsupported transparency group blending space.");
+    }
+
+    private PdfRgbProfile ColorProfile(object reference, int channels)
+    {
+        if (_profiles.TryGetValue(reference, out var profile)) return profile;
+        if (_profiles.Count >= 256) throw new InvalidDataException("Page ICC profile limit exceeded.");
+        profile = PdfRgbProfile.Load(document, reference, channels, v => ReadStream(v).Bytes);
+        _profiles.Add(reference, profile);
+        return profile;
+    }
+
     private bool GroupFlag(Dictionary<string,object> settings, string key) =>
         settings.TryGetValue(key, out var entry) && document.Resolve(entry) switch
         {
@@ -1884,10 +2238,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             var settings = document.Dictionary(group);
             isolated = GroupFlag(settings, "/I");
             knockout = GroupFlag(settings, "/K");
-            if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
-                settings.TryGetValue("/CS", out var space) && ResolveColorSpace(space) is not ("/DeviceRGB" or "/DeviceGray"))
-                throw new NotSupportedException("Unsupported transparency group blending space.");
-            if (settings.TryGetValue("/CS", out var groupSpace)) gray = Equals(ResolveColorSpace(groupSpace), "/DeviceGray");
+            gray = GroupGray(settings, gray);
         }
         if (++_formDepth > 32) throw new InvalidDataException("Form nesting limit exceeded.");
         if (_inText || _paths.Count > 0 || _clipRule != null) throw new NotSupportedException("Form inside an unfinished drawing operation.");
@@ -1914,6 +2265,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 int count=0;
                 for (string token=reader.Token();;token=reader.Token())
                 {
+                    if (count == 0 && token.Length == 0) break; // An empty CharProc paints no marks.
                     if (token=="d0" && count==2 || token=="d1" && count==6) break;
                     if (++count>6) throw new InvalidDataException("Invalid Type 3 glyph metrics.");
                     PdfDocument.ParseNumber(token);
@@ -1940,14 +2292,29 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var baseOpacity = isolated ? null : _knockout ? _initialOpacity : backdropOpacity;
         int baseAlpha = isolated ? 0 : _knockout ? _initialAlpha : 255;
         bool needShape = _knockout || parentShape != null;
-        int pixels = checked(backdrop.Width * backdrop.Height);
+        // Knockout groups retain the original coordinate system for their initial backdrop.
+        var savedClip = _clip;
+        var savedTransform = _transform;
+        var savedDefault = _defaultMatrix;
+        bool crop = !knockout && !_knockout && _clip != null;
+        int left = crop ? _clip!.Left : 0, top = crop ? _clip!.Top : 0;
+        int width = crop ? _clip!.Right - left : backdrop.Width;
+        int height = crop ? _clip!.Bottom - top : backdrop.Height;
+        if (width <= 0 || height <= 0) return;
+        int pixels = checked(width * height);
+        if (crop)
+        {
+            _clip = savedClip!.LocalMask(backdrop.Width);
+            _transform *= Matrix3x2.CreateTranslation(-left, -top);
+            _defaultMatrix *= Matrix3x2.CreateTranslation(-left, -top);
+        }
         // Count every concurrent offscreen surface against the page stream allocation ceiling.
         bool independentAlpha = !isolated && (baseOpacity != null || baseAlpha != 255);
         long bytes = (4L + (needShape ? 1 : 0) + (independentAlpha ? 1 : 0)) * pixels;
         if (_streamBudget < bytes) throw new InvalidDataException("Transparency group exceeds render budget.");
         _streamBudget -= bytes;
         Spend(pixels);
-        var surface = new RasterImage(backdrop.Width, backdrop.Height);
+        var surface = new RasterImage(width, height);
         var opacity = new byte[pixels];
         var shape = needShape ? new byte[pixels] : null;
         _groupShape = shape;
@@ -1960,8 +2327,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         else
         {
-            baseImage?.Buffer.CopyTo(surface.Buffer, 0);
-            _groupOpacity = baseOpacity != null ? (byte[])baseOpacity.Clone() : independentAlpha ? new byte[pixels] : null;
+            _groupOpacity = independentAlpha ? new byte[pixels] : null;
+            for (int y = 0; y < height; y++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                int offset = (top + y) * backdrop.Width + left;
+                if (baseImage != null) baseImage.Buffer.AsSpan(offset * 3, width * 3).CopyTo(surface.Buffer.AsSpan(y * width * 3));
+                if (baseOpacity != null) baseOpacity.AsSpan(offset, width).CopyTo(_groupOpacity.AsSpan(y * width));
+            }
             _groupContribution = opacity;
         }
         _softMask = null;
@@ -1971,6 +2344,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             for (int i=0;i<surface.Buffer.Length;i+=3)
                 surface.Buffer[i]=surface.Buffer[i+1]=surface.Buffer[i+2]=(byte)Luma(surface.Buffer[i],surface.Buffer[i+1],surface.Buffer[i+2]);
         Execute(new PdfReader(contents, document.Budget));
+        _clip = savedClip;
+        _transform = savedTransform;
+        _defaultMatrix = savedDefault;
         _groupShape = parentShape;
         (_knockout, _initialBackdrop, _initialOpacity, _initialAlpha) = parentState;
         _image = backdrop;
@@ -1985,7 +2361,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 int pixel = y * surface.Width + x;
                 if (opacity[pixel] == 0)
                 {
-                    if (shape?[pixel] == 1) Pixel(x, y, 0, 0);
+                    if (shape?[pixel] == 1) Pixel(x + left, y + top, 0, 0);
                     continue;
                 }
                 int i = 3 * pixel;
@@ -1994,37 +2370,23 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 {
                     // Remove the initial backdrop contribution before applying the group alpha.
                     int alpha = opacity[pixel];
-                    int weight = (baseOpacity?[pixel] ?? baseAlpha) * (255 - alpha);
+                    int parentPixel = (y + top) * backdrop.Width + x + left;
+                    int weight = (baseOpacity?[parentPixel] ?? baseAlpha) * (255 - alpha);
                     int divisor = 255 * alpha;
                     color = 0;
                     for (int channel = 0; channel < 3; channel++)
                     {
                         int composite = surface.Buffer[i + channel];
                         int background = baseImage == null ? 255 : gray
-                            ? Luma(baseImage.Buffer[i],baseImage.Buffer[i+1],baseImage.Buffer[i+2]) : baseImage.Buffer[i+channel];
+                            ? Luma(baseImage.Buffer[3*parentPixel],baseImage.Buffer[3*parentPixel+1],baseImage.Buffer[3*parentPixel+2]) : baseImage.Buffer[3*parentPixel+channel];
                         int numerator = composite * divisor + (composite - background) * weight;
                         color = (color << 8) | Math.Clamp((numerator + divisor / 2) / divisor, 0, 255);
                     }
                 }
-                Pixel(x, y, color, opacity[pixel]);
+                Pixel(x + left, y + top, color, opacity[pixel]);
             }
         }
         _streamBudget += bytes;
-    }
-
-    private PdfPaintSpace SelectPattern(PdfPaintSpace space, List<string> args, out int color)
-    {
-        if (args.Count != space.Channels + 1) throw new InvalidDataException("Invalid pattern color operands.");
-        int Byte(int i) => (int)MathF.Round(255 * Math.Clamp(PdfDocument.ParseNumber(args[i]), 0, 1));
-        color = space.Channels switch
-        {
-            0 => 0,
-            1 => Byte(0) * 0x010101,
-            3 => (Byte(0) << 16) | (Byte(1) << 8) | Byte(2),
-            4 => DeviceCmyk.ToRgb(Byte(0), Byte(1), Byte(2), Byte(3)),
-            _ => throw new InvalidDataException("Invalid pattern color space.")
-        };
-        return space with { Pattern = document.Dictionary(_resources["/Pattern"])[args[^1]] };
     }
 
     private void PaintPattern(object reference)
@@ -2049,7 +2411,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         float dx = Math.Abs(document.Number(header["/XStep"])), dy = Math.Abs(document.Number(header["/YStep"]));
         if (dx == 0 || dy == 0) throw new InvalidDataException("Invalid tiling pattern steps.");
         var (lo, hi) = Box(header["/BBox"]);
-        Vector2[] corners = [Vector2.Zero, new(_image.Width, 0), new(0, _image.Height), new(_image.Width, _image.Height)];
+        int left = _clip?.Left ?? 0, top = _clip?.Top ?? 0, right = _clip?.Right ?? _image.Width, bottom = _clip?.Bottom ?? _image.Height;
+        Vector2[] corners = [new(left, top), new(right, top), new(left, bottom), new(right, bottom)];
         var points = corners.Select(p => Vector2.Transform(p, inverse)).ToArray();
         int x0 = checked((int)Math.Floor((points.Min(p => p.X) - hi.X) / dx)), x1 = checked((int)Math.Ceiling((points.Max(p => p.X) - lo.X) / dx));
         int y0 = checked((int)Math.Floor((points.Min(p => p.Y) - hi.Y) / dy)), y1 = checked((int)Math.Ceiling((points.Max(p => p.Y) - lo.Y) / dy));
@@ -2077,9 +2440,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _paths.AddRange(paths);
     }
 
-    private PdfPaintSpace PaintSpace(string name)
+    private PdfPaintSpace PaintSpace(string name) => PaintSpace(ResolveColorSpace(name), true);
+
+    private PdfPaintSpace PaintSpace(object value, bool allowPattern)
     {
-        object value = ResolveColorSpace(name);
         if (value is List<object> {Count:4} indexed && Equals(indexed[0],"/Indexed"))
             return new(1,Palette:PdfSampledImage.Palette(document,indexed,v=>ReadStream(v).Bytes));
         if (value is List<object> {Count:2} cie && cie[0] is "/Lab" or "/CalGray" or "/CalRGB")
@@ -2092,28 +2456,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             var ink=new PdfTintSpace(document,tint,v=>ReadStream(v).Bytes);
             return new(ink.Channels,Tint:ink);
         }
-        if (Equals(value, "/Pattern")) return new(0, IsPattern: true);
-        if (value is List<object> { Count: 2 } patternSpace && Equals(patternSpace[0], "/Pattern"))
-        {
-            int count = document.Resolve(patternSpace[1]) switch
-            {
-                "/DeviceGray" => 1,
-                "/DeviceRGB" => 3,
-                "/DeviceCMYK" => 4,
-                _ => throw new NotSupportedException("Unsupported uncolored pattern base space.")
-            };
-            return new(count, IsPattern: true);
-        }
+        if (allowPattern && (Equals(value, "/Pattern") || value is List<object> { Count: 1 } colored && Equals(colored[0], "/Pattern")))
+            return new(0, IsPattern: true);
+        if (allowPattern && value is List<object> { Count: 2 } patternSpace && Equals(patternSpace[0], "/Pattern"))
+            return PaintSpace(ResolveColorSpace(patternSpace[1]), false) with { IsPattern = true };
         if (value is List<object> { Count: 2 } list && Equals(list[0], "/ICCBased"))
         {
             int channels = PdfSampledImage.ChannelCount(document, list);
-            if (!_profiles.TryGetValue(list[1], out var profile))
-            {
-                if (_profiles.Count >= 256) throw new InvalidDataException("Page ICC profile limit exceeded.");
-                profile = PdfRgbProfile.Load(document, list[1], channels, v => ReadStream(v).Bytes);
-                _profiles.Add(list[1], profile);
-            }
-            return new(channels, profile);
+            return new(channels, ColorProfile(list[1], channels));
         }
         return value switch
         {
@@ -2187,9 +2537,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (width < 1 || height < 1 || bits is not (1 or 2 or 4 or 8 or 16)) throw new InvalidDataException("Invalid inline image shape.");
             length = checked((int)((((long)width * channels * bits + 7) / 8) * height));
         }
-        var raw = reader.InlineSamples(length, outerFilter);
-        if (!_visible) return;
-        var decoded = PdfStreamFilters.Decode(document, header, raw, cancellation, ref _streamBudget);
+        var raw = reader.InlineSamples(document, header, length, outerFilter, _streamBudget, out var decodedFirst);
+        if (!_visible)
+        {
+            if (decodedFirst != null) _streamBudget -= decodedFirst.Length;
+            return;
+        }
+        var decoded = PdfStreamFilters.Decode(document, header, raw, cancellation, ref _streamBudget, decodedFirst);
         DrawImage(header, decoded);
     }
 
@@ -2210,9 +2564,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var objects = document.Dictionary(_resources["/XObject"]);
         if (!_visible) return;
         var reference=objects[name];
-        if (document.Layers!=null && document.Dictionary(reference).TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
-        var (header, samples) = ReadStream(reference);
-        if (document.Layers==null && header.ContainsKey("/OC")) throw new InvalidDataException("Missing optional-content configuration.");
+        var metadata = document.Dictionary(reference);
+        if (metadata.TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
+        bool reduce = false;
+        if (Equals(metadata.GetValueOrDefault("/Filter"), "/DCTDecode") && Equals(metadata.GetValueOrDefault("/Subtype"), "/Image") &&
+            !metadata.ContainsKey("/SMask") && !metadata.ContainsKey("/Mask"))
+        {
+            double w = document.Number(metadata["/Width"]), h = document.Number(metadata["/Height"]);
+            reduce = w * h >= 2_000_000 && w >= 16 * new Vector2(_transform.M11, _transform.M12).Length() &&
+                h >= 16 * new Vector2(_transform.M21, _transform.M22).Length();
+            if (reduce) Spend(checked((long)(w * h / 64)));
+        }
+        var (header, samples) = document.ReadStream(reference, cancellation, ref _streamBudget, ResolveColorSpace, reduce);
         if (Equals(header["/Subtype"], "/Form")) { DrawForm(header, samples); return; }
         if (!Equals(header["/Subtype"], "/Image")) throw new NotSupportedException("Unsupported XObject subtype.");
         DrawImage(header, samples);
@@ -2235,9 +2598,36 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         if (!Matrix3x2.Invert(_transform, out var inverse)) return;
         Vector2[] corners = [Point(0, 0), Point(1, 0), Point(0, 1), Point(1, 1)];
+        // TeX and printer drivers use a stretched one-pixel stencil for table borders.
+        if (image.Width == 1 && image.Height == 1 && mask == null && _transform.M12 == 0 && _transform.M21 == 0 &&
+            (Math.Abs(_transform.M11) < 1 || Math.Abs(_transform.M22) < 1))
+        {
+            int solid = image.Color(.5f, .5f, out int coverage);
+            if (coverage == 0 || FillThinRectangle(Vector2.Min(corners[0], corners[3]), Vector2.Max(corners[0], corners[3]),
+                    image.Stencil ? _color : solid, coverage)) return;
+        }
         int left = Boundary(corners.Min(p => p.X), _image.Width), right = Boundary(corners.Max(p => p.X), _image.Width);
         int top = Boundary(corners.Min(p => p.Y), _image.Height), bottom = Boundary(corners.Max(p => p.Y), _image.Height);
+        if (_clip != null)
+        {
+            left = Math.Max(left, _clip.Left);
+            right = Math.Min(right, _clip.Right);
+            top = Math.Max(top, _clip.Top);
+            bottom = Math.Min(bottom, _clip.Bottom);
+        }
+        if (left >= right || top >= bottom) return;
         Spend((long)(right - left) * (bottom - top));
+        if (mask == null && _transform.M12 == 0 && _transform.M21 == 0 &&
+            left == 0 && top == 0 && right == _image.Width && bottom == _image.Height)
+            image.ReduceForDisplay(Math.Abs(_transform.M11), Math.Abs(_transform.M22), _streamBudget, _budget, cancellation, Spend);
+        if (image.PackedRgb is { } rgb && mask == null && _softMask == null && _clip?.Mask == null &&
+            _alpha is (255, _, "/Normal") && !_grayBlend && _groupOpacity == null && _groupShape == null &&
+            _groupContribution == null && _transform.M12 == 0 && _transform.M21 == 0 &&
+            _transform.M11 > 0 && _transform.M22 < 0 && right - left <= 16384)
+        {
+            CopyRgbRows(image, rgb, inverse, left, top, right, bottom);
+            return;
+        }
         for (int y = top; y < bottom; y++)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -2258,4 +2648,45 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
         }
     }
+
+    private void CopyRgbRows(PdfSampledImage image, byte[] rgb, Matrix3x2 inverse, int left, int top, int right, int bottom)
+    {
+        // For an axis-aligned image the source column is independent of the destination row.
+        // Use the same pixel centers and rounding as the general sampler.
+        var columns = new int[right - left];
+        for (int x = left; x < right; x++)
+        {
+            float u = Vector2.Transform(new(x + .5f, top + .5f), inverse).X;
+            columns[x - left] = u >= 0 && u < 1 ? Math.Min((int)(u * image.Width), image.Width - 1) : -1;
+        }
+        int first = 0, end = columns.Length;
+        while (first < end && columns[first] < 0) first++;
+        while (end > first && columns[end - 1] < 0) end--;
+        if (first == end) return;
+
+        bool contiguous = true;
+        for (int x = first + 1; x < end; x++)
+            if (columns[x] != columns[first] + x - first) { contiguous = false; break; }
+        for (int y = top; y < bottom; y++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            float v = Vector2.Transform(new(left + .5f, y + .5f), inverse).Y;
+            if (!(v >= 0 && v < 1)) continue;
+            int sourceRow = Math.Min((int)((1 - v) * image.Height), image.Height - 1) * image.Width * 3;
+            int target = (y * _image.Width + left + first) * 3;
+            if (contiguous)
+            {
+                rgb.AsSpan(sourceRow + columns[first] * 3, (end - first) * 3).CopyTo(_image.Buffer.AsSpan(target));
+                continue;
+            }
+            for (int x = first; x < end; x++, target += 3)
+            {
+                int source = sourceRow + columns[x] * 3;
+                _image.Buffer[target] = rgb[source];
+                _image.Buffer[target + 1] = rgb[source + 1];
+                _image.Buffer[target + 2] = rgb[source + 2];
+            }
+        }
+    }
+
 }

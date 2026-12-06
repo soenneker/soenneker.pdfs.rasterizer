@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace Soenneker.Pdfs.Rasterizer;
@@ -11,6 +12,7 @@ internal sealed class PdfRgbProfile
 {
     private readonly IccLutProfile? _lookup;
     private readonly double[] _linear;
+    internal bool IsSrgb { get; }
     private static readonly double[] Thresholds = BuildThresholds();
     private static readonly byte[] LinearBuckets = BuildBuckets();
 
@@ -90,6 +92,7 @@ internal sealed class PdfRgbProfile
             }
             return;
         }
+        bool srgb = true;
         for (int c = 0; c < 3; c++)
         {
             string key = "rgb"[c].ToString();
@@ -104,11 +107,18 @@ internal sealed class PdfRgbProfile
                 {
                     double gain = 0;
                     for (int axis = 0; axis < 3; axis++) gain += ToSrgb[to, axis] * Fixed(xyz.Span, 8 + axis * 4);
-                    _linear[(c*256+sample)*3+to] = light * gain;
+                    double contribution = light * gain;
+                    _linear[(c*256+sample)*3+to] = contribution;
+                    // Compare all entries in the three separable 8-bit transfer tables.
+                    srgb &= Math.Abs(contribution - (c == to ? SrgbLinear[sample] : 0)) <= .001;
                 }
             }
         }
+        IsSrgb = srgb;
     }
+
+    private static readonly double[] SrgbLinear = Array.ConvertAll(Enumerable.Range(0, 256).ToArray(),
+        sample => sample / 255d <= .04045 ? sample / (255d * 12.92) : Math.Pow((sample / 255d + .055) / 1.055, 2.4));
 
     internal static PdfRgbProfile Load(PdfDocument document, object reference, int channels, Func<object, byte[]> readStream)
     {

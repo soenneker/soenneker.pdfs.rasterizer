@@ -13,6 +13,7 @@ internal sealed class PdfFont
     internal CffFont? Cff { get; }
     internal float UnitsPerEm => Outlines?.UnitsPerEm ?? 1000;
     internal TrueTypeFont TrueType => Outlines ?? throw new InvalidDataException("Missing TrueType outlines.");
+    internal float OutlineWidthScale { get; } = 1;
     internal bool Vertical { get; }
     private readonly Dictionary<int, (float Advance, float X, float Y)> _vertical = [];
     private readonly float _defaultY = 880, _defaultAdvance = -1000;
@@ -26,9 +27,11 @@ internal sealed class PdfFont
     private Dictionary<int, int>? _cidsByGlyph;
     private readonly Dictionary<int, float> _widths = new();
     private readonly float _defaultWidth;
+    private readonly float? _missingWidth;
     private readonly int[]? _simpleGlyphs;
     private readonly bool _standard;
     private readonly string? _substitutedFont;
+    private readonly Lazy<Dictionary<int, string>>? _identityUnicode;
 
     internal PdfFont(PdfDocument document, Dictionary<string, object> font, Func<object, byte[]> readStream)
     {
@@ -36,6 +39,16 @@ internal sealed class PdfFont
         if (Composite)
         {
             object encoding = document.Resolve(font["/Encoding"]);
+            if (encoding is ("/Identity-H" or "/Identity-V") && font.TryGetValue("/ToUnicode", out var unicodeMap))
+                _identityUnicode = new(() =>
+                {
+                    var map = new Dictionary<int, string>();
+                    PdfUnicodeMap.Read(document, unicodeMap, readStream, (bytes, text) =>
+                    {
+                        if (bytes.Length == 2) map[(bytes[0] << 8) | bytes[1]] = text;
+                    });
+                    return map;
+                });
             Vertical = Equals(encoding, "/Identity-V");
             if (encoding is not ("/Identity-H" or "/Identity-V"))
             {
@@ -116,6 +129,8 @@ internal sealed class PdfFont
             if (!_standard && font["/Subtype"] is not ("/TrueType" or "/Type1" or "/Type3")) throw new NotSupportedException("Unsupported font outline format.");
             if (font.TryGetValue("/Widths", out var widths))
             {
+                _missingWidth = font.TryGetValue("/FontDescriptor", out var descriptorRef) &&
+                    document.Dictionary(descriptorRef).TryGetValue("/MissingWidth", out var missing) ? document.Number(missing) : 0;
                 int first = Code(document.Number(font["/FirstChar"]));
                 foreach (var width in document.ArrayValue(widths)) _widths.Add(first++, document.Number(width));
             }
@@ -129,6 +144,12 @@ internal sealed class PdfFont
                 var name = (string)font["/BaseFont"];
                 var supplied = document.SuppliedFont(name);
                 Outlines = supplied == null ? StandardPdfFonts.Find(name) : new TrueTypeFont(supplied, false);
+                if (supplied == null && name is ("/ArialNarrow" or "/ArialNarrow-Bold"))
+                {
+                    OutlineWidthScale = .82f;
+                    if (document.PreviewSubstitutions != null)
+                        document.PreviewSubstitutions[name] = name.EndsWith("-Bold", StringComparison.Ordinal) ? "/Helvetica-Bold" : "/Helvetica";
+                }
                 if (Outlines == null)
                 {
                     if (document.PreviewSubstitutions == null) throw new NotSupportedException($"Unsupported unembedded font {name}.");
@@ -185,7 +206,9 @@ internal sealed class PdfFont
         }
         bool explicitEncoding = !Composite && font.ContainsKey("/Encoding");
         Outlines = new TrueTypeFont(outlines, !Composite && !explicitEncoding);
-        if (explicitEncoding) _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font["/Encoding"]));
+        if (!Composite && details.TryGetValue("/Flags", out var fontFlags) && ((int)document.Number(fontFlags) & 4) != 0)
+            _simpleGlyphs = Outlines.SymbolGlyphs();
+        if (explicitEncoding && _simpleGlyphs == null) _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font["/Encoding"]));
     }
 
     private static bool HasFontFile(Dictionary<string, object> descriptor) => descriptor.ContainsKey("/FontFile") || descriptor.ContainsKey("/FontFile2") || descriptor.ContainsKey("/FontFile3");
@@ -220,7 +243,7 @@ internal sealed class PdfFont
 
     internal float Width(int code) => _widths.TryGetValue(code, out var width) ? (Type3==null?width:1000*width*Type3.Matrix.M11) :
         Type3!=null ? 0 :
-        Composite ? _defaultWidth : _standard ? TrueType.Advance(Glyph(code)) : throw new NotSupportedException("Missing simple font width.");
+        Composite ? _defaultWidth : _missingWidth ?? (Outlines != null ? TrueType.Advance(Glyph(code)) * OutlineWidthScale : 0);
 
     internal int Glyph(int code)
     {
@@ -232,7 +255,11 @@ internal sealed class PdfFont
             return glyph;
         }
         if (Cff != null) return Cff.Glyph(code);
-        return _glyphMap == null ? code : BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * code));
+        int index = _glyphMap == null ? code : BinaryPrimitives.ReadUInt16BigEndian(_glyphMap.AsSpan(2 * code));
+        if (index < TrueType.GlyphCount) return index;
+        // Subsetters sometimes omit a nonbreaking space while retaining its CID and advance.
+        if (_identityUnicode?.Value.GetValueOrDefault(code) is " " or "\u00a0") return -1;
+        throw new InvalidDataException($"CID {code} refers to a missing TrueType glyph.");
     }
 
     private static int Code(float value) => value is >= 0 and <= 65535 && value == MathF.Truncate(value)

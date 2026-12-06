@@ -21,7 +21,7 @@ public sealed class PdfRasterizer
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(limits);
         limits.Validate();
-        using var bytes = new MemoryStream();
+        using var bytes = CreateInputBuffer(input, limits, cancellationToken);
         PdfDocument.CopyBounded(input, bytes, cancellationToken, limits.MaxInputBytes);
         _document = Parse(bytes, limits, cancellationToken);
     }
@@ -34,11 +34,11 @@ public sealed class PdfRasterizer
         ArgumentNullException.ThrowIfNull(input);
         limits ??= new PdfRasterizerLimits();
         limits.Validate();
-        cancellationToken.ThrowIfCancellationRequested();
-        using var bytes = new MemoryStream();
-        var buffer = new byte[Math.Min(81920, limits.MaxInputBytes + 1)];
+        using var bytes = CreateInputBuffer(input, limits, cancellationToken);
+        int expected = bytes.Capacity > 0 ? bytes.Capacity : limits.MaxInputBytes;
+        var buffer = new byte[Math.Min(81920, expected + 1)];
         int count;
-        while ((count = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        while ((count = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, limits.MaxInputBytes - bytes.Length + 1)), cancellationToken).ConfigureAwait(false)) > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (bytes.Length + count > limits.MaxInputBytes) throw new InvalidDataException("PDF input exceeds the byte limit.");
@@ -47,10 +47,19 @@ public sealed class PdfRasterizer
         return new PdfRasterizer(Parse(bytes, limits, cancellationToken));
     }
 
+    private static MemoryStream CreateInputBuffer(Stream input, PdfRasterizerLimits limits, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!input.CanSeek) return new MemoryStream();
+        long remaining = input.Length - input.Position;
+        if (remaining > limits.MaxInputBytes) throw new InvalidDataException("PDF input exceeds the byte limit.");
+        return new MemoryStream((int)Math.Max(0, remaining));
+    }
+
     private static PdfDocument Parse(MemoryStream bytes, PdfRasterizerLimits limits, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        try { return new PdfDocument(bytes.ToArray(), limits, cancellation); }
+        try { return new PdfDocument(bytes.Capacity == bytes.Length ? bytes.GetBuffer() : bytes.ToArray(), limits, cancellation); }
         catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF structure.", error); }
     }
 
@@ -104,11 +113,26 @@ public sealed class PdfRasterizer
         catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF page.", error); }
     }
 
-    /// <summary>Previews one page, reporting substitutions and page-level failures. Cancellation and invalid arguments propagate to the caller.</summary>
+    /// <summary>Renders a zero-based page with its longest edge at the requested pixel length, preserving aspect ratio.
+    /// The page crop, rotation and configured pixel ceiling apply.</summary>
+    public RasterImage RenderPageToSize(int pageIndex, int longestEdgePixels, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, PageCount);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(longestEdgePixels);
+        cancellationToken.ThrowIfCancellationRequested();
+        try { return new PageRenderer(_document.ForRender(cancellationToken), cancellationToken).Render(pageIndex, 72, longestEdgePixels); }
+        catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF page.", error); }
+    }
+
+    /// <summary>Previews one page, reporting substitutions, color approximations and page-level failures.
+    /// If the requested raster exceeds the pixel ceiling, the preview fits within that ceiling and a 2048-pixel longest edge.
+    /// Cancellation and invalid arguments propagate to the caller.</summary>
     public PdfPagePreview RenderPagePreview(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default) =>
         RenderPagePreview(pageIndex, dpi, 1, cancellationToken);
 
-    /// <summary>Previews a page with one to four samples per pixel axis. Resource ceilings apply to the intermediate raster.</summary>
+    /// <summary>Previews a page with one to four samples per pixel axis. Oversized intermediate rasters are fitted to
+    /// the pixel ceiling and a 2048-pixel longest edge before downsampling. Inspect ReducedPageSize on the result.</summary>
     public PdfPagePreview RenderPagePreview(int pageIndex, int dpi, int samplesPerAxis, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(samplesPerAxis, 1);
@@ -123,9 +147,10 @@ public sealed class PdfRasterizer
         try
         {
             var document = _document.ForRender(cancellationToken, substitutions);
-            var image = new PageRenderer(document, cancellationToken).Render(pageIndex, dpi * samplesPerAxis);
+            var renderer = new PageRenderer(document, cancellationToken);
+            var image = renderer.Render(pageIndex, dpi * samplesPerAxis, fitPreview: true);
             if (samplesPerAxis > 1) image = image.Downsample(samplesPerAxis, cancellationToken);
-            return new PdfPagePreview(pageIndex, image, null, diagnostics);
+            return new PdfPagePreview(pageIndex, image, null, diagnostics, renderer.ReducedPageSize, renderer.UsesRgbGroupApproximation);
         }
         catch (Exception error) when (error is InvalidDataException or NotSupportedException || IsSyntaxError(error))
         {

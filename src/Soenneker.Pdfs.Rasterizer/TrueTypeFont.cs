@@ -14,6 +14,7 @@ internal sealed class TrueTypeFont
     private readonly Dictionary<string, (int Offset, int Length)> _tables = new();
     private readonly ushort[] _glyphs = new ushort[256];
     internal int UnitsPerEm { get; }
+    internal int GlyphCount { get; }
 
     internal TrueTypeFont(byte[] bytes, bool byteMap)
     {
@@ -31,8 +32,23 @@ internal sealed class TrueTypeFont
             _tables.Add(name, (offset, length));
         }
         UnitsPerEm = U16(Table("head"), 18);
+        GlyphCount = U16(Table("maxp"), 4);
         if (UnitsPerEm == 0) throw new InvalidDataException("Invalid font units.");
         if (!byteMap) return;
+        if (SymbolGlyphs() is { } symbols)
+        {
+            for (int i = 0; i < symbols.Length; i++) _glyphs[i] = checked((ushort)symbols[i]);
+            return;
+        }
+        if (ReadMacRoman(_glyphs)) return;
+        var codes=new int[256];
+        for (int i=0;i<256;i++) codes[i]=i;
+        var mapped=MapUnicode(codes);
+        for (int i=0;i<256;i++) _glyphs[i]=checked((ushort)mapped[i]);
+    }
+
+    private bool ReadMacRoman(Span<ushort> glyphs)
+    {
         var cmap = Table("cmap");
         for (int i = 0; i < U16(cmap, 2); i++)
         {
@@ -43,19 +59,16 @@ internal sealed class TrueTypeFont
             switch (U16(mapping, 0))
             {
                 case 0:
-                    for (int code = 0; code < 256; code++) _glyphs[code] = mapping[6 + code];
-                    return;
+                    for (int code = 0; code < 256; code++) glyphs[code] = mapping[6 + code];
+                    return true;
                 case 6:
                     int first = U16(mapping, 6), entries = U16(mapping, 8);
                     for (int j = 0; j < entries && first + j < 256; j++)
-                        _glyphs[first + j] = (ushort)U16(mapping, 10 + 2 * j);
-                    return;
+                        glyphs[first + j] = (ushort)U16(mapping, 10 + 2 * j);
+                    return true;
             }
         }
-        var codes=new int[256];
-        for (int i=0;i<256;i++) codes[i]=i;
-        var mapped=MapUnicode(codes);
-        for (int i=0;i<256;i++) _glyphs[i]=checked((ushort)mapped[i]);
+        return false;
     }
 
     private ReadOnlySpan<byte> Table(string tag)
@@ -73,6 +86,24 @@ internal sealed class TrueTypeFont
         int count = U16(Table("hhea"), 34);
         if (count == 0) throw new InvalidDataException("Invalid font horizontal metrics.");
         return 1000f * U16(Table("hmtx"), 4 * Math.Min(glyph, count - 1)) / UnitsPerEm;
+    }
+
+    internal int[]? SymbolGlyphs()
+    {
+        var cmap = Table("cmap");
+        for (int i = 0; i < U16(cmap, 2); i++)
+        {
+            int pos = 4 + i * 8;
+            if (U16(cmap, pos) != 3 || U16(cmap, pos + 2) != 0) continue;
+            var table = cmap[checked((int)U32(cmap, pos + 4))..];
+            if (U16(table, 0) != 4) continue;
+            int segments = U16(table, 6) / 2;
+            int prefix = U16(table, 16 + 2 * segments) & 0xff00;
+            var codes = new int[256];
+            for (int j = 0; j < codes.Length; j++) codes[j] = prefix + j;
+            return MapFormatFour(table, codes);
+        }
+        return null;
     }
 
     internal int[] MapUnicode(int[] codes)
@@ -126,28 +157,46 @@ internal sealed class TrueTypeFont
                 return mapped;
             }
             if (format != 4) continue;
-            table = table[..U16(table, 2)];
-            int segments = U16(table, 6) / 2;
+            return MapFormatFour(table, codes);
+        }
+        Span<ushort> macGlyphs = stackalloc ushort[256];
+        macGlyphs.Clear();
+        if (ReadMacRoman(macGlyphs))
+        {
             var result = new int[codes.Length];
-            for (int j = 0; j < codes.Length; j++)
+            var macCodes = PdfFontEncoding.MacRoman;
+            for (int i = 0; i < codes.Length; i++)
             {
-                int code = codes[j];
-                if (code == 0) continue;
-                for (int k = 0; k < segments; k++)
-                {
-                    if (code > U16(table, 14 + k * 2)) continue;
-                    int start = U16(table, 16 + 2 * segments + k * 2);
-                    if (code < start) break;
-                    int delta = I16(table, 16 + 4 * segments + k * 2);
-                    int posRange = 16 + 6 * segments + k * 2, range = U16(table, posRange);
-                    int glyph = range == 0 ? code : U16(table, posRange + range + (code - start) * 2);
-                    result[j] = glyph == 0 ? 0 : (glyph + delta) & 65535;
-                    break;
-                }
+                int index = codes[i] == 0 ? -1 : macCodes.IndexOf(codes[i]);
+                if (index >= 0) result[i] = macGlyphs[index];
             }
             return result;
         }
         throw new NotSupportedException("Unsupported Unicode TrueType character map.");
+    }
+
+    private static int[] MapFormatFour(ReadOnlySpan<byte> table, int[] codes)
+    {
+        table = table[..U16(table, 2)];
+        int segments = U16(table, 6) / 2;
+        var result = new int[codes.Length];
+        for (int j = 0; j < codes.Length; j++)
+        {
+            int code = codes[j];
+            if (code == 0) continue;
+            for (int k = 0; k < segments; k++)
+            {
+                if (code > U16(table, 14 + k * 2)) continue;
+                int start = U16(table, 16 + 2 * segments + k * 2);
+                if (code < start) break;
+                int delta = I16(table, 16 + 4 * segments + k * 2);
+                int posRange = 16 + 6 * segments + k * 2, range = U16(table, posRange);
+                int glyph = range == 0 ? code : U16(table, posRange + range + (code - start) * 2);
+                result[j] = glyph == 0 ? 0 : (glyph + delta) & 65535;
+                break;
+            }
+        }
+        return result;
     }
 
     private int Offset(int glyph) => I16(Table("head"), 50) switch
@@ -161,6 +210,7 @@ internal sealed class TrueTypeFont
 
     internal void Draw(int glyph, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2> quadratic)
     {
+        if (glyph == -1) return;
         int components = 256;
         DrawOutline(glyph, Matrix3x2.Identity, 0, ref components, move, line, quadratic);
     }

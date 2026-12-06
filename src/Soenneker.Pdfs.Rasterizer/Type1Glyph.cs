@@ -113,6 +113,10 @@ internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnly
                 case 1: case 3: Count(2); break;
                 case 1201: case 1202: Count(6); break;
                 case 1200: Count(0); break;
+                case 15: // Obsolete Type 1 operator found in older embedded fonts.
+                    Pop();
+                    Pop();
+                    continue;
                 case 13: Count(2); _point = _bearing = new(a[0], 0); break;
                 case 1207: Count(4); _point = _bearing = new(a[0],a[1]); break;
                 case 4: Count(1); Move(0,a[0]); break;

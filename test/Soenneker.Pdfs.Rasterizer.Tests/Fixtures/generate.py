@@ -50,7 +50,50 @@ def single(name, ops, *, extra="", inherited="", contents="4 0 R", objects=(), c
                  stream(ops, compressed=compressed), *objects])
 
 
+def xfa_fixtures():
+    # Original script-free invoice. Its PDF page tree has one blank shell page.
+    template = """<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="Invoice" layout="tb"><pageSet><pageArea name="Page">
+      <medium short="160pt" long="240pt" orientation="landscape"/><contentArea x="10pt" y="32pt" w="220pt" h="72pt"/>
+      <draw x="10pt" y="6pt" w="200pt" h="16pt"><value><text>Invoice</text></value>
+      <font typeface="Helvetica" size="12pt"/></draw></pageArea></pageSet>
+      <subform layout="table" columnWidths="100pt 120pt"><subform name="Item" layout="row">
+      <occur min="0" max="-1"/><field name="Code" w="100pt" h="24pt"><ui><textEdit/></ui>
+      <font typeface="Helvetica" size="10pt"/></field><field name="Detail" w="120pt" h="24pt">
+      <ui><textEdit multiLine="1"/></ui><font typeface="Helvetica" size="10pt"/></field>
+      </subform></subform></subform></template>"""
+    config = '<config xmlns="http://www.xfa.org/schema/xci/3.0/"><present><pdf><dynamicRender>required</dynamicRender></pdf></present></config>'
+    for n in (0, 1, 4):
+        rows = "".join(f"<Item><Code>Item {i+1}</Code><Detail>Line {i+1}&#10;Saved value</Detail></Item>" for i in range(n))
+        data = f'<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><Invoice>{rows}</Invoice></xfa:data></xfa:datasets>'
+        if n == 1:
+            packets = "5 0 R"
+            streams = [stream('<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">' + config + template + data + '</xdp:xdp>')]
+        else:
+            packets = "[(config) 5 0 R (template) 6 0 R (datasets) 7 0 R]"
+            streams = [stream(config), stream(template), stream(data)]
+        write(f"xfa-invoice-{n}", [f"<< /Type /Catalog /Pages 2 0 R /NeedsRendering true /AcroForm << /Fields [] /XFA {packets} >> >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Contents 4 0 R >>", stream(""), *streams])
+
+def print_state_inline_image():
+    samples = zlib.compress(bytes([255, 0, 0]))
+    single("print-state-inline-image",
+           b"/GS gs /RelativeColorimetric ri q 16 0 0 16 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /Fl ID "
+           + samples + b" EI Q 0 g 24 0 16 16 re f",
+           extra="/Resources << /ExtGState << /GS 5 0 R >> >>",
+           objects=["<< /Type /ExtGState /Type /ExtGState /OPM 1 /op false /HT /Default /SA true >>"])
+
+
+def fine_stroke_clip():
+    single("fine-stroke-clip", "q 32 20 m 54 20 l 32 42 l h W n "
+           "q 26 22 32 18 re W n 1 0 0 rg 0 0 96 64 re f Q Q "
+           "0 G .25 w 8 12 m 72 12 l 78 18 l S")
+
+
 def preview_fixtures():
+    fine_stroke_clip()
+    print_state_inline_image()
+    xfa_fixtures()
     single("rectangular-clip-budget","q 4 4 80 48 re W n 8 8 8 8 re f Q "*12)
     single("mixed-rectangular-clips",
            "q 8 8 80 48 re 40 24 16 16 re W* n q 24 8 48 40 re W n 0 0 1 rg 0 0 96 64 re f "
@@ -1676,7 +1719,7 @@ def standard_font_reference(pdf, destination):
 def references(pattern="*.pdf"):
     with tempfile.TemporaryDirectory() as temporary:
         for pdf in sorted(ROOT.glob(pattern)):
-            if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
+            if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-", "xfa-")):
                 continue
             reference_pdf = pdf
             if pdf.stem.startswith("prefixed-index-"):

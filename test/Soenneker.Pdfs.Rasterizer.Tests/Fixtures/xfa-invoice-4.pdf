@@ -1,0 +1,59 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /NeedsRendering true /AcroForm << /Fields [] /XFA [(config) 5 0 R (template) 6 0 R (datasets) 7 0 R] >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 0  >>
+stream
+
+endstream
+endobj
+5 0 obj
+<< /Length 129  >>
+stream
+<config xmlns="http://www.xfa.org/schema/xci/3.0/"><present><pdf><dynamicRender>required</dynamicRender></pdf></present></config>
+endstream
+endobj
+6 0 obj
+<< /Length 827  >>
+stream
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="Invoice" layout="tb"><pageSet><pageArea name="Page">
+      <medium short="160pt" long="240pt" orientation="landscape"/><contentArea x="10pt" y="32pt" w="220pt" h="72pt"/>
+      <draw x="10pt" y="6pt" w="200pt" h="16pt"><value><text>Invoice</text></value>
+      <font typeface="Helvetica" size="12pt"/></draw></pageArea></pageSet>
+      <subform layout="table" columnWidths="100pt 120pt"><subform name="Item" layout="row">
+      <occur min="0" max="-1"/><field name="Code" w="100pt" h="24pt"><ui><textEdit/></ui>
+      <font typeface="Helvetica" size="10pt"/></field><field name="Detail" w="120pt" h="24pt">
+      <ui><textEdit multiLine="1"/></ui><font typeface="Helvetica" size="10pt"/></field>
+      </subform></subform></subform></template>
+endstream
+endobj
+7 0 obj
+<< /Length 405  >>
+stream
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><Invoice><Item><Code>Item 1</Code><Detail>Line 1&#10;Saved value</Detail></Item><Item><Code>Item 2</Code><Detail>Line 2&#10;Saved value</Detail></Item><Item><Code>Item 3</Code><Detail>Line 3&#10;Saved value</Detail></Item><Item><Code>Item 4</Code><Detail>Line 4&#10;Saved value</Detail></Item></Invoice></xfa:data></xfa:datasets>
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000168 00000 n 
+0000000225 00000 n 
+0000000312 00000 n 
+0000000362 00000 n 
+0000000543 00000 n 
+0000001422 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R  >>
+startxref
+1879
+%%EOF

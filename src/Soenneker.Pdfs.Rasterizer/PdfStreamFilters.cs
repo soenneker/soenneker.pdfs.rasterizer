@@ -8,8 +8,13 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal static class PdfStreamFilters
 {
-    internal static byte[] Decode(PdfDocument document, Dictionary<string, object> header, ReadOnlyMemory<byte> data, CancellationToken cancellation, ref long remaining)
+    internal static byte[] Decode(PdfDocument document, Dictionary<string, object> header, ReadOnlyMemory<byte> data, CancellationToken cancellation, ref long remaining, byte[]? decodedFirstFilter = null, bool reduceJpeg = false)
     {
+        if (Equals(header.GetValueOrDefault("/Subtype"), "/Image"))
+        {
+            ValidateImageDimensions(document, header);
+        }
+
         if (!header.TryGetValue("/Filter", out var entry))
         {
             Charge(ref remaining, data.Length);
@@ -39,14 +44,22 @@ internal static class PdfStreamFilters
                         earlyChange = int.Parse((string)document.Resolve(early), System.Globalization.CultureInfo.InvariantCulture);
                     decoded = PdfLegacyFilters.Lzw(data.Span, earlyChange, remaining, cancellation);
                     break;
+                case "/FlateDecode" when index == 0 && decodedFirstFilter != null:
+                case "/CCITTFaxDecode" when filters.Count == 1 && decodedFirstFilter != null:
+                    decoded = decodedFirstFilter;
+                    break;
                 case "/FlateDecode":
                     System.Runtime.InteropServices.MemoryMarshal.TryGetArray(data, out ArraySegment<byte> segment);
                     using (var source = new MemoryStream(segment.Array!, segment.Offset, segment.Count, false))
                     using (var inflater = new ZLibStream(source, CompressionMode.Decompress))
-                    using (var output = new MemoryStream())
                     {
-                        PdfDocument.CopyBounded(inflater, output, cancellation, remaining);
-                        decoded = output.ToArray();
+                        int? expected = null;
+                        if (index == filters.Count - 1 && Equals(header.GetValueOrDefault("/Subtype"), "/Image") &&
+                            (parameters.Count == 0 || document.Resolve(parameters[index]) is "null"))
+                        {
+                            expected = ImageSampleLength(document, header);
+                        }
+                        decoded = Inflate(inflater, data.Length, expected, remaining, cancellation);
                     }
                     break;
                 case "/JBIG2Decode":
@@ -98,7 +111,13 @@ internal static class PdfStreamFilters
                     if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
                         document.Dictionary(parameters[index]).TryGetValue("/ColorTransform", out var colorTransform))
                         transform = checked((int)document.Number(colorTransform));
-                    decoded = new JpegDecoder(data, width, height, channels, remaining, cancellation).Decode(transform);
+                    var jpeg = new JpegDecoder(data, width, height, channels, remaining, cancellation, reduceJpeg);
+                    decoded = jpeg.Decode(transform);
+                    if (reduceJpeg)
+                    {
+                        header["/Width"] = jpeg.OutputWidth.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        header["/Height"] = jpeg.OutputHeight.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
                     break;
                 case "/ASCII85Decode":
                     decoded = Ascii85(data.Span, remaining, cancellation);
@@ -111,6 +130,65 @@ internal static class PdfStreamFilters
             data = decoded;
         }
         return decoded;
+    }
+
+    internal static void ValidateImageDimensions(PdfDocument document, Dictionary<string, object> header)
+    {
+        double width = document.Number(header["/Width"]);
+        double height = document.Number(header["/Height"]);
+        if (width < 1 || height < 1 || width != Math.Truncate(width) || height != Math.Truncate(height))
+            throw new InvalidDataException("Invalid PDF image dimensions.");
+        if (width * height > document.Limits.MaxImagePixels)
+            throw new InvalidDataException("Embedded image pixel limit exceeded.");
+    }
+
+    private static int ImageSampleLength(PdfDocument document, Dictionary<string, object> header)
+    {
+        bool stencil = header.TryGetValue("/ImageMask", out var mask) && Equals(document.Resolve(mask), "true");
+        int bits = header.TryGetValue("/BitsPerComponent", out var bpc) ? checked((int)document.Number(bpc)) : stencil ? 1 : 0;
+        if (bits is not (1 or 2 or 4 or 8 or 16)) throw new NotSupportedException("Unsupported image bit depth.");
+        int channels = stencil ? 1 : PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"]));
+        long stride = ((long)document.Number(header["/Width"]) * channels * bits + 7) / 8;
+        return checked((int)(stride * (long)document.Number(header["/Height"])));
+    }
+
+    private static byte[] Inflate(Stream inflater, int compressedLength, int? expected, long remaining, CancellationToken cancellation)
+    {
+        long limit = Math.Min(64 * 1024 * 1024, remaining);
+        if (expected is int length)
+        {
+            if (length > limit) throw new InvalidDataException("Image exceeds the decoded stream limit.");
+            // Only reserve the entire result when the input already accounts for comparable storage.
+            // Highly compressed images grow incrementally as bytes actually arrive.
+            if (length <= 4L * compressedLength)
+            {
+                var bytes = GC.AllocateUninitializedArray<byte>(length);
+                int offset = 0;
+                while (offset < length)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    int read = inflater.Read(bytes.AsSpan(offset, Math.Min(65536, length - offset)));
+                    if (read == 0) throw new InvalidDataException("Truncated image samples.");
+                    offset += read;
+                }
+                // Rows are sized by the image dictionary. Some producers append unused samples.
+                return bytes;
+            }
+            using var image = new MemoryStream();
+            Span<byte> chunk = stackalloc byte[8192];
+            while (image.Length < length)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                int read = inflater.Read(chunk[..(int)Math.Min(chunk.Length, length - image.Length)]);
+                if (read == 0) throw new InvalidDataException("Truncated image samples.");
+                image.Write(chunk[..read]);
+            }
+            return image.Length == image.Capacity ? image.GetBuffer() : image.ToArray();
+        }
+
+        using var output = new MemoryStream();
+        PdfDocument.CopyBounded(inflater, output, cancellation, limit);
+        return output.Length == output.Capacity ? output.GetBuffer() : output.ToArray();
     }
 
     private static void Charge(ref long remaining, int amount)
@@ -127,7 +205,6 @@ internal static class PdfStreamFilters
         for (int i = 0; i < data.Length; i++)
         {
             if ((i & 4095) == 0) cancellation.ThrowIfCancellationRequested();
-            if (output.Length > limit || output.Length > 64 * 1024 * 1024) throw new InvalidDataException("ASCII85 stream exceeds limit.");
             byte c = data[i];
             if (c is 0 or 9 or 10 or 12 or 13 or 32) continue;
             if (c == '~' && i + 1 < data.Length && data[i + 1] == '>')
@@ -136,16 +213,16 @@ internal static class PdfStreamFilters
                 if (digits > 1)
                 {
                     for (int j = digits; j < 5; j++) value = value * 85 + 84;
-                    WriteGroup(output, value, digits - 1);
+                    WriteGroup(output, value, digits - 1, limit);
                 }
                 return output.ToArray();
             }
-            if (c == 'z' && digits == 0) { WriteGroup(output, 0, 4); continue; }
+            if (c == 'z' && digits == 0) { WriteGroup(output, 0, 4, limit); continue; }
             if (c < '!' || c > 'u') throw new InvalidDataException("Invalid ASCII85 character.");
             value = value * 85 + c - 33u;
             if (++digits == 5)
             {
-                WriteGroup(output, value, 4);
+                WriteGroup(output, value, 4, limit);
                 value = 0;
                 digits = 0;
             }
@@ -153,8 +230,9 @@ internal static class PdfStreamFilters
         throw new InvalidDataException("Missing ASCII85 end marker.");
     }
 
-    private static void WriteGroup(Stream output, ulong value, int count)
+    private static void WriteGroup(Stream output, ulong value, int count, long limit)
     {
+        if (output.Length + count > Math.Min(limit, 64 * 1024 * 1024)) throw new InvalidDataException("ASCII85 stream exceeds limit.");
         if (value > uint.MaxValue) throw new InvalidDataException("Invalid ASCII85 group.");
         for (int i = 0; i < count; i++) output.WriteByte((byte)(value >> (24 - i * 8)));
     }
@@ -203,6 +281,12 @@ internal static class PdfStreamFilters
         {
             cancellation.ThrowIfCancellationRequested();
             int filter = input[pos++];
+            if (filter == 0)
+            {
+                input.AsSpan(pos, stride).CopyTo(output.AsSpan(row));
+                pos += stride;
+                continue;
+            }
             for (int x = 0; x < stride; x++)
             {
                 int left = x >= bytesPerPixel ? output[row + x - bytesPerPixel] : 0;
@@ -210,7 +294,6 @@ internal static class PdfStreamFilters
                 int corner = row > 0 && x >= bytesPerPixel ? output[row + x - stride - bytesPerPixel] : 0;
                 int prediction = filter switch
                 {
-                    0 => 0,
                     1 => left,
                     2 => up,
                     3 => (left + up) / 2,

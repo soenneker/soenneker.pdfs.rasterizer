@@ -22,7 +22,7 @@ public sealed class RasterImage
             throw new InvalidDataException("Page must contain between 1 and 16,777,216 pixels.");
         Width = width;
         Height = height;
-        Buffer = new byte[checked(width * height * 3)];
+        Buffer = GC.AllocateUninitializedArray<byte>(checked(width * height * 3));
         Array.Fill(Buffer, (byte)255);
     }
 
@@ -138,14 +138,25 @@ public sealed class RasterImage
         output.Write(word);
     }
 
+    private static readonly uint[] CrcTable = CreateCrcTable();
+
+    private static uint[] CreateCrcTable()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < table.Length; i++)
+        {
+            uint crc = i;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xedb88320u);
+            table[i] = crc;
+        }
+        return table;
+    }
+
     private static uint UpdateCrc(uint crc, ReadOnlySpan<byte> bytes)
     {
         foreach (byte value in bytes)
-        {
-            crc ^= value;
-            for (int bit = 0; bit < 8; bit++)
-                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xedb88320u);
-        }
+            crc = CrcTable[(byte)(crc ^ value)] ^ (crc >> 8);
         return crc;
     }
 }

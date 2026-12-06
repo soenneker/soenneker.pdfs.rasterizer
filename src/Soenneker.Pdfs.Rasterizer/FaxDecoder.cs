@@ -24,6 +24,22 @@ internal sealed class FaxDecoder(ReadOnlyMemory<byte> input, CancellationToken c
         return DecodeRows(width, rows, k, blackIsOne, byteAligned, requireEol, budget);
     }
 
+    internal int FinishInline(PdfDocument document, Dictionary<string, object> options)
+    {
+        bool endOfBlock = !options.TryGetValue("/EndOfBlock", out var end) || !Equals(document.Resolve(end), "false");
+        int k = options.TryGetValue("/K", out var entry) ? checked((int)document.Number(entry)) : 0;
+        if (endOfBlock)
+        {
+            int markers = k < 0 ? 2 : 6;
+            for (int i = 0; i < markers; i++)
+            {
+                if (!TryEol()) throw new InvalidDataException("Missing inline fax end marker.");
+                if (k > 0 && Bit() != 1) throw new InvalidDataException("Invalid fax return-to-control tag.");
+            }
+        }
+        return (_bit + 7) / 8;
+    }
+
     internal byte[] DecodeMmr(int width, int rows, long budget) => DecodeRows(width, rows, -1, true, false, false, budget);
 
     internal void EndMmrPlane()

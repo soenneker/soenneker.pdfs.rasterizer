@@ -15,7 +15,7 @@ foreach (RasterImage page in pdf.Render(dpi: 144))
 }
 ```
 
-To render only page 3 of a document, call `pdf.RenderPage(pageIndex: 2, dpi: 144)`. The default `pdf.Render()` yields one image per page at 72 DPI and renders each page on demand.
+To render only page 3 of a document, call `pdf.RenderPage(pageIndex: 2, dpi: 144)`. To fit a thumbnail or preview to a pixel size, call `pdf.RenderPageToSize(pageIndex: 2, longestEdgePixels: 1600)`. It rounds the shorter edge to the nearest pixel and applies the page pixel limit before allocating the output. The default `pdf.Render()` yields one image per page at 72 DPI and renders each page on demand.
 
 The constructor reads from the current stream position and leaves the stream open. After construction, pages can be rendered repeatedly or concurrently. Page indices are zero-based. Each render returns an independent image. `Pixels` exposes packed RGB bytes with no row padding. Supply a cancellation token to `RenderPage` to cancel rendering.
 
@@ -38,11 +38,21 @@ The renderer works with a subset of PDF. Remaining gaps include password encrypt
 
 Symbol and Zapf Dingbats use bundled quadratic outlines derived from PDFium’s Foxit symbol fonts. The package includes their copyright notices under `licenses/`.
 
-For customer previews, call `RenderPagePreview(pageIndex, dpi, cancellationToken)` for each page. An overload accepts one to four samples per pixel axis for antialiasing. Inspect `Image`, `Failure` and `FontSubstitutions` on the result. A known page-level rendering failure leaves the image empty and other pages can still be requested. Opening an invalid document, invalid caller arguments and cancellation still raise exceptions. Preview rendering can substitute bundled Latin fonts for simple unembedded fonts using the PDF font descriptor. Missing symbolic fonts and forms that explicitly require dynamic layout produce an unavailable preview. The strict rendering APIs retain their missing-font exceptions.
+RGB output uses the composite screen appearance. The renderer accepts overprint flags, overprint mode, default halftones, stroke-adjustment hints and rendering-intent names. Press separations and halftone screens are outside its scope. Narrow Arial variants use horizontally scaled bundled outlines when the original font is unavailable.
+
+For customer previews, call `RenderPagePreview(pageIndex, dpi, cancellationToken)` for each page. An overload accepts one to four samples per pixel axis for antialiasing. Inspect `Image`, `Failure` and `FontSubstitutions` on the result. A known page-level rendering failure leaves the image empty and other pages can still be requested. Opening an invalid document, invalid caller arguments and cancellation still raise exceptions. Preview rendering can substitute bundled Latin fonts for simple unembedded fonts using the PDF font descriptor. Missing symbolic fonts and unsupported XFA features produce an unavailable preview. The strict rendering APIs retain their missing-font exceptions.
+
+### Dynamic XFA forms
+
+The library reads single-stream XDP and named XFA packet arrays. For supported dynamic forms it binds the saved datasets and lays out pages during opening. PageCount, page selection, previews and fitted renders use the generated pages. DPI changes only the raster scale.
+
+Supported layouts include positioned and top-to-bottom subforms, tables with fixed column widths, repeating rows, page breaks, and a single repeating page master with a content area. Text supports wrapping, alignment, captions, bundled standard fonts and matching fonts from the AcroForm resources. The renderer also supports solid rectangular borders and fills, square check buttons and single-selection dropdown labels.
+
+Scripts and calculations, saved form-state overrides, multiple page masters, arbitrary SOM expressions, rich XFA text and specialized widgets can produce an unsupported-layout diagnostic. When layout is unavailable, page indices refer to the PDF shell and preview requests report the failure. XML parsing prohibits DTDs and external entities. Layout observes the document's page, decoding and parsing budgets and caps generated instances and text lines.
 
 ## Resource limits
 
-The input and individual decoded streams are each limited to 64 MiB. A single render allows up to 16,777,216 output pixels, 128 MiB of decoded stream work, and a bounded drawing workload. Page trees, form recursion, and graphics state nesting have separate limits. Use `PdfRasterizerLimits` to lower the input, page count, pixel, decoded byte, parsed value, or drawing work ceiling. For uploads, `await PdfRasterizer.OpenAsync(input, limits, cancellationToken)` honors cancellation while reading and parsing. Pass a cancellation token separately for each render. Concurrent requests have independent budgets, so upload services should also bound worker concurrency and memory.
+The input and individual decoded streams are each limited to 64 MiB. `MaxImagePixels` limits each source image or mask before decoding, independently of output size. Its default is 67,108,864 pixels. Individual codecs may impose lower limits. A single render allows up to 16,777,216 output pixels, 128 MiB of decoded stream work, and a bounded drawing workload. Page trees, form recursion, and graphics state nesting have separate limits. Use `PdfRasterizerLimits` to lower the input, page count, pixel, decoded byte, parsed value, or drawing work ceiling. For uploads, `await PdfRasterizer.OpenAsync(input, limits, cancellationToken)` honors cancellation while reading and parsing. Pass a cancellation token separately for each render. Concurrent requests have independent budgets, so upload services should also bound worker concurrency and memory.
 
 ## Verification
 

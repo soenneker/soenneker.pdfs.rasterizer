@@ -9,8 +9,15 @@ internal static class PdfFontEncoding
 {
     private static readonly int[][] Encodings = [new int[256], new int[256], new int[256], new int[256], new int[256]];
     private static readonly string[][] GlyphNames = [new string[256], new string[256], new string[256], new string[256], new string[256]];
+    internal static ReadOnlySpan<int> MacRoman => Encodings[2];
     internal static string[] StandardGlyphNames => GlyphNames[0];
-    private static readonly Dictionary<string, int> Names = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, int> Names = new(StringComparer.Ordinal)
+    {
+        ["/dotlessj"] = 0x0237,
+        ["/ff"] = 0xFB00,
+        ["/ffi"] = 0xFB03,
+        ["/ffl"] = 0xFB04
+    };
 
     static PdfFontEncoding()
     {

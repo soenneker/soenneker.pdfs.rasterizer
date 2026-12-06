@@ -33,10 +33,12 @@ internal sealed class PdfDocument
     }
 
     internal byte[]? SuppliedFont(string name) => _suppliedFonts.GetValueOrDefault(name);
-    internal bool NeedsDynamicLayout { get; }
+    private readonly XfaPage[]? _xfaPages;
+    internal string? DynamicLayoutFailure { get; }
+    internal XfaPage? XfaPage(int index) => _xfaPages?[index];
     internal object? AcroForm { get; }
     internal Dictionary<string, string>? PreviewSubstitutions { get; private set; }
-    internal int Count => _pages.Count;
+    internal int Count => _xfaPages?.Length ?? _pages.Count;
 
     internal PdfRasterizerLimits Limits { get; }
     internal PdfParseBudget Budget { get; private set; }
@@ -72,6 +74,7 @@ internal sealed class PdfDocument
         if (!repaired) offset = (int)address;
         if (repaired) offset = FindFinalClassicTable(data, start);
         var revisions = new HashSet<int>();
+        var supplements = new HashSet<int>();
         var groups = new Dictionary<int, Dictionary<int, int>>();
         object? root = null;
         while (true)
@@ -79,7 +82,7 @@ internal sealed class PdfDocument
             if ((uint)offset >= data.Length || !revisions.Add(offset) || revisions.Count > 128)
                 throw new InvalidDataException("Invalid or cyclic PDF revision chain.");
             reader = new PdfReader(data, Budget, offset);
-            var trailer = reader.Token() == "xref" ? ReadClassicTable(reader, groups, revisions) : ReadCrossReferenceStream(offset, groups);
+            var trailer = reader.Token() == "xref" ? ReadClassicTable(reader, groups, supplements) : ReadCrossReferenceStream(offset, groups);
             if (repaired)
             {
                 if (reader.Token() != "startxref" || reader.Position != start + 9)
@@ -98,9 +101,20 @@ internal sealed class PdfDocument
             _layerProperties=Dictionary(layers);
             Layers=new(this,_layerProperties,new());
         }
-        NeedsDynamicLayout = catalog.TryGetValue("/NeedsRendering", out var dynamicLayout) && Equals(Resolve(dynamicLayout), "true");
+        bool needsLayout = catalog.TryGetValue("/NeedsRendering", out var dynamicLayout) && Equals(Resolve(dynamicLayout), "true");
         AcroForm = catalog.GetValueOrDefault("/AcroForm");
         Visit(catalog["/Pages"], new(), new(), 0);
+        if (AcroForm != null && Resolve(AcroForm) is Dictionary<string, object> form &&
+            form.TryGetValue("/XFA", out var source) && !Equals(source, "null"))
+        {
+            try
+            {
+                var packets = XfaPackets.Read(this, source, needsLayout, ref _xrefBudget);
+                if (needsLayout || packets.Dynamic) _xfaPages = XfaLayout.Build(this, packets);
+            }
+            catch (NotSupportedException e) { DynamicLayoutFailure = $"Unsupported XFA dynamic layout: {e.Message}"; }
+        }
+        else if (needsLayout && AcroForm != null) DynamicLayoutFailure = "Missing XFA dynamic layout data.";
         Budget = new(limits.MaxParsedValues, default);
     }
 
@@ -142,7 +156,7 @@ internal sealed class PdfDocument
         throw new InvalidDataException("Cannot locate the final PDF cross-reference table.");
     }
 
-    private Dictionary<string, object> ReadClassicTable(PdfReader reader, Dictionary<int, Dictionary<int, int>> groups, HashSet<int> revisions)
+    private Dictionary<string, object> ReadClassicTable(PdfReader reader, Dictionary<int, Dictionary<int, int>> groups, HashSet<int> supplements)
     {
         var records = new List<(int Number, int Generation, int Offset)>();
         string token;
@@ -168,9 +182,9 @@ internal sealed class PdfDocument
         if (trailer.TryGetValue("/XRefStm", out var stream))
         {
             int offset = checked(_offsetBase + Integer(stream));
-            if ((uint)offset >= _data.Length || !revisions.Add(offset)) throw new InvalidDataException("Invalid supplemental xref offset.");
+            if ((uint)offset >= _data.Length) throw new InvalidDataException("Invalid supplemental xref offset.");
             // Supplemental entries override the table in the same revision. Newer revisions still take precedence.
-            ReadCrossReferenceStream(offset, groups);
+            if (supplements.Add(offset)) ReadCrossReferenceStream(offset, groups);
         }
         foreach (var record in records)
         {
@@ -208,6 +222,7 @@ internal sealed class PdfDocument
             CountEntries(count);
             for (int number = first; number < end; number++)
             {
+                if ((number & 4095) == 0) Budget.Cancellation.ThrowIfCancellationRequested();
                 int type = w[0] == 0 ? 1 : Field(w[0]);
                 int value = Field(w[1]), extra = Field(w[2]);
                 if (!_indexed.Add(number)) continue;
@@ -288,6 +303,8 @@ internal sealed class PdfDocument
         return Open(reference).Value();
     }
     internal Dictionary<string, object> Dictionary(object value) => (Dictionary<string, object>)Resolve(value);
+    internal object? OptionalValue(object value) =>
+        value is PdfReference reference && !_compressed.ContainsKey(reference) && !_offsets.ContainsKey(reference) ? null : Resolve(value);
     internal List<object> ArrayValue(object value) => (List<object>)Resolve(value);
     internal float Number(object value) => ParseNumber((string)Resolve(value));
 
@@ -317,7 +334,7 @@ internal sealed class PdfDocument
         foreach (object child in ArrayValue(page["/Kids"])) Visit(child, defaults, visited, depth + 1);
     }
 
-    internal Dictionary<string, object> Page(int index) => _pages[index];
+    internal Dictionary<string, object> Page(int index) => _xfaPages == null ? _pages[index] : _xfaPages[index].Page;
 
     internal static void Reject(Dictionary<string, object> dict, params string[] keys)
     {
@@ -325,7 +342,7 @@ internal sealed class PdfDocument
             if (dict.ContainsKey(key)) throw new NotSupportedException($"Unsupported PDF feature {key}.");
     }
 
-    internal (Dictionary<string, object> Header, byte[] Bytes) ReadStream(object value, CancellationToken cancellation, ref long remaining, Func<object, object>? resolveColorSpace = null)
+    internal (Dictionary<string, object> Header, byte[] Bytes) ReadStream(object value, CancellationToken cancellation, ref long remaining, Func<object, object>? resolveColorSpace = null, bool reduceJpeg = false)
     {
         var reader = Open((PdfReference)value);
         var header = (Dictionary<string, object>)reader.Value();
@@ -333,18 +350,21 @@ internal sealed class PdfDocument
         if (resolveColorSpace != null && header.TryGetValue("/ColorSpace", out var space)) header["/ColorSpace"] = resolveColorSpace(space);
         int length = int.Parse((string)Resolve(header["/Length"]), CultureInfo.InvariantCulture);
         var raw = reader.Stream(length);
-        return (header, PdfStreamFilters.Decode(this, header, raw, cancellation, ref remaining));
+        return (header, PdfStreamFilters.Decode(this, header, raw, cancellation, ref remaining, reduceJpeg: reduceJpeg));
     }
+
+    internal byte[] ReadLayoutStream(object reference) => ReadStream(reference, Budget.Cancellation, ref _xrefBudget).Bytes;
 
     internal static void CopyBounded(Stream input, MemoryStream output, CancellationToken cancellation = default, long limit = 64 * 1024 * 1024)
     {
         Span<byte> buffer = stackalloc byte[8192];
         int count;
         cancellation.ThrowIfCancellationRequested();
-        while ((count = input.Read(buffer)) > 0)
+        limit = Math.Min(limit, 64 * 1024 * 1024);
+        while ((count = input.Read(buffer[..(int)Math.Min(buffer.Length, limit - output.Length + 1)])) > 0)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (output.Length + count > Math.Min(limit, 64 * 1024 * 1024)) throw new InvalidDataException("PDF input or decoded content exceeds the byte limit.");
+            if (output.Length + count > limit) throw new InvalidDataException("PDF input or decoded content exceeds the byte limit.");
             output.Write(buffer[..count]);
         }
     }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 
 namespace Soenneker.Pdfs.Rasterizer;
@@ -73,7 +74,7 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
                 if (c == '>')
                 {
                     if (high >= 0) bytes.WriteByte((byte)(high << 4));
-                    return Encoding.Latin1.GetString(bytes.ToArray());
+                    return Encoding.Latin1.GetString(bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
                 }
                 if (Space(c)) continue;
                 int digit = System.Uri.FromHex((char)c);
@@ -90,7 +91,7 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
                 if ((Position & 4095) == 0) budget.Scan(4096);
                 byte c = data[Position++];
                 if (c == '(') level++;
-                else if (c == ')' && --level == 0) return Encoding.Latin1.GetString(bytes.ToArray());
+                else if (c == ')' && --level == 0) return Encoding.Latin1.GetString(bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
                 if (c == '\\')
                 {
                     if (Position == _end) break;
@@ -169,7 +170,9 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
             for (string key = Token(); key != ">>"; key = Token())
             {
                 if (!key.StartsWith('/')) throw new InvalidDataException("Expected dictionary key.");
-                dict.Add(key, Value(depth + 1));
+                var value = Value(depth + 1);
+                if (!dict.TryAdd(key, value) && !(value is string name && name.StartsWith('/') && Equals(dict[key], name)))
+                    throw new InvalidDataException($"Conflicting or repeated PDF dictionary entry {key}.");
             }
             return dict;
         }
@@ -216,12 +219,37 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
         return token;
     }
 
-    internal ReadOnlyMemory<byte> InlineSamples(int? declaredLength, string? filter)
+    internal ReadOnlyMemory<byte> InlineSamples(PdfDocument document, Dictionary<string, object> header, int? declaredLength, string? filter, long remaining, out byte[]? decodedFirst)
     {
         if (Position >= _end || !Space(data[Position])) throw new InvalidDataException("Missing inline image separator.");
         if (data[Position++] == 13 && Position < _end && data[Position] == 10) Position++;
         var rest = data.AsSpan(Position, _end - Position);
-        int length = declaredLength ?? InlineEncodedLength(rest, filter);
+        PdfStreamFilters.ValidateImageDimensions(document, header);
+        decodedFirst = null;
+        int length;
+        if (declaredLength == null && filter == "/FlateDecode")
+        {
+            // On a seekable stream .NET 11 rewinds inflater read-ahead at end-of-stream.
+            // This locates EI without searching arbitrary binary data or inflating twice.
+            using var source = new MemoryStream(data, Position, rest.Length, false);
+            using var inflater = new ZLibStream(source, CompressionMode.Decompress, true);
+            using var output = new MemoryStream();
+            PdfDocument.CopyBounded(inflater, output, budget.Cancellation, remaining);
+            length = checked((int)source.Position);
+            budget.Scan(length);
+            decodedFirst = output.Length == output.Capacity ? output.GetBuffer() : output.ToArray();
+        }
+        else if (declaredLength == null && filter == "/CCITTFaxDecode")
+        {
+            object? options = header.TryGetValue("/DecodeParms", out var item) ? document.Resolve(item) : null;
+            if (options is List<object> list && list.Count == 1) options = document.Resolve(list[0]);
+            var settings = options is null or "null" ? new Dictionary<string, object>() : document.Dictionary(options);
+            var fax = new FaxDecoder(data.AsMemory(Position, rest.Length), budget.Cancellation);
+            decodedFirst = fax.Decode(document, header, settings, remaining);
+            length = fax.FinishInline(document, settings);
+            budget.Scan(length);
+        }
+        else length = declaredLength ?? InlineEncodedLength(rest, filter);
         if (length < 0 || length > rest.Length) throw new InvalidDataException("Truncated inline image.");
         var samples = data.AsMemory(Position, length);
         Position += length;

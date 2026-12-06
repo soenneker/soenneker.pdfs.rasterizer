@@ -7,18 +7,21 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class PdfSampledImage
 {
-    private readonly byte[] _samples;
+    private byte[] _samples;
     private readonly int[]? _palette;
     private readonly PdfRgbProfile? _profile;
     private readonly PdfTintSpace? _tint;
     private readonly PdfCalibratedColor? _calibrated;
-    private readonly int _bits, _maximum, _stride;
+    private readonly int _bits, _maximum;
+    private int _stride;
+    private readonly bool _plainSamples;
     private readonly float[] _decode;
     private readonly bool _directRgb;
     private readonly int[]? _keyMask;
-    internal int Width { get; }
-    internal int Height { get; }
+    internal int Width { get; private set; }
+    internal int Height { get; private set; }
     internal int Channels { get; }
+    internal byte[]? PackedRgb => _directRgb && !_interpolate && _profile == null && _opacity == null && _matte == null ? _samples : null;
     internal bool Stencil { get; }
     internal bool HasShapeMask => Stencil || _keyMask!=null || _tint?.Invisible==true;
     private readonly bool _interpolate;
@@ -63,7 +66,8 @@ internal sealed class PdfSampledImage
         _maximum = (1 << _bits) - 1;
         if (Width < 1 || Height < 1) throw new InvalidDataException("Invalid PDF image dimensions.");
         _stride = checked((int)(((long)Width * Channels * _bits + 7) / 8));
-        if ((long)_stride * Height != samples.Length) throw new InvalidDataException("Invalid image sample count.");
+        // Image dimensions define the usable rows. Some streams include their trailing line ending in Length.
+        if ((long)_stride * Height > samples.Length) throw new InvalidDataException("Truncated image samples.");
         _samples = samples;
         _decode = header.TryGetValue("/Decode", out var decode) ? doc.ArrayValue(decode).Select(doc.Number).ToArray()
             : _calibrated!=null ? Array.ConvertAll(_calibrated.Range,v=>(float)v) : _tint!=null ? Enumerable.Range(0,2*Channels).Select(i=>(float)(i%2)).ToArray() : _palette != null ? [0, _maximum] : Channels == 1 ? [0, 1] : Channels == 4 ? [0, 1, 0, 1, 0, 1, 0, 1] : [0, 1, 0, 1, 0, 1];
@@ -75,6 +79,45 @@ internal sealed class PdfSampledImage
         }
         _directRgb = _calibrated==null && _tint==null && Channels == 3 && _bits == 8 && _keyMask == null && _palette == null &&
             _decode[0] == 0 && _decode[1] == 1 && _decode[2] == 0 && _decode[3] == 1 && _decode[4] == 0 && _decode[5] == 1;
+        _plainSamples = space is ("/DeviceGray" or "/DeviceRGB") && _bits == 8 && !Stencil && _opacity == null &&
+            _profile == null && _keyMask == null && _decode[0] == 0 && _decode[1] == 1 && (Channels == 1 || _directRgb);
+    }
+
+    // Box-filter before reducing a scan. Point samples at thumbnail scale can lose entire stems of text.
+    internal void ReduceForDisplay(float displayWidth, float displayHeight, long availableBytes,
+        long availableWork, System.Threading.CancellationToken cancellation, Action<long> spend)
+    {
+        if (!_plainSamples || _matte != null) return;
+        while ((Width & 1) == 0 && (Height & 1) == 0 && Width / 2 >= displayWidth && Height / 2 >= displayHeight)
+        {
+            int width = Width / 2, height = Height / 2;
+            int stride = width * Channels;
+            int length = stride * height;
+            if (width == 0 || height == 0 || length > availableBytes || _samples.Length > availableWork) return;
+            spend(_samples.Length);
+            availableWork -= _samples.Length;
+            availableBytes -= length;
+            var reduced = GC.AllocateUninitializedArray<byte>(length);
+            for (int y = 0; y < height; y++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                int src = 2 * y * _stride;
+                int dest = y * stride;
+                for (int x = 0; x < width; x++, src += 2 * Channels)
+                {
+                    for (int c = 0; c < Channels; c++)
+                    {
+                        int i = src + c;
+                        reduced[dest++] = (byte)((_samples[i] + _samples[i + Channels] +
+                            _samples[i + _stride] + _samples[i + _stride + Channels] + 2) / 4);
+                    }
+                }
+            }
+            _samples = reduced;
+            Width = width;
+            Height = height;
+            _stride = stride;
+        }
     }
 
     internal static int ChannelCount(PdfDocument doc, object space) => space switch

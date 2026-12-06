@@ -7,7 +7,7 @@ using System.Threading;
 namespace Soenneker.Pdfs.Rasterizer;
 
 // Huffman-coded DCT frames (ITU-T T.81, Annexes B, C, F and G).
-internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int height, int channels, long budget, CancellationToken cancellation)
+internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int height, int channels, long budget, CancellationToken cancellation, bool blockAverage = false)
 {
     private static readonly int[] Zigzag = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
     private static readonly double[,] Basis = CreateBasis();
@@ -22,7 +22,8 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
     internal byte[] Decode(int? transform)
     {
         if (channels is not (1 or 3 or 4)) throw new NotSupportedException("Unsupported JPEG component count.");
-        if (width <= 0 || height <= 0 || (long)width * height > Math.Min(budget / channels, 16_777_216))
+        if (width <= 0 || height <= 0 || (long)width * height > 16_777_216 ||
+            (long)OutputWidth * OutputHeight * channels > budget)
             throw new InvalidDataException("JPEG exceeds its image budget.");
         if (Marker() != 0xd8) throw new InvalidDataException("Missing JPEG start marker.");
         while (_position < input.Length)
@@ -95,7 +96,7 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
         }
         _columns = (width + 8 * _maxH - 1) / (8 * _maxH);
         _rows = (height + 8 * _maxV - 1) / (8 * _maxV);
-        long storage = (long)width * height * channels;
+        long storage = (long)OutputWidth * OutputHeight * channels;
         foreach (var c in _components)
         {
             c.Width = (width * c.H + _maxH - 1) / _maxH;
@@ -103,9 +104,11 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
             c.BlocksWide = _columns * c.H;
             c.BlocksHigh = _rows * c.V;
             int length = checked(c.BlocksWide * c.BlocksHigh * 64);
-            storage += 3L * length;
+            int sampleLength = blockAverage ? length / 64 : length;
+            storage += (_progressive ? 2L * length : 0) + sampleLength;
             if (storage > 128L * 1024 * 1024) throw new InvalidDataException("JPEG frame exceeds decoder working memory.");
-            c.Blocks = new short[length];
+            if (_progressive) c.Blocks = new short[length];
+            else c.Samples = new byte[sampleLength];
             Array.Fill(c.Precision, -1);
         }
     }
@@ -175,6 +178,7 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
         int columns = count == 1 ? (selected[0].Width + 7) / 8 : _columns;
         int rows = count == 1 ? (selected[0].Height + 7) / 8 : _rows;
         int eob = 0, restartNumber = 0;
+        Span<short> sequential = stackalloc short[64];
         for (int y = 0; y < rows; y++)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -194,7 +198,13 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
                         for (int dx = 0; dx < h; dx++)
                         {
                             int block = ((y * v + dy) * c.BlocksWide + x * h + dx) * 64;
-                            DecodeBlock(bits, c, c.Blocks.AsSpan(block, 64), first, last, high, low, ref eob);
+                            if (_progressive) DecodeBlock(bits, c, c.Blocks.AsSpan(block, 64), first, last, high, low, ref eob);
+                            else
+                            {
+                                sequential.Clear();
+                                DecodeBlock(bits, c, sequential, first, last, high, low, ref eob);
+                                InverseDct(c, y * v + dy, x * h + dx, sequential);
+                            }
                         }
                 }
             }
@@ -274,20 +284,22 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
         bool convert = _adobe.HasValue ? _adobe != 0 : (transform ?? (channels == 3 ? 1 : 0)) == 1;
         foreach (var c in _components)
         {
-            c.Samples = new byte[c.Blocks.Length];
+            if (!_progressive) continue;
+            c.Samples = new byte[blockAverage ? c.Blocks.Length / 64 : c.Blocks.Length];
             for (int row = 0; row < (c.Height + 7) / 8; row++)
             {
                 cancellation.ThrowIfCancellationRequested();
-                for (int col = 0; col < (c.Width + 7) / 8; col++) InverseDct(c, row, col);
+                for (int col = 0; col < (c.Width + 7) / 8; col++)
+                    InverseDct(c, row, col, c.Blocks.AsSpan((row * c.BlocksWide + col) * 64, 64));
             }
             c.Blocks = [];
         }
-        var result = new byte[checked(width * height * channels)];
+        var result = new byte[checked(OutputWidth * OutputHeight * channels)];
         int pos = 0;
-        for (int y = 0; y < height; y++)
+        for (int y = 0; y < OutputHeight; y++)
         {
             cancellation.ThrowIfCancellationRequested();
-            for (int x = 0; x < width; x++)
+            for (int x = 0; x < OutputWidth; x++)
             {
                 byte a = Sample(_components[0], x, y);
                 if (channels == 1) { result[pos++] = a; continue; }
@@ -310,10 +322,17 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
         return result;
     }
 
-    private void InverseDct(JpegComponent c, int row, int col)
+    internal int OutputWidth => blockAverage ? (width + 7) / 8 : width;
+    internal int OutputHeight => blockAverage ? (height + 7) / 8 : height;
+
+    private void InverseDct(JpegComponent c, int row, int col, ReadOnlySpan<short> block)
     {
-        var block = c.Blocks.AsSpan((row * c.BlocksWide + col) * 64, 64);
         var quant = c.Quantizer!;
+        if (blockAverage)
+        {
+            c.Samples[row * c.BlocksWide + col] = Clamp(128 + (double)block[0] * quant[0] / 8);
+            return;
+        }
         if (!block[1..].ContainsAnyExcept((short)0))
         {
             byte value = Clamp(128 + (double)block[0] * quant[0] / 8);
@@ -339,10 +358,12 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
 
     private byte Sample(JpegComponent c, int x, int y)
     {
-        int stride = c.BlocksWide * 8;
+        int stride = blockAverage ? c.BlocksWide : c.BlocksWide * 8;
         if (c.H == _maxH && c.V == _maxV) return c.Samples[y * stride + x];
-        double sx = Math.Clamp((x + .5) * c.H / _maxH - .5, 0, c.Width - 1), sy = Math.Clamp((y + .5) * c.V / _maxV - .5, 0, c.Height - 1);
-        int left = (int)sx, top = (int)sy, right = Math.Min(left + 1, c.Width - 1), bottom = Math.Min(top + 1, c.Height - 1);
+        int lastX = (blockAverage ? (c.Width + 7) / 8 : c.Width) - 1;
+        int lastY = (blockAverage ? (c.Height + 7) / 8 : c.Height) - 1;
+        double sx = Math.Clamp((x + .5) * c.H / _maxH - .5, 0, lastX), sy = Math.Clamp((y + .5) * c.V / _maxV - .5, 0, lastY);
+        int left = (int)sx, top = (int)sy, right = Math.Min(left + 1, lastX), bottom = Math.Min(top + 1, lastY);
         double fx = sx - left, fy = sy - top;
         return Clamp((1 - fy) * ((1 - fx) * c.Samples[top * stride + left] + fx * c.Samples[top * stride + right]) +
             fy * ((1 - fx) * c.Samples[bottom * stride + left] + fx * c.Samples[bottom * stride + right]));

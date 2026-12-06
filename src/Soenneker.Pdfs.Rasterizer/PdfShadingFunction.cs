@@ -108,6 +108,7 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
             output[..channels].Clear();
             for (int index=0;index<combinations;index++)
             {
+                if ((index & 4095) == 0) doc.Budget.Cancellation.ThrowIfCancellationRequested();
                 int n=index;
                 double weight=1;
                 long offset=0;

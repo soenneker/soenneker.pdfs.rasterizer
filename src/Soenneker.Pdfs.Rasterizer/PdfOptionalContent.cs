@@ -8,6 +8,8 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PdfOptionalContent
 {
     private readonly Dictionary<PdfReference,bool> _groups=[];
+    internal static PdfOptionalContent Unconfigured { get; } = new();
+    private PdfOptionalContent() { }
 
     internal PdfOptionalContent(PdfDocument document,Dictionary<string,object> properties,PdfLayerView context)
     {
@@ -133,6 +135,11 @@ internal sealed class PdfOptionalContent
             return and;
         }
         var membership=(Dictionary<string,object>)resolved;
+        if (ReferenceEquals(this, Unconfigured) && Equals(membership.GetValueOrDefault("/Type"), "/OCG"))
+        {
+            return !membership.TryGetValue("/Usage", out var usage) || !document.Dictionary(usage).TryGetValue("/View", out var view)
+                || !Equals(document.Dictionary(view).GetValueOrDefault("/ViewState"), "/OFF");
+        }
         if (!Equals(membership.GetValueOrDefault("/Type"),"/OCMD")) throw new InvalidDataException("Undefined layer.");
         if (membership.TryGetValue("/VE",out var rule)) return Visible(document,rule,depth+1);
         if (!membership.TryGetValue("/OCGs",out var groups)) return true;

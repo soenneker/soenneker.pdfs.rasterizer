@@ -238,9 +238,11 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     }
                     current = tiles[tile]!;
                     if (++totalParts > 262144 || current.Packets.Count != body[6] || body[6] == 255 ||
-                        body[7] != 0 && (body[7] <= body[6] || current.Expected != 0 && current.Expected != body[7]))
+                        body[7] != 0 && (body[7] < body[6] || current.Expected != 0 && current.Expected != body[7]))
                         throw new InvalidDataException("Invalid JPEG 2000 tile-part sequence.");
                     if (body[7] != 0) current.Expected = body[7];
+                    // Some encoders write the final zero-based index in TNsot. All parts must still be consecutive.
+                    if (body[7] != 0 && body[7] == body[6]) current.Expected++;
                     int part = U32(body[2..]); tileEnd = part == 0 ? data.Length - 2 : checked(pos - size - 2 + part); break;
                 case 0xff55: // Tile-part length hints.
                 case 0xff57: // Main-header packet length hints.
