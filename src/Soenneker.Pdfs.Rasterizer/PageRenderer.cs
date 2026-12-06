@@ -11,6 +11,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PageRenderer(PdfDocument document, CancellationToken cancellation)
 {
     private byte[]? _groupOpacity;
+    private byte[]? _groupContribution;
     private RasterImage _image = null!;
     private Matrix3x2 _transform, _defaultMatrix;
     private int _color;
@@ -415,6 +416,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                         int offset = row * _image.Width + start;
                         FillRgb(_image.Buffer.AsSpan(offset * 3, (stop - start) * 3), _color);
                         _groupOpacity?.AsSpan(offset, stop - start).Fill(255);
+                        _groupContribution?.AsSpan(offset, stop - start).Fill(255);
                     }
                     else for (int x = start; x < stop; x++)
                     {
@@ -539,6 +541,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int i = (y * _image.Width + x) * 3;
         int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
         if (alpha == 0) return;
+        if (_groupContribution != null)
+        {
+            int index = i / 3;
+            _groupContribution[index] = (byte)(alpha + ((255 - alpha) * _groupContribution[index] + 127) / 255);
+        }
         if (alpha == 255 && _alpha.Blend == "/Normal")
         {
             _image.Buffer[i] = (byte)(color >> 16);
@@ -1047,10 +1054,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             var settings = document.Dictionary(group);
             isolated = settings.TryGetValue("/I", out var flag) && Equals(document.Resolve(flag), "true");
-            if (!isolated || !Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
+            if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
                 settings.TryGetValue("/K", out var knockout) && !Equals(document.Resolve(knockout), "false") ||
                 settings.TryGetValue("/CS", out var space) && !Equals(document.Resolve(space), "/DeviceRGB"))
-                throw new NotSupportedException("Expected an isolated, non-knockout RGB transparency group.");
+                throw new NotSupportedException("Unsupported transparency group blending space or knockout.");
         }
         if (++_formDepth > 32) throw new InvalidDataException("Form nesting limit exceeded.");
         if (_inText || _paths.Count > 0 || _clipRule != null) throw new NotSupportedException("Form inside an unfinished drawing operation.");
@@ -1066,7 +1073,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _clipRule = false;
         _clip = MakePendingClip();
         ClearPath();
-        if (isolated) DrawIsolatedGroup(contents);
+        if (group != null) DrawTransparencyGroup(contents, isolated);
         else Execute(new PdfReader(contents, document.Budget));
         if (_inText || _states.Count != _stateFloor || _clipRule != null) throw new InvalidDataException("Unbalanced form graphics state.");
         ClearPath();
@@ -1075,25 +1082,37 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _formDepth--;
     }
 
-    private void DrawIsolatedGroup(byte[] contents)
+    private void DrawTransparencyGroup(byte[] contents, bool isolated)
     {
         var backdrop = _image;
         var backdropOpacity = _groupOpacity;
+        var parentContribution = _groupContribution;
         var groupState = _alpha;
         int pixels = checked(backdrop.Width * backdrop.Height);
         // Count every concurrent offscreen surface against the page stream allocation ceiling.
-        long bytes = 4L * pixels;
+        long bytes = (isolated || backdropOpacity == null ? 4L : 5L) * pixels;
         if (_streamBudget < bytes) throw new InvalidDataException("Transparency group exceeds render budget.");
         _streamBudget -= bytes;
         Spend(pixels);
         var surface = new RasterImage(backdrop.Width, backdrop.Height);
         var opacity = new byte[pixels];
         _image = surface;
-        _groupOpacity = opacity;
+        if (isolated)
+        {
+            _groupOpacity = opacity;
+            _groupContribution = null;
+        }
+        else
+        {
+            backdrop.Buffer.CopyTo(surface.Buffer, 0);
+            _groupOpacity = backdropOpacity == null ? null : (byte[])backdropOpacity.Clone();
+            _groupContribution = opacity;
+        }
         _alpha = (255, 255, "/Normal");
         Execute(new PdfReader(contents, document.Budget));
         _image = backdrop;
         _groupOpacity = backdropOpacity;
+        _groupContribution = parentContribution;
         _alpha = groupState;
         for (int y = 0; y < surface.Height; y++)
         {
@@ -1104,6 +1123,20 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 if (opacity[pixel] == 0) continue;
                 int i = 3 * pixel;
                 int color = (surface.Buffer[i] << 16) | (surface.Buffer[i + 1] << 8) | surface.Buffer[i + 2];
+                if (!isolated && opacity[pixel] != 255)
+                {
+                    // Remove the initial backdrop contribution before applying the group alpha.
+                    int alpha = opacity[pixel];
+                    int weight = (backdropOpacity?[pixel] ?? 255) * (255 - alpha);
+                    int divisor = 255 * alpha;
+                    color = 0;
+                    for (int channel = 0; channel < 3; channel++)
+                    {
+                        int composite = surface.Buffer[i + channel];
+                        int numerator = composite * divisor + (composite - backdrop.Buffer[i + channel]) * weight;
+                        color = (color << 8) | Math.Clamp((numerator + divisor / 2) / divisor, 0, 255);
+                    }
+                }
                 Pixel(x, y, color, opacity[pixel]);
             }
         }

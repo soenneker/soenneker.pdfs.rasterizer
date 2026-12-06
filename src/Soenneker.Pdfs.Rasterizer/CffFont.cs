@@ -21,6 +21,13 @@ internal sealed class CffFont
     private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
     internal int[] Encoding { get; } = new int[256];
     private readonly Matrix3x2 _matrix;
+    private readonly Matrix3x2[] _fontMatrices = [];
+
+    private static Matrix3x2 FontMatrix(double[] values)
+    {
+        if (values.Length != 6) throw new InvalidDataException("Invalid CFF font matrix.");
+        return new((float)values[0], (float)values[1], (float)values[2], (float)values[3], (float)values[4], (float)values[5]);
+    }
     private readonly PdfParseBudget _budget;
 
     private static string[] ReadNames()
@@ -51,9 +58,8 @@ internal sealed class CffFont
         if (tops.Length != 1) throw new NotSupportedException("Expected a single CFF font.");
         var dict = Dictionary(tops[0].Span);
         IsCid = dict.ContainsKey(1230);
-        var matrix = dict.GetValueOrDefault(1207) ?? [.001, 0, 0, .001, 0, 0];
-        if (matrix.Length != 6) throw new InvalidDataException("Invalid CFF font matrix.");
-        _matrix = new((float)matrix[0] * 1000, (float)matrix[1] * 1000, (float)matrix[2] * 1000, (float)matrix[3] * 1000, (float)matrix[4] * 1000, (float)matrix[5] * 1000);
+        var topMatrix = dict.GetValueOrDefault(1207);
+        _matrix = topMatrix == null ? Matrix3x2.Identity : FontMatrix(topMatrix) * Matrix3x2.CreateScale(1000);
         var strings = Index(data, ref pos);
         _global = Index(data, ref pos);
         pos = checked((int)Operand(dict[17]));
@@ -74,10 +80,13 @@ internal sealed class CffFont
             var fds = Index(data, ref pos);
             if (fds.Length is 0 or > 256) throw new InvalidDataException("Invalid CID font dictionary count.");
             _subroutines = new ReadOnlyMemory<byte>[fds.Length][];
+            _fontMatrices = new Matrix3x2[fds.Length];
             for (int i = 0; i < fds.Length; i++)
             {
                 var fd = Dictionary(fds[i].Span);
-                if (fd.ContainsKey(1207)) throw new NotSupportedException("Per-dictionary CID font matrices.");
+                _fontMatrices[i] = fd.TryGetValue(1207, out var localMatrix)
+                    ? FontMatrix(localMatrix) * (topMatrix == null ? Matrix3x2.CreateScale(1000) : _matrix)
+                    : _matrix;
                 _subroutines[i] = Local(fd);
             }
             pos = checked((int)Operand(dict[1237]));
@@ -146,9 +155,13 @@ internal sealed class CffFont
 
     internal int[] MapNames(string[] names) => names.Select(n => _ids.GetValueOrDefault(n)).ToArray();
     internal int Glyph(string name) => _ids.GetValueOrDefault(name);
-    internal void Draw(int glyph, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve) =>
-        new Type2Glyph(_global, IsCid ? _subroutines[_selection[glyph]] : _local, _budget, p => move(Vector2.Transform(p, _matrix)), p => line(Vector2.Transform(p, _matrix)),
-            (a, b, c) => curve(Vector2.Transform(a, _matrix), Vector2.Transform(b, _matrix), Vector2.Transform(c, _matrix))).Draw(_glyphs[glyph]);
+    internal void Draw(int glyph, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve)
+    {
+        Matrix3x2 matrix = IsCid ? _fontMatrices[_selection[glyph]] : _matrix;
+        new Type2Glyph(_global, IsCid ? _subroutines[_selection[glyph]] : _local, _budget,
+            p => move(Vector2.Transform(p, matrix)), p => line(Vector2.Transform(p, matrix)),
+            (a, b, c) => curve(Vector2.Transform(a, matrix), Vector2.Transform(b, matrix), Vector2.Transform(c, matrix))).Draw(_glyphs[glyph]);
+    }
 
     private static double Operand(double[] values) => values.Length == 1 ? values[0] : throw new InvalidDataException("Invalid CFF DICT operand count.");
 

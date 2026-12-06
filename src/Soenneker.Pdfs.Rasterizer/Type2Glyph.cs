@@ -10,6 +10,84 @@ internal sealed class Type2Glyph(ReadOnlyMemory<byte>[] global, ReadOnlyMemory<b
 {
     private readonly List<float> _args = [];
     private int _stems;
+    private float[]? _storage;
+    private uint _random = 1;
+
+    private float Pop()
+    {
+        if (_args.Count == 0) throw new InvalidDataException("CFF operand stack underflow.");
+        float value = _args[^1];
+        _args.RemoveAt(_args.Count - 1);
+        return value;
+    }
+
+    private void Push(float value)
+    {
+        if (!float.IsFinite(value) || _args.Count == 48) throw new InvalidDataException("Invalid CFF operand.");
+        _args.Add(value);
+    }
+
+    private int PopInteger()
+    {
+        float value = Pop();
+        if (value != MathF.Truncate(value)) throw new InvalidDataException("Expected integer CFF operand.");
+        return checked((int)value);
+    }
+
+    private void StackOperator(int op)
+    {
+        switch (op)
+        {
+            case 1203: case 1204: case 1210: case 1211: case 1212: case 1215: case 1224:
+                float b = Pop(), a = Pop();
+                Push(op switch
+                {
+                    1203 => a != 0 && b != 0 ? 1 : 0, 1204 => a != 0 || b != 0 ? 1 : 0,
+                    1210 => a + b, 1211 => a - b, 1212 => a / b, 1215 => a == b ? 1 : 0, _ => a * b
+                });
+                break;
+            case 1205: Push(Pop() == 0 ? 1 : 0); break;
+            case 1209: Push(Math.Abs(Pop())); break;
+            case 1214: Push(-Pop()); break;
+            case 1218: Pop(); break;
+            case 1220: case 1221:
+                int slot = PopInteger();
+                if ((uint)slot >= 32) throw new InvalidDataException("Invalid CFF transient array index.");
+                _storage ??= new float[32];
+                if (op == 1220) _storage[slot] = Pop();
+                else Push(_storage[slot]);
+                break;
+            case 1222:
+                float v2 = Pop(), v1 = Pop(), s2 = Pop(), s1 = Pop();
+                Push(v1 <= v2 ? s1 : s2);
+                break;
+            case 1223:
+                _random = unchecked(_random * 1664525 + 1013904223);
+                Push(((_random >> 8) + 1) / 16777216f);
+                break;
+            case 1226: Push(MathF.Sqrt(Pop())); break;
+            case 1227: Push(_args[^1]); break;
+            case 1228:
+                (_args[^1], _args[^2]) = (_args[^2], _args[^1]);
+                break;
+            case 1229:
+                int index = Math.Max(0, PopInteger());
+                if (index >= _args.Count) throw new InvalidDataException("Invalid CFF stack index.");
+                Push(_args[_args.Count - index - 1]);
+                break;
+            case 1230:
+                int shift = PopInteger(), count = PopInteger();
+                if (count < 0 || count > _args.Count) throw new InvalidDataException("Invalid CFF stack roll.");
+                if (count < 2) break;
+                shift = ((shift % count) + count) % count;
+                int start = _args.Count - count;
+                _args.Reverse(start, count);
+                _args.Reverse(start, shift);
+                _args.Reverse(start + shift, count - shift);
+                break;
+            default: throw new NotSupportedException($"Unsupported CFF Type 2 operator {op}.");
+        }
+    }
     private bool _widthSeen, _open;
     private Vector2 _point, _start;
 
@@ -108,6 +186,8 @@ internal sealed class Type2Glyph(ReadOnlyMemory<byte>[] global, ReadOnlyMemory<b
                     Width(n is 1 or 5);
                     if (a.Count != 0) throw new NotSupportedException("Composite CFF endchar is unsupported.");
                     Close(); return true;
+                case 1200: break; // Obsolete dotsection hint.
+                case >= 1203 and <= 1230: StackOperator(op); continue;
                 case 1234:
                     Count(7); Curve(a[0], 0, a[1], a[2], a[3], 0); Curve(a[4], 0, a[5], -a[2], a[6], 0); break;
                 case 1235:

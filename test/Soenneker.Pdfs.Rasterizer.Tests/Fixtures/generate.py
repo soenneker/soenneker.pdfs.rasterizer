@@ -217,6 +217,17 @@ def isolated_group_fixture():
            objects=[stream(".8 .4 .2 rg 4 8 40 32 re f /Mix gs .3 .7 .9 rg 24 16 48 32 re f",
                            "/Type /XObject /Subtype /Form /BBox [0 0 96 64] /Group << /S /Transparency /CS /DeviceRGB /I true >> "
                            "/Resources << /ExtGState << /Mix << /BM /Multiply /ca .75 >> >> >>")])
+    single("blend-nonisolated-group",".2 .6 .8 rg 0 0 96 64 re f /Fade gs /Group Do",
+           extra="/Resources << /XObject << /Group 5 0 R >> /ExtGState << /Fade << /ca .6 >> >> >>",
+           objects=[stream("/Mix gs .8 .4 .2 rg 4 8 40 32 re f /Mix gs .3 .7 .9 rg 24 16 48 32 re f",
+                           "/Type /XObject /Subtype /Form /BBox [0 0 96 64] /Group << /S /Transparency /CS /DeviceRGB /I false >> "
+                           "/Resources << /ExtGState << /Mix << /BM /Multiply /ca .75 >> >> >>")])
+
+    resources = "/Resources << /ExtGState << /Fade << /ca .5 >> >> /XObject << /Inner 6 0 R >> >>"
+    group = "/Type /XObject /Subtype /Form /BBox [0 0 96 64] /Group << /S /Transparency /CS /DeviceRGB /I "
+    single("blend-nested-nonisolated",".2 .6 .8 rg 0 0 96 64 re f /Outer Do",extra="/Resources << /XObject << /Outer 5 0 R >> >>",
+           objects=[stream("/Fade gs 1 .2 .4 rg 8 6 60 48 re f /Inner Do",group+"true >> "+resources),
+                    stream("/Mix gs .2 .8 .3 rg 36 16 48 28 re f",group+"false >> /Resources << /ExtGState << /Mix << /ca .75 /BM /Multiply >> >> >>")])
 
 
 def geometric_annotation_fixtures():
@@ -313,14 +324,25 @@ def cid_cff_fixture():
     # relative moveto, lines, endchar
     glyphs=index([bytes([14]),bytes.fromhex("8b8b15f8888b058bf95005fc888b050e"),
                   bytes.fromhex("8b8b15f9508b05fc88f950050e")])
-    fds=index([b""])
-    payload=prefix+top(offset,offset+len(charset),offset+len(charset+glyphs),offset+len(charset+glyphs+fds))+strings+index([])+charset+glyphs+fds+bytes(4)
-    single("reportlab-cid-cff","BT /F 22 Tf 1 0 0 1 8 18 Tm <000a0014000a> Tj ET",
-      extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
-        "<< /Type /Font /Subtype /Type0 /BaseFont /ExampleCID /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
-        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ExampleCID /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 700 /FontDescriptor 7 0 R >>",
-        "<< /Type /FontDescriptor /FontName /ExampleCID /FontBBox [0 0 700 800] /Flags 4 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /ItalicAngle 0 /FontFile3 8 0 R >>",
-        stream(payload,"/Subtype /CIDFontType0C")])
+    for variant in ("plain","matrix","arithmetic"):
+        matrix = variant == "matrix"
+        # Real DICT operands use decimal BCD nibble encoding.
+        scale=bytes.fromhex("1e0a0015ff")
+        fd_matrix = scale+num(0)+num(0)+bytes.fromhex("1e0a0008ff")+num(0)+num(0)+esc(7)
+        fds=index([b"",fd_matrix] if matrix else [b""])
+        if variant == "arithmetic":
+            # Preserve the first line's 500-unit delta using transient storage, addition and duplication.
+            calc=bytes.fromhex("1c00fa8b0c148b0c150c1b0c0a")
+            glyphs=index([bytes([14]),bytes.fromhex("8b8b15")+calc+bytes.fromhex("8b058bf95005fc888b050e"),
+                          bytes.fromhex("8b8b15f9508b05fc88f950050e")])
+        payload=prefix+top(offset,offset+len(charset),offset+len(charset+glyphs),offset+len(charset+glyphs+fds))+strings+index([])+charset+glyphs+fds+(bytes([0,0,1,0]) if matrix else bytes(4))
+        single("reportlab-cid-cff"+("-"+variant if variant!="plain" else ""),"BT /F 22 Tf 1 0 0 1 8 18 Tm <000a0014000a> Tj ET",
+          extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
+            "<< /Type /Font /Subtype /Type0 /BaseFont /ExampleCID /Encoding /Identity-H /DescendantFonts [6 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ExampleCID /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 700 /FontDescriptor 7 0 R >>",
+            "<< /Type /FontDescriptor /FontName /ExampleCID /FontBBox [0 0 700 800] /Flags 4 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /ItalicAngle 0 /FontFile3 8 0 R >>",
+            stream(payload,"/Subtype /CIDFontType0C")])
+
 
 
 def print_state_fixture():
