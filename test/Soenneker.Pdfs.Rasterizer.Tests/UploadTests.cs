@@ -92,6 +92,15 @@ public sealed class UploadTests
     }
 
     [Test]
+    public void RectangularClipsDoNotConsumeAFullPageOfDrawingWork()
+    {
+        using var stream = new MemoryStream(Sample("rectangular-clip-budget"));
+        var pdf = new PdfRasterizer(stream, new PdfRasterizerLimits { MaxDrawingWork = 50_000 });
+        if (pdf.RenderAntialiasedPage(samplesPerAxis: 3).Width != 96)
+            throw new Exception("Unexpected page width.");
+    }
+
+    [Test]
     public void PreviewHonorsCallerDrawingLimit()
     {
         using var input = new MemoryStream(Sample("color-overlap"));

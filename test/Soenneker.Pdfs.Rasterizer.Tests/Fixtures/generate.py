@@ -51,6 +51,10 @@ def single(name, ops, *, extra="", inherited="", contents="4 0 R", objects=(), c
 
 
 def preview_fixtures():
+    single("rectangular-clip-budget","q 4 4 80 48 re W n 8 8 8 8 re f Q "*12)
+    single("mixed-rectangular-clips",
+           "q 8 8 80 48 re 40 24 16 16 re W* n q 24 8 48 40 re W n 0 0 1 rg 0 0 96 64 re f "
+           "q 8 48 8 8 re W n 1 0 0 rg 0 0 96 64 re f Q Q 0 1 0 rg 8 8 80 4 re f Q")
     single("subpixel-table-rules","0 g 8 16.0625 64 .125 re f 12.8125 24 .125 24 re f")
     for name in ("classic","stream"):
         prefixed=ROOT/("prefixed-index-"+name+".pdf")

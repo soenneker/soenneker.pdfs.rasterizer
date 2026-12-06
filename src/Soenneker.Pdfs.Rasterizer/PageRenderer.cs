@@ -27,13 +27,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private Matrix3x2 _textMatrix, _lineMatrix;
     private bool _inText;
     private readonly Dictionary<object, PdfFont> _fonts = new();
-    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, byte[]? Mask, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
+    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, PdfClip? Clip, byte[]? Mask, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
     private int _pathPoints;
     private readonly List<List<Vector2>> _paths = new();
     private readonly Stack<List<Vector2>> _glyphContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
     private Dictionary<string, object> _resources = new();
-    private byte[]? _clip, _textClip, _softMask;
+    private PdfClip? _clip;
+    private byte[]? _textClip, _softMask;
     private bool _visible=true;
     private bool LayerVisible(object layer) => document.Layers?.Visible(document,layer) ??
         throw new InvalidDataException("Missing optional-content configuration.");
@@ -333,9 +334,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                         if (_clip!=null)
                         {
                             Spend(_textClip.Length);
-                            for (int i=0;i<_clip.Length;i++) _textClip[i]&=_clip[i];
+                            for (int row = 0; row < _image.Height; row++)
+                                for (int column = 0; column < _image.Width; column++)
+                                    if (!_clip.Contains(column, row, _image.Width)) _textClip[row * _image.Width + column] = 0;
                         }
-                        _clip=_textClip;
+                        _clip=new PdfClip(0, 0, _image.Width, _image.Height, _textClip);
                         _textClip=null;
                     }
                     _inText=false;
@@ -439,7 +442,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             var mask = new byte[length];
             Fill(evenOdd, mask);
             var clip = _clip;
-            _clip = mask;
+            _clip = new PdfClip(0, 0, _image.Width, _image.Height, mask);
             PaintPattern(_components.Fill.Pattern);
             _clip = clip;
             _streamBudget += length;
@@ -455,6 +458,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             maxY = MathF.Max(maxY,point.Y);
         }
         int first = Boundary(minY, _image.Height), end = Boundary(maxY, _image.Height);
+        int left = _clip?.Left ?? 0, right = _clip?.Right ?? _image.Width;
+        first = Math.Max(first, _clip?.Top ?? 0);
+        end = Math.Min(end, _clip?.Bottom ?? _image.Height);
+        if (first >= end || left >= right) return;
         Spend((long)_pathPoints * (end - first));
         for (int row = first; row < end; row++)
         {
@@ -472,16 +479,16 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 }
             }
             hits.Sort();
-            int winding = 0, start = 0;
+            int winding = 0, start = left;
             foreach (var hit in hits)
             {
-                int stop = Boundary(hit.X, _image.Width);
+                int stop = Math.Clamp(Boundary(hit.X, _image.Width), left, right);
                 if (evenOdd ? (winding & 1) != 0 : winding != 0)
                 {
                     Spend(stop - start);
-                    if (_clip == null && coverage != null)
+                    if (_clip?.Mask == null && coverage != null)
                         coverage.AsSpan(row * _image.Width + start, stop - start).Fill(1);
-                    else if (_clip == null && coverage == null && _softMask == null && !_grayBlend && _alpha is (255, _, "/Normal"))
+                    else if (_clip?.Mask == null && coverage == null && _softMask == null && !_grayBlend && _alpha is (255, _, "/Normal"))
                     {
                         int offset = row * _image.Width + start;
                         FillRgb(_image.Buffer.AsSpan(offset * 3, (stop - start) * 3), _color);
@@ -492,7 +499,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     else for (int x = start; x < stop; x++)
                     {
                         int i = row * _image.Width + x;
-                        if (_clip != null && _clip[i] == 0) continue;
+                        if (_clip?.Mask != null && _clip.Mask[i] == 0) continue;
                         if (coverage != null) coverage[i] = 1;
                         else Pixel(x, row, _color);
                     }
@@ -503,17 +510,24 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
     }
 
-    private bool FillThinRectangle(List<Vector2> path)
+    private static bool RectangleBounds(List<Vector2> path, out Vector2 lo, out Vector2 hi)
     {
-        if (path.Count != 5 || path[4] != path[0]) return false;
+        lo = hi = default;
+        if (path.Count != 4 && (path.Count != 5 || path[4] != path[0])) return false;
         var a = path[0];
         var b = path[1];
         var c = path[2];
         var d = path[3];
         if (!(a.X == b.X && b.Y == c.Y && c.X == d.X && d.Y == a.Y ||
               a.Y == b.Y && b.X == c.X && c.Y == d.Y && d.X == a.X)) return false;
-        var lo = Vector2.Min(a, c);
-        var hi = Vector2.Max(a, c);
+        lo = Vector2.Min(a, c);
+        hi = Vector2.Max(a, c);
+        return true;
+    }
+
+    private bool FillThinRectangle(List<Vector2> path)
+    {
+        if (!RectangleBounds(path, out var lo, out var hi)) return false;
         if (hi.X - lo.X >= 1 && hi.Y - lo.Y >= 1) return false;
         // Preserve the ordinary center-sampled fill whenever it produces pixels.
         // Recover area coverage for rules that would disappear between samples.
@@ -529,7 +543,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             float height = Math.Min(hi.Y, y+1) - Math.Max(lo.Y, y);
             for (int x = left; x < right; x++)
             {
-                if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
+                if (_clip != null && !_clip.Contains(x, y, _image.Width)) continue;
                 float width = Math.Min(hi.X, x+1) - Math.Max(lo.X, x);
                 int alpha = (int)MathF.Round(255 * width * height);
                 if (alpha > 0) Pixel(x, y, _color, alpha);
@@ -558,14 +572,20 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             destination[..Math.Min(filled, destination.Length - filled)].CopyTo(destination[filled..]);
     }
 
-    private byte[]? MakePendingClip()
+    private PdfClip? MakePendingClip()
     {
         if (_clipRule is not bool rule) return null;
         _clipRule = null;
+        if (_paths.Count == 1 && RectangleBounds(_paths[0], out var lo, out var hi))
+        {
+            int left = Boundary(lo.X, _image.Width), right = Boundary(hi.X, _image.Width);
+            int top = Boundary(lo.Y, _image.Height), bottom = Boundary(hi.Y, _image.Height);
+            return _clip?.Intersect(left, top, right, bottom) ?? new PdfClip(left, top, right, bottom);
+        }
         Spend((long)_image.Width * _image.Height);
         var mask = new byte[_image.Width * _image.Height];
         Fill(rule, mask);
-        return mask;
+        return new PdfClip(0, 0, _image.Width, _image.Height, mask);
     }
 
     private void Shade(string name)
@@ -593,7 +613,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             mesh.Draw(_transform, _image.Width, _image.Height, Spend, (x, y, color) =>
             {
-                if (_clip == null || _clip[y * _image.Width + x] != 0) Pixel(x, y, color);
+                if (_clip == null || _clip.Contains(x, y, _image.Width)) Pixel(x, y, color);
             });
             _clip=originalClip;
             return;
@@ -605,7 +625,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             Spend(_image.Width);
             for (int x = 0; x < _image.Width; x++)
             {
-                if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
+                if (_clip != null && !_clip.Contains(x, y, _image.Width)) continue;
                 var point = Vector2.Transform(new(x + .5f, y + .5f), inverse);
                 if (shading.At(point) is int color) Pixel(x, y, color);
             }
@@ -2223,7 +2243,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             cancellation.ThrowIfCancellationRequested();
             for (int x = left; x < right; x++)
             {
-                if (_clip != null && _clip[y * _image.Width + x] == 0) continue;
+                if (_clip != null && !_clip.Contains(x, y, _image.Width)) continue;
                 var uv = Vector2.Transform(new(x + .5f, y + .5f), inverse);
                 if (uv.X < 0 || uv.Y < 0 || uv.X >= 1 || uv.Y >= 1) continue;
                 int color=image.Color(uv.X,uv.Y,out int opacity,soft);
