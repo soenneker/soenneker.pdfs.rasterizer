@@ -13,6 +13,17 @@ internal sealed class Type1Font
     private readonly List<ReadOnlyMemory<byte>> _glyphs = [default];
     private readonly Dictionary<int, ReadOnlyMemory<byte>> _subrs = [];
     private readonly PdfParseBudget _budget;
+    private readonly Dictionary<int,ReadOnlyMemory<byte>> _procedures=[];
+    private readonly Dictionary<int,PdfCalculator> _compiled=[];
+
+    private PdfCalculator Procedure(int index)
+    {
+        if (_compiled.TryGetValue(index,out var program)) return program;
+        if (!_procedures.TryGetValue(index,out var source)) throw new NotSupportedException("Unsupported Type 1 OtherSubr.");
+        program=new PdfCalculator(source.ToArray(),_budget);
+        _compiled.Add(index,program);
+        return program;
+    }
     private Matrix3x2 _matrix = Matrix3x2.Identity;
     internal bool Stroked { get; }
     internal float StrokeWidth { get; }
@@ -86,7 +97,34 @@ internal sealed class Type1Font
         for (string token = reader.Token(); token != ""; token = reader.Token())
         {
             budget.Value();
-            if (token == "/lenIV")
+            if (prev=="/OtherSubrs" && token=="[")
+            {
+                int index=0;
+                for (string item=reader.Token();item!="]";item=reader.Token())
+                {
+                    budget.Value();
+                    if (item is "bind" or "executeonly" or "readonly" or "noaccess") continue;
+                    if (item=="null") {index++;continue;}
+                    // Dynamically constructed arrays may also contain executable
+                    // setup code. Defer unsupported entries until a glyph calls them.
+                    if (item!="{") break;
+                    if (index>=256) throw new InvalidDataException("Excessive Type 1 procedure count.");
+                    int start=reader.Position-1,depth=1;
+                    while (depth!=0)
+                    {
+                        var part=reader.Token();
+                        budget.Value();
+                        if (part=="(") reader.ReadString(part);
+                        if (part=="{") depth++;
+                        if (part=="}") depth--;
+                        if (part.Length==0 || depth>64 || reader.Position-start>65536)
+                            throw new InvalidDataException("Excessive Type 1 procedure.");
+                    }
+                    if (index>=4) _procedures[index]=privateData.AsMemory(start,reader.Position-start);
+                    index++;
+                }
+            }
+            else if (token == "/lenIV")
             {
                 lenIV = int.Parse(reader.Token(), CultureInfo.InvariantCulture);
                 if (lenIV is < -1 or > 255) throw new InvalidDataException("Invalid Type 1 lenIV.");
@@ -136,7 +174,7 @@ internal sealed class Type1Font
         {
             if (depth > 2) throw new InvalidDataException("Excessive Type 1 glyph composition.");
             Vector2 Map(Vector2 p) => Vector2.Transform(p + offset, _matrix);
-            var interpreter = new Type1Glyph(_budget, _subrs, Stroked, p => move(Map(p)), p => line(Map(p)),
+            var interpreter = new Type1Glyph(_budget, _subrs, Procedure, Stroked, p => move(Map(p)), p => line(Map(p)),
                 (a,b,c) => curve(Map(a),Map(b),Map(c)), (code, delta) =>
                 {
                     if ((uint)code >= 256 || !_names.TryGetValue(PdfFontEncoding.StandardGlyphNames[code], out int child))

@@ -1,0 +1,48 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /BaseState /OFF /ON [5 0 R]  >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 96 64] /Resources << /Properties << /On 5 0 R /Off 6 0 R /Either 7 0 R >> /XObject << /Logo 8 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 106  >>
+stream
+/OC /On BDC 0 1 0 rg 5 5 75 50 re f /OC /Off BDC 1 0 0 rg 0 0 96 64 re f EMC 12 12 16 16 re f EMC /Logo Do
+endstream
+endobj
+5 0 obj
+<< /Type /OCG /Name (Shown) >>
+endobj
+6 0 obj
+<< /Type /OCG /Name (Hidden)  >>
+endobj
+7 0 obj
+<< /Type /OCMD /VE [/And 5 0 R [/Not 6 0 R]] >>
+endobj
+8 0 obj
+<< /Length 23 /Type /XObject /Subtype /Form /BBox [0 0 96 64] /OC 6 0 R >>
+stream
+1 0 0 rg 0 0 90 55 re f
+endstream
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000142 00000 n 
+0000000199 00000 n 
+0000000381 00000 n 
+0000000539 00000 n 
+0000000585 00000 n 
+0000000633 00000 n 
+0000000696 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R  >>
+startxref
+827
+%%EOF

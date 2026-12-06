@@ -6,7 +6,7 @@ using System.Numerics;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnlyMemory<byte>> subrs, bool stroked,
+internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnlyMemory<byte>> subrs, Func<int,PdfCalculator> procedure, bool stroked,
     Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve,
     Action<int, Vector2> component)
 {
@@ -19,6 +19,27 @@ internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnly
     private void Count(int n)
     {
         if (_args.Count != n) throw new InvalidDataException("Invalid Type 1 operand count.");
+    }
+
+    private void CallProcedure(int index,int count)
+    {
+        Span<CalculatorValue> stack=stackalloc CalculatorValue[100];
+        int used=_results.Count;
+        if (used+count>stack.Length) throw new InvalidDataException("Type 1 procedure operand limit exceeded.");
+        for (int i=used-1;i>=0;i--) stack[i]=CalculatorValue.Real(_results.Pop());
+        for (int i=0;i<count;i++)
+        {
+            float value=Pop();
+            stack[used++]=value==Math.Truncate(value) && (double)value>=int.MinValue && (double)value<=int.MaxValue
+                ?CalculatorValue.Integer((int)value):CalculatorValue.Real(value);
+        }
+        used=procedure(index).Execute(stack,used);
+        for (int i=0;i<used;i++)
+        {
+            float value=(float)stack[i].Number;
+            if (!float.IsFinite(value)) throw new InvalidDataException("Invalid Type 1 procedure result.");
+            _results.Push(value);
+        }
     }
 
     private float Pop()
@@ -127,7 +148,8 @@ internal sealed class Type1Glyph(PdfParseBudget budget, Dictionary<int, ReadOnly
                         _results.Clear(); _results.Push(_point.Y); _results.Push(_point.X);
                         _flex = null; a.RemoveRange(a.Count - n,n);
                     }
-                    else throw new NotSupportedException("Unsupported Type 1 OtherSubr.");
+                    else if (other>=4) CallProcedure(other,n);
+                    else throw new InvalidDataException("Invalid Type 1 OtherSubr call.");
                     continue;
                 case 1217:
                     if (!_results.TryPop(out float v)) throw new InvalidDataException("Missing Type 1 OtherSubr result.");

@@ -21,7 +21,7 @@ internal sealed class PdfSampledImage
 
     internal PdfSampledImage(PdfDocument doc, Dictionary<string, object> header, byte[] samples, Func<object, byte[]> readStream)
     {
-        PdfDocument.Reject(header, "/OC", "/Alternates", "/Matte");
+        PdfDocument.Reject(header, "/Alternates", "/Matte");
         if (header.TryGetValue("/Interpolate", out var interpolate) && Equals(doc.Resolve(interpolate), "true"))
             throw new NotSupportedException("Image interpolation is unsupported.");
         Stencil = header.TryGetValue("/ImageMask", out var stencil) && Equals(doc.Resolve(stencil), "true");

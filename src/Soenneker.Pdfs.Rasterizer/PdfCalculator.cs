@@ -77,10 +77,16 @@ internal sealed class PdfCalculator
 
     internal void Evaluate(double input, Span<double> output)
     {
-        _budget.Scan(_instructions.Length);
         Span<CalculatorValue> stack = stackalloc CalculatorValue[100];
-        int n = 1;
         stack[0] = CalculatorValue.Real(input);
+        int n=Execute(stack,1);
+        if (n < output.Length) throw StackError();
+        for (int i = 0; i < output.Length; i++) output[i] = stack[n - output.Length + i].Number;
+    }
+
+    internal int Execute(Span<CalculatorValue> stack,int n)
+    {
+        _budget.Scan(_instructions.Length);
         for (int pc = 0; pc < _instructions.Length;)
         {
             var (op, operand) = _instructions[pc++];
@@ -181,8 +187,7 @@ internal sealed class PdfCalculator
             stack[n++] = a.IsInteger && b.IsInteger && op is (CalculatorOp.Add or CalculatorOp.Sub or CalculatorOp.Mul)
                 ? a.NumericResult(result) : CalculatorValue.Real(result);
         }
-        if (n < output.Length) throw StackError();
-        for (int i = 0; i < output.Length; i++) output[i] = stack[n - output.Length + i].Number;
+        return n;
     }
 
     private static InvalidDataException StackError() => new("Invalid calculator operand stack.");

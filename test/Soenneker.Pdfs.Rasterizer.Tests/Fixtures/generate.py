@@ -460,15 +460,21 @@ def type1_fixtures():
     nd=op(13,0,650)+op(14)
     sub=op(5,260,700)+op(5,260,-700)+op(9)+op(11)
     glyph=op(13,0,650)+op(21,40,0)+op(10,0)+op(14)
-    for name,hex_mode,padding in [("binary",False,4),("hex",True,-1),("stroke",False,4)]:
+    for name,hex_mode,padding in [("binary",False,4),("hex",True,-1),("stroke",False,4),("procedure",False,4)]:
         def block(raw):
             data=encrypt(bytes(padding)+raw,4330) if padding>=0 else raw
             return str(len(data)).encode()+b" RD "+data
+        charstring=glyph
+        if name=="procedure":
+            charstring=(op(13,0,650)+b"".join(map(number,[70,110,2,4]))+bytes([12,16,12,17])
+                        +op(21,0)+op(10,0)+op(14))
         private=(b"dup /Private 10 dict dup begin /RD {string currentfile exch readstring pop} executeonly def "
                  b"/ND {noaccess def} executeonly def /NP {noaccess put} executeonly def /BlueValues [] def "
                  b"/lenIV "+str(padding).encode()+b" def /Subrs 1 array dup 0 "+block(sub)+b" NP readonly def "
-                 b"2 index /CharStrings 2 dict dup begin /.notdef "+block(nd)+b" ND /A "+block(glyph)+b" ND end end "
+                 b"2 index /CharStrings 2 dict dup begin /.notdef "+block(nd)+b" ND /A "+block(charstring)+b" ND end end "
                  b"readonly put noaccess put dup /FontName get exch definefont pop mark currentfile closefile\n")
+        if name=="procedure":
+            private=private.replace(b"/BlueValues",b"/OtherSubrs [ {} {} {} {} {sub dup 0 lt {neg} if} bind ] def /BlueValues")
         clear=header.replace(b"/PaintType 0",b"/PaintType 2 def /StrokeWidth 72") if name=="stroke" else header
         encrypted=encrypt(bytes(4)+private,55665)
         if hex_mode: encrypted=encrypted.hex().encode()
@@ -941,6 +947,20 @@ def blend_fixtures():
                extra=f"/Resources << /ExtGState << /G << /BM /{mode} /ca .75 >> >> >>")
 
 
+def layer_fixtures():
+    def create(name,content,config="",group=""):
+        write("layer-"+name,[
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /BaseState /OFF /ON [5 0 R] "+config+" >> >> >>",
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 96 64] /Resources << /Properties << /On 5 0 R /Off 6 0 R /Either 7 0 R >> /XObject << /Logo 8 0 R >> >> /Contents 4 0 R >>",
+            stream(content),"<< /Type /OCG /Name (Shown) >>","<< /Type /OCG /Name (Hidden) "+group+" >>",
+            "<< /Type /OCMD /VE [/And 5 0 R [/Not 6 0 R]] >>",
+            stream("1 0 0 rg 0 0 90 55 re f","/Type /XObject /Subtype /Form /BBox [0 0 96 64] /OC 6 0 R")])
+    create("nested","/OC /On BDC 0 1 0 rg 5 5 75 50 re f /OC /Off BDC 1 0 0 rg 0 0 96 64 re f EMC 12 12 16 16 re f EMC /Logo Do")
+    create("expression","/OC /Either BDC 0 0 1 rg 10 12 64 24 re f EMC")
+    create("usage","/OC /Off BDC 0 1 0 rg 4 12 56 24 re f EMC","/AS [<< /Event /View /Category [/View] /OCGs [6 0 R] >>]",
+           "/Usage << /View << /ViewState /ON >> >>")
+
 def text_clip_fixtures():
     for mode in range(4,8):
         with pikepdf.open(ROOT/"type1-binary.pdf") as doc:
@@ -949,6 +969,7 @@ def text_clip_fixtures():
             doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
 
 def fixtures():
+    layer_fixtures()
     symbol_fixtures()
     print_state_fixture()
     type1_fixtures()
@@ -1244,6 +1265,15 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem=="layer-usage":
+                # pdftoppm uses the base state without applying /AS View events.
+                # Make the independently known effective View state explicit.
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    config=doc.Root.OCProperties.D
+                    config.ON=doc.Root.OCProperties.OCGs
+                    del config["/AS"]
+                    doc.save(reference_pdf)
             if pdf.stem=="annotation-inset-square":
                 # ISO 32000-1 Table 178 defines RD in left, top, right,
                 # bottom order. Poppler's generated appearance ignores RD.
@@ -1304,6 +1334,10 @@ def references(pattern="*.pdf"):
                     image.write(pix.samples)
                     image.BitsPerComponent=8
                     doc.save(reference_pdf)
+            if pdf.stem=="type1-procedure":
+                # Its procedure computes the same x displacement as the literal
+                # 40 in type1-binary. FreeType does not execute OtherSubrs.
+                reference_pdf=ROOT/"type1-binary.pdf"
             if pdf.stem=="type1-stroke":
                 # Poppler fills PaintType 2 glyphs. Render the equivalent stroked
                 # charstring centerlines with the font matrix and advances applied.

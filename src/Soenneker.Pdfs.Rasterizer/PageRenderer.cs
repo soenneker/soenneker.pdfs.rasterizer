@@ -34,6 +34,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly List<(float X, int Direction)> _fillHits = new();
     private Dictionary<string, object> _resources = new();
     private byte[]? _clip, _textClip;
+    private bool _visible=true;
+    private bool LayerVisible(object layer) => document.Layers?.Visible(document,layer) ??
+        throw new InvalidDataException("Missing optional-content configuration.");
     private bool? _clipRule;
     private int _formDepth;
     private int _stateFloor;
@@ -138,7 +141,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         var args = new List<string>(6);
         string? literal = null;
-        int markedDepth = 0;
+        var marked=new Stack<bool>();
+        void BeginMarked(object? layer)
+        {
+            if (marked.Count>=256) throw new InvalidDataException("Excessive marked-content nesting.");
+            marked.Push(_visible);
+            _visible=_visible && (layer==null || LayerVisible(layer));
+        }
         float N(int i) => PdfDocument.ParseNumber(args[i]);
         int Component(int i) => (int)MathF.Round(Math.Clamp(N(i), 0, 1) * 255);
         int Color(PdfPaintSpace space)
@@ -165,10 +174,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (op == "<<")
             {
                 if (args.Count != 1 || !args[0].StartsWith('/')) throw new InvalidDataException("Invalid marked content properties.");
-                if (args[0] == "/OC") throw new NotSupportedException("Optional content is unsupported.");
-                reader.Value(firstToken: op);
+                var properties=reader.Value(firstToken: op);
                 string next = reader.Token();
-                if (next == "BDC") markedDepth++;
+                if (next == "BDC") BeginMarked(args[0]=="/OC"?properties:null);
                 else if (next != "DP") throw new NotSupportedException("Unsupported dictionary operand.");
                 args.Clear();
                 continue;
@@ -217,10 +225,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "MP":
                 case "DP":
                     Count(op is "BDC" or "DP" ? 2 : 1);
-                    if (args[0] == "/OC") throw new NotSupportedException("Optional content is unsupported.");
-                    if (op is "BDC" or "BMC") markedDepth++;
+                    if (op is "BDC" or "BMC")
+                        BeginMarked(op=="BDC" && args[0]=="/OC"?document.Dictionary(_resources["/Properties"])[args[1]]:null);
                     break;
-                case "EMC": Count(0); if (--markedDepth < 0) throw new InvalidDataException("Unbalanced marked content."); break;
+                case "EMC": Count(0); if (!marked.TryPop(out _visible)) throw new InvalidDataException("Unbalanced marked content."); break;
                 case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _alpha, _components, _flatnessSquared)); break;
                 case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _alpha, _components, _flatnessSquared) = state; break;
                 case "cm": Count(6); _transform = new Matrix3x2(N(0), N(1), N(2), N(3), N(4), N(5)) * _transform; break;
@@ -336,7 +344,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             args.Clear();
         }
         Count(0);
-        if (markedDepth != 0) throw new InvalidDataException("Unbalanced marked content.");
+        if (marked.Count != 0) throw new InvalidDataException("Unbalanced marked content.");
         if (literal != null) throw new InvalidDataException("Unconsumed text operand.");
     }
 
@@ -385,7 +393,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void Fill(bool evenOdd, byte[]? coverage = null)
     {
-        if (_paths.Count == 0) return;
+        if (_paths.Count == 0 || !_visible && coverage==null) return;
         if (coverage == null && _components.Fill.IsPattern)
         {
             if (_components.Fill.Pattern == null) return;
@@ -491,6 +499,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void Shade(string name)
     {
+        if (!_visible) return;
         ShadeObject(document.Dictionary(_resources["/Shading"])[name]);
     }
 
@@ -856,7 +865,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         int flags = annotation.TryGetValue("/F", out var f) ? checked((int)document.Number(f)) : 0;
         if ((flags & (2 | 32)) != 0 || Equals(annotation.GetValueOrDefault("/Subtype"), "/Popup")) return;
-        PdfDocument.Reject(annotation, "/OC");
+        if (annotation.TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
         if ((flags & (8 | 16)) != 0) throw new NotSupportedException("Fixed zoom or rotation annotations are unsupported.");
         if (!annotation.TryGetValue("/AP", out var appearance))
         {
@@ -1376,7 +1385,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void DrawForm(Dictionary<string, object> header, byte[] contents)
     {
-        PdfDocument.Reject(header, "/OC", "/Ref");
+        if (header.TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
+        PdfDocument.Reject(header, "/Ref");
         bool isolated = false, knockout = false;
         if (header.TryGetValue("/Group", out var group))
         {
@@ -1641,6 +1651,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             length = checked((int)((((long)width * channels * bits + 7) / 8) * height));
         }
         var raw = reader.InlineSamples(length, outerFilter);
+        if (!_visible) return;
         var decoded = PdfStreamFilters.Decode(document, header, raw, cancellation, ref _streamBudget);
         DrawImage(header, decoded);
     }
@@ -1660,7 +1671,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private void DrawObject(string name)
     {
         var objects = document.Dictionary(_resources["/XObject"]);
-        var (header, samples) = ReadStream(objects[name]);
+        if (!_visible) return;
+        var reference=objects[name];
+        if (document.Layers!=null && document.Dictionary(reference).TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
+        var (header, samples) = ReadStream(reference);
+        if (document.Layers==null && header.ContainsKey("/OC")) throw new InvalidDataException("Missing optional-content configuration.");
         if (Equals(header["/Subtype"], "/Form")) { DrawForm(header, samples); return; }
         if (!Equals(header["/Subtype"], "/Image")) throw new NotSupportedException("Unsupported XObject subtype.");
         DrawImage(header, samples);
