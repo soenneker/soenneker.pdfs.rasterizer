@@ -6,6 +6,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class JpxCodeBlock(int width, int height, int orientation, CancellationToken cancellation)
 {
+    private readonly byte[] _lastPlane = new byte[width * height];
     private readonly int[] _values = new int[checked(width * height)];
     private readonly bool[] _visited = new bool[width * height], _refined = new bool[width * height];
     private readonly byte[] _states = new byte[19];
@@ -29,10 +30,11 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
         if (predictNegative) { h = -h; v = -v; }
         int context = h == 0 ? (v == 0 ? 9 : 10) : (v < 0 ? 11 : v == 0 ? 12 : 13);
         bool negative = (Bit(context) == 1) ^ predictNegative;
+        _lastPlane[y * width + x] = (byte)plane;
         _values[y * width + x] = (negative ? -1 : 1) * (1 << plane);
     }
 
-    internal int[] Decode(ReadOnlyMemory<byte> body, int plane, int passes)
+    internal double[] Decode(ReadOnlyMemory<byte> body, int plane, int passes, double step, bool reversible)
     {
         if (plane is < 0 or > 24 || passes > 3 * plane + 1) throw new InvalidDataException("Invalid JPEG 2000 coding passes.");
         _mq = new MqDecoder(body);
@@ -71,6 +73,7 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
                         {
                             if (_values[i] == 0) continue;
                             if (Bit(_refined[i] ? 16 : context != 0 ? 15 : 14) != 0) _values[i] += Math.Sign(_values[i]) * (1 << plane);
+                            _lastPlane[i] = (byte)plane;
                             _refined[i] = true;
                         }
                         else if (_values[i] == 0 && (pass == 2 || context != 0))
@@ -82,6 +85,13 @@ internal sealed class JpxCodeBlock(int width, int height, int orientation, Cance
                 }
             }
         }
-        return _values;
+        var result = new double[_values.Length];
+        for (int i = 0; i < result.Length; i++)
+        {
+            double midpoint = Math.ScaleB(.5, _lastPlane[i]);
+            if (reversible) midpoint = Math.Floor(midpoint);
+            result[i] = (_values[i] + Math.Sign(_values[i]) * midpoint) * step;
+        }
+        return result;
     }
 }

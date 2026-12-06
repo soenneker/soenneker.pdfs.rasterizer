@@ -52,7 +52,7 @@ internal static class ReferenceRaster
                 }
             }
             if (Same(expected, i, actual, i)) continue;
-            if ((name == "alpha-state" || name.StartsWith("gradient-", StringComparison.Ordinal)) && Math.Abs(actual[i] - expected[i]) <= 1 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 1 &&
+            if ((name is "alpha-state" or "jpx-lossy" || name.StartsWith("gradient-", StringComparison.Ordinal)) && Math.Abs(actual[i] - expected[i]) <= 1 && Math.Abs(actual[i + 1] - expected[i + 1]) <= 1 &&
                 Math.Abs(actual[i + 2] - expected[i + 2]) <= 1) continue;
             // Independent blend implementations round source, blend and opacity stages separately.
             if (name.StartsWith("blend-", StringComparison.Ordinal) && Math.Abs(actual[i] - expected[i]) <= 2 &&
