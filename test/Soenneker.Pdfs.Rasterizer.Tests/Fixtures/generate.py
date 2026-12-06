@@ -969,8 +969,8 @@ def jpx_mapping_fixtures():
     def box(tag, body):
         return struct.pack(">I", len(body)+8)+tag+body
     colors = [(216,48,12),(32,172,80),(64,96,220),(160,72,176)]
-    for name in ("palette","order","alpha","premultiplied","ignore-alpha"):
-        mode = "L" if name=="palette" else "RGB" if name=="order" else "RGBA"
+    for name in ("palette","palette-wide","order","alpha","premultiplied","ignore-alpha"):
+        mode = "L" if name.startswith("palette") else "RGB" if name=="order" else "RGBA"
         source=Image.new(mode,(32,24))
         for y in range(24):
             for x in range(32):
@@ -986,9 +986,20 @@ def jpx_mapping_fixtures():
         pos=raw.index(b"jp2h")-4
         end=pos+int.from_bytes(raw[pos:pos+4],"big")
         header=raw[pos+8:end]
-        if name=="palette":
+        if name.startswith("palette"):
             header=header.replace(box(b"colr",bytes.fromhex("01000000000011")),box(b"colr",bytes.fromhex("01000000000010")))
-            header+=box(b"pclr",struct.pack(">HB",4,3)+bytes([7]*3)+b"".join(bytes(rgb) for rgb in colors))
+            if name=="palette-wide":
+                depths=[17,31,38]
+                table=bytearray()
+                for rgb in colors:
+                    for c,(value,depth) in enumerate(zip(rgb,depths)):
+                        sample=(value*((1<<depth)-1)+127)//255
+                        if c==1: sample^=1<<(depth-1)
+                        table.extend(sample.to_bytes((depth+7)//8,"big"))
+                palette=bytes([16,128+30,37])+table
+            else:
+                palette=bytes([7]*3)+b"".join(bytes(rgb) for rgb in colors)
+            header+=box(b"pclr",struct.pack(">HB",4,3)+palette)
             header+=box(b"cmap",b"".join(struct.pack(">HBB",0,1,c) for c in range(3)))
         if name=="order":
             header+=box(b"cdef",struct.pack(">H",3)+b"".join(struct.pack(">HHH",c,0,a) for c,a in [(2,1),(0,2),(1,3)]))
@@ -1731,6 +1742,8 @@ def references(pattern="*.pdf"):
                                "original":"1 0 0 1 5 35"}[pdf.stem.split("-")[-1]]
                     page.Contents=doc.make_stream(("1 g 6 16 84 32 re f 0 G 1 w 6.5 16.5 83 31 re S q "+placement+" cm /Icon Do Q").encode())
                     doc.save(reference_pdf)
+            if pdf.stem=="jpx-map-palette-wide":
+                reference_pdf=ROOT/"jpx-map-palette.pdf"
             if pdf.stem in ("jpx-map-alpha","jpx-map-premultiplied"):
                 # Poppler ignores embedded JPX opacity here. Flatten the known
                 # source samples onto white, then let Poppler render the PDF.

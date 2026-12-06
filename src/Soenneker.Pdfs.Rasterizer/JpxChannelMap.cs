@@ -41,7 +41,7 @@ internal sealed class JpxChannelMap
             for (int c=0;c<columns;c++)
             {
                 depths[c]=(data[3+c]&127)+1;
-                if (depths[c]>16) throw new NotSupportedException("JP2 palette precision above 16 bits.");
+                if (depths[c]>38) throw new InvalidDataException("JP2 palette precision exceeds 38 bits.");
             }
             int stride=0;
             foreach (int depth in depths) stride+=(depth+7)/8;
@@ -52,13 +52,16 @@ internal sealed class JpxChannelMap
                 cancellation.ThrowIfCancellationRequested();
                 for (int c=0;c<columns;c++)
                 {
-                    int n=depths[c],v=n<=8?data[pos]:U16(data[pos..]);
-                    pos+=(n+7)/8;
-                    v&=(1<<n)-1;
-                    if ((data[3+c]&128)!=0) v^=1<<(n-1);
-                    palette[row*columns+c]=v;
+                    int depth = depths[c];
+                    long value = 0;
+                    for (int b = 0; b < (depth + 7) / 8; b++) value = (value << 8) | data[pos++];
+                    long paletteMaximum = (1L << depth) - 1;
+                    value &= paletteMaximum;
+                    if ((data[3+c] & 128) != 0) value ^= 1L << (depth-1);
+                    palette[row*columns+c] = depth <= 16 ? (int)value : (int)((value * 65535 + paletteMaximum/2) / paletteMaximum);
                 }
             }
+            for (int c = 0; c < columns; c++) depths[c] = Math.Min(depths[c], 16);
             if (pos!=data.Length) throw new InvalidDataException("Invalid JP2 palette length.");
         }
         var components=new int[channels];
