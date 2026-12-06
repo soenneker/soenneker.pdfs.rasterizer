@@ -10,24 +10,46 @@ internal sealed class PdfShading
 {
     private readonly double[] _coordinates, _domain;
     private readonly bool _start, _end;
-    private readonly PdfColorFunction _function;
+    private readonly PdfColorFunction? _function;
+    private readonly PdfVectorFunction? _surfaceFunction;
+    private readonly Matrix3x2 _inverse;
+    private readonly bool _invertible;
+    private readonly PdfTintSpace? _tint;
+    private readonly PdfRgbProfile? _profile;
+    private readonly PdfCalibratedColor? _calibrated;
     private readonly double[]? _box;
     private readonly int _channels;
 
     internal PdfShading(PdfDocument doc, Dictionary<string, object> shading, Func<object, byte[]> readStream)
     {
         int type = checked((int)doc.Number(shading["/ShadingType"]));
-        if (type is not (2 or 3)) throw new NotSupportedException($"Unsupported shading type {type}.");
-        int channels = doc.Resolve(shading["/ColorSpace"]) switch
+        if (type is not (1 or 2 or 3)) throw new NotSupportedException($"Unsupported shading type {type}.");
+        object space=doc.Resolve(shading["/ColorSpace"]);
+        if (space is List<object> tint && tint.Count>=4 && tint[0] is "/Separation" or "/DeviceN")
+            _tint=new PdfTintSpace(doc,tint,readStream);
+        if (space is List<object> {Count:2} cie && cie[0] is "/Lab" or "/CalGray" or "/CalRGB") _calibrated=new(doc,cie);
+        if (space is List<object> {Count:2} icc && Equals(icc[0],"/ICCBased"))
+            _profile=PdfRgbProfile.Load(doc,icc[1],PdfSampledImage.ChannelCount(doc,icc),readStream);
+        int channels = _profile!=null?PdfSampledImage.ChannelCount(doc,space):_calibrated?.Channels??_tint?.Channels ?? space switch
         {
             "/DeviceGray" => 1,
             "/DeviceRGB" => 3,
+            "/DeviceCMYK" => 4,
             _ => throw new NotSupportedException("Unsupported shading color space.")
         };
+        if (shading.TryGetValue("/BBox", out var bounds)) _box=PdfShadingFunction.Numbers(doc,bounds,4);
+        if (type==1)
+        {
+            _channels=channels;_coordinates=[];
+            _domain=shading.TryGetValue("/Domain",out var area)?PdfShadingFunction.Numbers(doc,area,4):[0,1,0,1];
+            var m=shading.TryGetValue("/Matrix",out var transform)?PdfShadingFunction.Numbers(doc,transform,6):[1,0,0,1,0,0];
+            _invertible=Matrix3x2.Invert(new((float)m[0],(float)m[1],(float)m[2],(float)m[3],(float)m[4],(float)m[5]),out _inverse);
+            _surfaceFunction=new PdfShadingFunction(readStream).ParseVector(doc,shading["/Function"],2,channels);
+            return;
+        }
         _coordinates = PdfShadingFunction.Numbers(doc, shading["/Coords"], type == 2 ? 4 : 6);
         if (type == 3 && (_coordinates[2] < 0 || _coordinates[5] < 0)) throw new InvalidDataException("Negative shading radius.");
         _domain = shading.TryGetValue("/Domain", out var domain) ? PdfShadingFunction.Numbers(doc, domain, 2) : [0, 1];
-        if (shading.TryGetValue("/BBox", out var box)) _box = PdfShadingFunction.Numbers(doc, box, 4);
         _channels = channels;
         if (shading.TryGetValue("/Extend", out var extend))
         {
@@ -41,7 +63,17 @@ internal sealed class PdfShading
 
     internal int? At(Vector2 point)
     {
+        if (_tint?.Invisible==true) return null;
         if (_box != null && (point.X < _box[0] || point.Y < _box[1] || point.X > _box[2] || point.Y > _box[3])) return null;
+        if (_surfaceFunction!=null)
+        {
+            if (!_invertible) return null;
+            var p=Vector2.Transform(point,_inverse);
+            if (p.X<_domain[0] || p.X>_domain[1] || p.Y<_domain[2] || p.Y>_domain[3]) return null;
+            Span<double> components=stackalloc double[_channels];
+            _surfaceFunction([p.X,p.Y],components);
+            return _calibrated?.Convert(components)??_tint?.Convert(components)??PdfShadingFunction.Color(components,_profile);
+        }
         double px = point.X - _coordinates[0], py = point.Y - _coordinates[1];
         bool radial = _coordinates.Length == 6;
         int next = radial ? 3 : 2;
@@ -75,7 +107,7 @@ internal sealed class PdfShading
         if (t < 0 && !_start || t > 1 && !_end) return null;
         t = Math.Clamp(t, 0, 1);
         Span<double> output = stackalloc double[_channels];
-        _function(_domain[0] + t * (_domain[1] - _domain[0]), output);
-        return PdfShadingFunction.Color(output);
+        _function!(_domain[0] + t * (_domain[1] - _domain[0]), output);
+        return _calibrated?.Convert(output)??_tint?.Convert(output)??PdfShadingFunction.Color(output,_profile);
     }
 }

@@ -10,6 +10,8 @@ internal sealed class PdfSampledImage
     private readonly byte[] _samples;
     private readonly int[]? _palette;
     private readonly PdfRgbProfile? _profile;
+    private readonly PdfTintSpace? _tint;
+    private readonly PdfCalibratedColor? _calibrated;
     private readonly int _bits, _maximum, _stride;
     private readonly float[] _decode;
     private readonly bool _directRgb;
@@ -18,7 +20,7 @@ internal sealed class PdfSampledImage
     internal int Height { get; }
     internal int Channels { get; }
     internal bool Stencil { get; }
-    internal bool HasShapeMask => Stencil || _keyMask!=null;
+    internal bool HasShapeMask => Stencil || _keyMask!=null || _tint?.Invisible==true;
     private readonly bool _interpolate;
     private readonly byte[]? _opacity;
     private double[]? _matte;
@@ -45,6 +47,9 @@ internal sealed class PdfSampledImage
             if (Stencil) throw new InvalidDataException("Unexpected palette on stencil.");
             _palette = Palette(doc, indexed, readStream);
         }
+        else if (space is List<object> {Count:2} cie && cie[0] is "/Lab" or "/CalGray" or "/CalRGB") _calibrated=new(doc,cie);
+        else if (space is List<object> tint && tint[0] is "/Separation" or "/DeviceN")
+            _tint=new PdfTintSpace(doc,tint,readStream);
         else if (space is List<object> list)
         {
             _profile = PdfRgbProfile.Load(doc, list[1], Channels, readStream);
@@ -61,14 +66,14 @@ internal sealed class PdfSampledImage
         if ((long)_stride * Height != samples.Length) throw new InvalidDataException("Invalid image sample count.");
         _samples = samples;
         _decode = header.TryGetValue("/Decode", out var decode) ? doc.ArrayValue(decode).Select(doc.Number).ToArray()
-            : _palette != null ? [0, _maximum] : Channels == 1 ? [0, 1] : Channels == 4 ? [0, 1, 0, 1, 0, 1, 0, 1] : [0, 1, 0, 1, 0, 1];
+            : _calibrated!=null ? Array.ConvertAll(_calibrated.Range,v=>(float)v) : _tint!=null ? Enumerable.Range(0,2*Channels).Select(i=>(float)(i%2)).ToArray() : _palette != null ? [0, _maximum] : Channels == 1 ? [0, 1] : Channels == 4 ? [0, 1, 0, 1, 0, 1, 0, 1] : [0, 1, 0, 1, 0, 1];
         if (_decode.Length != 2 * Channels) throw new InvalidDataException("Invalid image decode array.");
         if (header.TryGetValue("/Mask", out var mask) && doc.Resolve(mask) is List<object> key)
         {
             _keyMask = key.Select(v => Integer(doc, v)).ToArray();
             if (_keyMask.Length != 2 * Channels) throw new InvalidDataException("Invalid image color key.");
         }
-        _directRgb = Channels == 3 && _bits == 8 && _keyMask == null && _palette == null &&
+        _directRgb = _calibrated==null && _tint==null && Channels == 3 && _bits == 8 && _keyMask == null && _palette == null &&
             _decode[0] == 0 && _decode[1] == 1 && _decode[2] == 0 && _decode[3] == 1 && _decode[4] == 0 && _decode[5] == 1;
     }
 
@@ -77,23 +82,21 @@ internal sealed class PdfSampledImage
         "/DeviceGray" => 1,
         "/DeviceRGB" => 3,
         "/DeviceCMYK" => 4,
+        List<object> {Count:2} cie when cie[0] is "/Lab" or "/CalRGB"=>3,
+        List<object> {Count:2} gray when Equals(gray[0],"/CalGray")=>1,
+        List<object> tint when tint.Count>=4 && tint[0] is "/Separation" or "/DeviceN"=>PdfTintSpace.Count(doc,tint),
         List<object> indexed when indexed.Count == 4 && Equals(indexed[0], "/Indexed") => 1,
         List<object> list when list.Count == 2 && Equals(list[0], "/ICCBased") && Integer(doc, doc.Dictionary(list[1])["/N"]) is int channels and (1 or 3 or 4) => channels,
         _ => throw new NotSupportedException("Unsupported image color space.")
     };
 
-    private static int[] Palette(PdfDocument doc, List<object> indexed, Func<object, byte[]> readStream)
+    internal static int[] Palette(PdfDocument doc, List<object> indexed, Func<object, byte[]> readStream)
     {
         int size = checked(Integer(doc, indexed[2]) + 1);
         if (size is < 1 or > 256) throw new InvalidDataException("Invalid indexed color count.");
         object space = doc.Resolve(indexed[1]);
-        int channels = space switch
-        {
-            "/DeviceGray" => 1,
-            "/DeviceRGB" => 3,
-            "/DeviceCMYK" => 4,
-            _ => throw new NotSupportedException("Unsupported palette base color space.")
-        };
+        if (space is List<object> nested && nested[0] is "/Pattern" or "/Indexed") throw new InvalidDataException("Invalid indexed base space.");
+        int channels=ChannelCount(doc,space);
         var lookup = doc.Resolve(indexed[3]);
         byte[] bytes;
         if (lookup is Memory<byte> literal)
@@ -104,17 +107,11 @@ internal sealed class PdfSampledImage
         }
         else bytes = readStream(indexed[3]);
         if (bytes.Length < size * channels) throw new InvalidDataException("Truncated indexed color table.");
-        var palette = new int[size];
-        for (int i = 0; i < size; i++)
-        {
-            int offset = i * channels;
-            palette[i] = channels switch
-            {
-                1 => bytes[offset] * 0x010101,
-                3 => bytes[offset] << 16 | bytes[offset + 1] << 8 | bytes[offset + 2],
-                _ => DeviceCmyk.ToRgb(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3])
-            };
-        }
+        if (bytes.Length>size*channels) Array.Resize(ref bytes,size*channels);
+        var table=new PdfSampledImage(doc,new Dictionary<string,object> {["/ColorSpace"]=space,
+            ["/Width"]=size.ToString(System.Globalization.CultureInfo.InvariantCulture),["/Height"]="1",["/BitsPerComponent"]="8"},bytes,readStream);
+        var palette=new int[size];
+        for (int i=0;i<size;i++) palette[i]=table.Texel(i,0,out _);
         return palette;
     }
 
@@ -162,6 +159,7 @@ internal sealed class PdfSampledImage
             return _profile?.Convert(rgb) ?? rgb;
         }
         double maskAlpha=_matteMask==null?1:(_matteMask.Texel(x,y,out _) & 255)/255d;
+        Span<double> tints=stackalloc double[_tint==null && _calibrated==null?0:Channels];
         int result = 0;
         transparent = _keyMask != null;
         for (int c = 0; c < Channels; c++)
@@ -177,11 +175,15 @@ internal sealed class PdfSampledImage
             if (_keyMask != null) transparent &= raw >= _keyMask[c * 2] && raw <= _keyMask[c * 2 + 1];
             double normalized = (1 - raw / (double)_maximum) * _decode[2 * c] + raw / (double)_maximum * _decode[2 * c + 1];
             if (_matte!=null && maskAlpha>0) normalized=_matte[c]+(normalized-_matte[c])/maskAlpha;
+            if (_calibrated!=null) {tints[c]=normalized;continue;}
+            if (_tint!=null) {tints[c]=Math.Clamp(normalized,0,1);continue;}
             if (_palette != null) return _palette[(int)Math.Clamp(Math.Floor(normalized + .5), 0, _palette.Length - 1)];
             int component = (int)Math.Floor(Math.Clamp(normalized, 0, 1) * 255 + .5);
             if (Stencil) transparent = component >= 128;
             result = result * 256 + component;
         }
+        if (_calibrated!=null) return _calibrated.Convert(tints);
+        if (_tint!=null) {transparent|=_tint.Invisible;return _tint.Convert(tints);}
         if (Channels == 4) return _profile?.Convert(result) ?? DeviceCmyk.ToRgb((int)((uint)result >> 24), (result >> 16) & 255, (result >> 8) & 255, result & 255);
         if (Channels == 1) result *= 0x010101;
         return _profile?.Convert(result) ?? result;

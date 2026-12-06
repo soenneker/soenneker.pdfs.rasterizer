@@ -80,8 +80,6 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if ((long)width * height > document.Limits.MaxPixels) throw new InvalidDataException("Page pixel limit exceeded.");
         _image = new RasterImage(width, height);
         if (page.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
-        if (_resources.TryGetValue("/ColorSpace", out var spaces))
-            PdfDocument.Reject(document.Dictionary(spaces), "/DefaultRGB", "/DefaultGray", "/DefaultCMYK");
         var pageTransform = _defaultMatrix = _transform;
         if (page.TryGetValue("/Contents", out var content))
         {
@@ -154,6 +152,19 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int Color(PdfPaintSpace space)
         {
             Count(space.Channels);
+            if (space.Palette is {} palette) return palette[(int)Math.Clamp(Math.Floor(N(0)+.5),0,palette.Length-1)];
+            if (space.Calibrated is {} calibrated)
+            {
+                Span<double> inputs=stackalloc double[space.Channels];
+                for (int i=0;i<inputs.Length;i++) inputs[i]=N(i);
+                return calibrated.Convert(inputs);
+            }
+            if (space.Tint is {} tint)
+            {
+                Span<double> inputs=stackalloc double[space.Channels];
+                for (int i=0;i<inputs.Length;i++) inputs[i]=Math.Clamp(N(i),0,1);
+                return tint.Convert(inputs);
+            }
             int color = space.Channels switch
             {
                 1 => Component(0) * 0x010101,
@@ -215,7 +226,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (literal != null && op is not ("Tj" or "'" or "\"")) throw new NotSupportedException($"Unsupported PDF text operator '{op}'.");
             if (op[0] is '/' or '+' or '-' or '.' || char.IsAsciiDigit(op[0]))
             {
-                if (args.Count >= 6) throw new InvalidDataException("Too many graphics operands.");
+                if (args.Count >= 33) throw new InvalidDataException("Too many graphics operands.");
                 args.Add(op);
                 continue;
             }
@@ -237,19 +248,26 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "CS":
                     Count(1);
                     var components = PaintSpace(args[0]);
-                    if (op == "cs") { _components.Fill = components; _color = 0; }
-                    else { _components.Stroke = components; _stroke = _stroke with { Color = 0 }; }
+                    int initial=components.Palette?[0]??0;
+                    if (components.Tint is {} ink)
+                    {
+                        var fullTint=new double[ink.Channels];
+                        Array.Fill(fullTint,1);
+                        initial=ink.Convert(fullTint);
+                    }
+                    if (op == "cs") { _components.Fill = components; _color = initial; }
+                    else { _components.Stroke = components; _stroke = _stroke with { Color = initial }; }
                     break;
-                case "g": _components.Fill = new(1); goto case "sc";
-                case "rg": _components.Fill = new(3); goto case "sc";
-                case "k": _components.Fill = new(4); goto case "sc";
+                case "g": _components.Fill = DeviceSpace("/DeviceGray",1); goto case "sc";
+                case "rg": _components.Fill = DeviceSpace("/DeviceRGB",3); goto case "sc";
+                case "k": _components.Fill = DeviceSpace("/DeviceCMYK",4); goto case "sc";
                 case "scn" when _components.Fill.IsPattern:
                     _components.Fill = SelectPattern(_components.Fill, args, out _color);
                     break;
                 case "scn": case "sc": _color = Color(_components.Fill); break;
-                case "G": _components.Stroke = new(1); goto case "SC";
-                case "RG": _components.Stroke = new(3); goto case "SC";
-                case "K": _components.Stroke = new(4); goto case "SC";
+                case "G": _components.Stroke = DeviceSpace("/DeviceGray",1); goto case "SC";
+                case "RG": _components.Stroke = DeviceSpace("/DeviceRGB",3); goto case "SC";
+                case "K": _components.Stroke = DeviceSpace("/DeviceCMYK",4); goto case "SC";
                 case "SCN" when _components.Stroke.IsPattern:
                     _components.Stroke = SelectPattern(_components.Stroke, args, out var baseColor);
                     _stroke = _stroke with { Color = baseColor };
@@ -394,7 +412,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void Fill(bool evenOdd, byte[]? coverage = null)
     {
-        if (_paths.Count == 0 || !_visible && coverage==null) return;
+        if (_paths.Count == 0 || (!_visible || _components.Fill.Tint?.Invisible==true) && coverage==null) return;
         if (coverage == null && _components.Fill.IsPattern)
         {
             if (_components.Fill.Pattern == null) return;
@@ -507,13 +525,25 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private void ShadeObject(object reference)
     {
         var settings = document.Dictionary(reference);
+        if (settings.TryGetValue("/ColorSpace",out var shadeSpace)) settings["/ColorSpace"]=ResolveColorSpace(shadeSpace);
         if (document.Number(settings["/ShadingType"]) is 4 or 5 or 6 or 7)
         {
             var mesh = new PdfTriangleMesh(document, settings, ReadStream(reference).Bytes, f => ReadStream(f).Bytes);
+            var originalClip=_clip;
+            if (settings.TryGetValue("/BBox",out var bbox))
+            {
+                var (lo,hi)=Box(bbox);
+                if (_paths.Count!=0) throw new InvalidDataException("Mesh clipping inside an unfinished path.");
+                AddSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y),Point(hi.X,hi.Y),Point(lo.X,hi.Y)]);
+                _clipRule=false;
+                _clip=MakePendingClip();
+                ClearPath();
+            }
             mesh.Draw(_transform, _image.Width, _image.Height, Spend, (x, y, color) =>
             {
                 if (_clip == null || _clip[y * _image.Width + x] != 0) Pixel(x, y, color);
             });
+            _clip=originalClip;
             return;
         }
         var shading = new PdfShading(document, settings, f => ReadStream(f).Bytes);
@@ -957,7 +987,15 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int flags = annotation.TryGetValue("/F", out var f) ? checked((int)document.Number(f)) : 0;
         if ((flags & (2 | 32)) != 0 || Equals(annotation.GetValueOrDefault("/Subtype"), "/Popup")) return;
         if (annotation.TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
-        if ((flags & (8 | 16)) != 0) throw new NotSupportedException("Fixed zoom or rotation annotations are unsupported.");
+        // Raster DPI changes output resolution. The page is viewed at its nominal zoom.
+        if ((flags & 16)!=0)
+        {
+            var (lo,hi)=Box(annotation["/Rect"]);
+            var pivot=new Vector2(lo.X,hi.Y);
+            var anchor=Vector2.Transform(pivot,pageTransform);
+            float scale=new Vector2(pageTransform.M11,pageTransform.M12).Length();
+            pageTransform=Matrix3x2.CreateTranslation(-pivot)*Matrix3x2.CreateScale(scale,-scale)*Matrix3x2.CreateTranslation(anchor);
+        }
         if (!annotation.TryGetValue("/AP", out var appearance))
         {
             if (Equals(annotation.GetValueOrDefault("/Subtype"), "/Link"))
@@ -1603,8 +1641,6 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var saved = (_transform, _color, _stroke, _style, _resources, _clip, _softMask, _stateFloor, _alpha, _components, _flatnessSquared);
         _stateFloor = _states.Count;
         if (header.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
-        if (_resources.TryGetValue("/ColorSpace", out var spaces))
-            PdfDocument.Reject(document.Dictionary(spaces), "/DefaultGray", "/DefaultRGB", "/DefaultCMYK");
         var defaultMatrix = _defaultMatrix;
         _defaultMatrix = _transform = FormMatrix(header) * _transform;
         if (!glyph)
@@ -1791,6 +1827,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private PdfPaintSpace PaintSpace(string name)
     {
         object value = ResolveColorSpace(name);
+        if (value is List<object> {Count:4} indexed && Equals(indexed[0],"/Indexed"))
+            return new(1,Palette:PdfSampledImage.Palette(document,indexed,v=>ReadStream(v).Bytes));
+        if (value is List<object> {Count:2} cie && cie[0] is "/Lab" or "/CalGray" or "/CalRGB")
+        {
+            var calibrated=new PdfCalibratedColor(document,cie);
+            return new(calibrated.Channels,Calibrated:calibrated);
+        }
+        if (value is List<object> tint && tint.Count>=4 && tint[0] is "/Separation" or "/DeviceN")
+        {
+            var ink=new PdfTintSpace(document,tint,v=>ReadStream(v).Bytes);
+            return new(ink.Channels,Tint:ink);
+        }
         if (Equals(value, "/Pattern")) return new(0, IsPattern: true);
         if (value is List<object> { Count: 2 } patternSpace && Equals(patternSpace[0], "/Pattern"))
         {
@@ -1823,13 +1871,23 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         };
     }
 
+    private PdfPaintSpace DeviceSpace(string name,int channels) =>
+        _resources.ContainsKey("/ColorSpace")?PaintSpace(name):new(channels);
+
     private object ResolveColorSpace(object value)
     {
-        object space = document.Resolve(value);
-        if (space is string name && name is not ("/DeviceGray" or "/DeviceRGB" or "/DeviceCMYK" or "/Pattern")
-            && _resources.TryGetValue("/ColorSpace", out var spaces) && document.Dictionary(spaces).TryGetValue(name, out var named))
-            return document.Resolve(named);
-        return space;
+        object space=document.Resolve(value);
+        if (space is not string name || !_resources.TryGetValue("/ColorSpace",out var entry)) return space;
+        var spaces=document.Dictionary(entry);
+        if (name is not ("/DeviceGray" or "/DeviceRGB" or "/DeviceCMYK" or "/Pattern") &&
+            spaces.TryGetValue(name,out var named))
+        {
+            space=document.Resolve(named);
+            if (space is not string device) return space;
+            name=device;
+        }
+        string? key=name switch {"/DeviceRGB"=>"/DefaultRGB","/DeviceGray"=>"/DefaultGray","/DeviceCMYK"=>"/DefaultCMYK",_=>null};
+        return key!=null && spaces.TryGetValue(key,out var replacement)?document.Resolve(replacement):space;
     }
 
     private void InlineImage(PdfReader reader)

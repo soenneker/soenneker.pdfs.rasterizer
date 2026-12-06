@@ -8,34 +8,41 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class PdfTriangleMesh
 {
-    private readonly List<(Vector2 Point, Vector3 Color)> _vertices = [];
+    private readonly List<(Vector2 Point, Vector4 Color)> _vertices = [];
     private readonly List<(int A, int B, int C)> _triangles = [];
 
     private readonly List<PdfMeshPatch> _patches = [];
     private readonly PdfColorFunction? _function;
     private readonly int _channels;
+    private readonly PdfTintSpace? _tint;
+    private readonly PdfCalibratedColor? _calibrated;
+    private readonly PdfRgbProfile? _profile;
 
     internal PdfTriangleMesh(PdfDocument doc, Dictionary<string, object> settings, byte[] data, Func<object, byte[]> readStream)
     {
-        PdfDocument.Reject(settings, "/BBox");
+
         int Int(string key) => checked((int)doc.Number(settings[key]));
         int type = Int("/ShadingType"), coordinateBits = Int("/BitsPerCoordinate"), colorBits = Int("/BitsPerComponent");
         int flagBits = type != 5 ? Int("/BitsPerFlag") : 0;
         if (coordinateBits is not (1 or 2 or 4 or 8 or 12 or 16 or 24 or 32) ||
             colorBits is not (1 or 2 or 4 or 8 or 12 or 16) || type != 5 && flagBits is not (2 or 4 or 8))
             throw new InvalidDataException("Invalid mesh bit depth.");
-        int channels = doc.Resolve(settings["/ColorSpace"]) switch
+        var space=doc.Resolve(settings["/ColorSpace"]);
+        int channels=PdfSampledImage.ChannelCount(doc,space);
+        if (space is List<object> cs)
         {
-            "/DeviceRGB" => 3,
-            "/DeviceGray" => 1,
-            _ => throw new NotSupportedException("Unsupported mesh color space.")
-        };
+            if (cs[0] is "/Separation" or "/DeviceN") _tint=new(doc,cs,readStream);
+            else if (cs[0] is "/CalGray" or "/CalRGB" or "/Lab") _calibrated=new(doc,cs);
+            else if (Equals(cs[0],"/ICCBased")) _profile=PdfRgbProfile.Load(doc,cs[1],channels,readStream);
+            else throw new InvalidDataException("Invalid mesh color space.");
+        }
         _channels = channels;
         if (settings.TryGetValue("/Function", out var function))
         {
             _function = new PdfShadingFunction(readStream).Parse(doc, function, channels);
             channels = 1;
         }
+        if (channels>4) throw new NotSupportedException("Direct mesh colors with more than four components.");
         var decode = doc.ArrayValue(settings["/Decode"]).Select(doc.Number).ToArray();
         if (decode.Length != 4 + channels * 2) throw new InvalidDataException("Invalid mesh decode ranges.");
         int bit = 0;
@@ -46,10 +53,11 @@ internal sealed class PdfTriangleMesh
             return value;
         }
         float Decode(int bits, int offset) => (float)(decode[offset] + ((double)decode[offset + 1] - decode[offset]) * Read(bits) / ((1UL << bits) - 1));
-        Vector3 ReadColor()
+        Vector4 ReadColor()
         {
             float first = Decode(colorBits, 4);
-            return channels == 1 ? new Vector3(first) : new Vector3(first, Decode(colorBits, 6), Decode(colorBits, 8));
+            return channels==1?new Vector4(first):new Vector4(first,Decode(colorBits,6),
+                channels>=3?Decode(colorBits,8):0,channels==4?Decode(colorBits,10):0);
         }
         if (type >= 6)
         {
@@ -60,7 +68,7 @@ internal sealed class PdfTriangleMesh
                 int flag = (int)Read(flagBits);
                 if (flag > 3 || flag != 0 && _patches.Count == 0) throw new InvalidDataException("Invalid patch continuation.");
                 var points = new Vector2[type == 6 ? 12 : 16];
-                var colors = new Vector3[4];
+                var colors = new Vector4[4];
                 if (flag != 0)
                 {
                     var previous = _patches[^1];
@@ -122,8 +130,8 @@ internal sealed class PdfTriangleMesh
         foreach (var patch in _patches) steps = Math.Max(steps, patch.Steps(matrix));
         if (_patches.Count > 0)
         {
-            var previous = new (Vector2, Vector3)[steps + 1];
-            var current = new (Vector2, Vector3)[steps + 1];
+            var previous = new (Vector2, Vector4)[steps + 1];
+            var current = new (Vector2, Vector4)[steps + 1];
             foreach (var patch in _patches)
             {
                 for (int y = 0; y <= steps; y++)
@@ -141,7 +149,7 @@ internal sealed class PdfTriangleMesh
             }
         }
 
-        void Triangle((Vector2, Vector3) first, (Vector2, Vector3) second, (Vector2, Vector3) third)
+        void Triangle((Vector2, Vector4) first, (Vector2, Vector4) second, (Vector2, Vector4) third)
         {
             Span<double> output = stackalloc double[_channels];
             var (a, ca) = first; var (b, cb) = second; var (c, cc) = third;
@@ -161,14 +169,18 @@ internal sealed class PdfTriangleMesh
                     double u = Edge(b, c, p), v = Edge(c, a, p), w = Edge(a, b, p);
                     if (u < 0 || v < 0 || w < 0 || u == 0 && !Owns(b, c) || v == 0 && !Owns(c, a) || w == 0 && !Owns(a, b)) continue;
                     var interpolated = ca * (float)(u / area) + cb * (float)(v / area) + cc * (float)(w / area);
-                    if (_function != null)
+                    if (_function!=null) _function(interpolated.X,output);
+                    else
                     {
-                        _function(interpolated.X, output);
-                        pixel(x, y, PdfShadingFunction.Color(output));
-                        continue;
+                        output[0]=interpolated.X;
+                        if (_channels>=2) output[1]=interpolated.Y;
+                        if (_channels>=3) output[2]=interpolated.Z;
+                        if (_channels>=4) output[3]=interpolated.W;
                     }
-                    var rgb = Vector3.Clamp(interpolated, Vector3.Zero, Vector3.One) * 255;
-                    pixel(x, y, ((int)MathF.Round(rgb.X) << 16) | ((int)MathF.Round(rgb.Y) << 8) | (int)MathF.Round(rgb.Z));
+                    if (_tint?.Invisible==true) continue;
+                    int color=_calibrated?.Convert(output)??_tint?.Convert(output)??
+                        PdfShadingFunction.Color(output,_profile);
+                    pixel(x,y,color);
                 }
             }
         }

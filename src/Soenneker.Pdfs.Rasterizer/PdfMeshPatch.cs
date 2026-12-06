@@ -4,10 +4,10 @@ using System.Numerics;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-internal sealed class PdfMeshPatch(Vector2[] points, Vector3[] colors)
+internal sealed class PdfMeshPatch(Vector2[] points, Vector4[] colors)
 {
     internal Vector2[] Points => points;
-    internal Vector3[] Colors => colors;
+    internal Vector4[] Colors => colors;
 
     internal int Steps(Matrix3x2 transform)
     {
@@ -24,7 +24,7 @@ internal sealed class PdfMeshPatch(Vector2[] points, Vector3[] colors)
         return (s*s*s)*a + (3*s*s*t)*b + (3*s*t*t)*c + (t*t*t)*d;
     }
 
-    internal (Vector2, Vector3) At(float u, float v)
+    internal (Vector2, Vector4) At(float u, float v)
     {
         var left = Cubic(points[0], points[1], points[2], points[3], v);
         var right = Cubic(points[9], points[8], points[7], points[6], v);
@@ -42,7 +42,7 @@ internal sealed class PdfMeshPatch(Vector2[] points, Vector3[] colors)
             var bilinear = Vector2.Lerp(Vector2.Lerp(points[0], points[9], u), Vector2.Lerp(points[3], points[6], u), v);
             point = Vector2.Lerp(left, right, u) + Vector2.Lerp(bottom, top, v) - bilinear;
         }
-        var color = Vector3.Lerp(Vector3.Lerp(colors[0], colors[3], u), Vector3.Lerp(colors[1], colors[2], u), v);
+        var color = Vector4.Lerp(Vector4.Lerp(colors[0], colors[3], u), Vector4.Lerp(colors[1], colors[2], u), v);
         return (point, color);
     }
 }

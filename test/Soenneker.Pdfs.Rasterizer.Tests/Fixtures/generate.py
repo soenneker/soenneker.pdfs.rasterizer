@@ -309,6 +309,65 @@ def composite_widget_fixtures():
             stream(prefix+"3 begincidchar <0100> 1 <0101> 2 <0102> 3 endcidchar endcmap end end","/Type /CMap /CMapName /WidgetMap"),
             stream(prefix+entry+" endcmap end end"),stream(raw,f"/Length1 {len(raw)}")])
 
+def calibrated_fixtures():
+    cs={"calgray":"[/CalGray << /WhitePoint [.95047 1 1.08883] /Gamma 2 >>]",
+        "calrgb":"[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]",
+        "lab":"[/Lab << /WhitePoint [.9642 1 .8249] /Range [-100 100 -100 100] >>]"}
+    for name,space in cs.items():
+        components={"calgray":".5","calrgb":".5 .25 .125","lab":"60 16 -24"}[name]
+        single("cie-"+name,"/C cs "+components+" sc 8 8 72 40 re f",extra=f"/Resources << /ColorSpace << /C {space} >> >>")
+        samples={"calgray":[64,128,192],"calrgb":[128,64,32,64,32,128,32,128,64],"lab":[153,148,97,128,97,148,180,128,128]}[name]
+        single("cie-image-"+name,"q 72 0 0 40 8 8 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(bytes(samples),f"/Type /XObject /Subtype /Image /Width 3 /Height 1 /BitsPerComponent 8 /ColorSpace {space}")])
+
+def default_color_fixtures():
+    calibrated="[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]"
+    resources=f"/Resources << /ColorSpace << /DefaultRGB {calibrated} /DefaultGray [/CalGray << /WhitePoint [.95047 1 1.08883] >>] >> /XObject << /Im 5 0 R >> >>"
+    single("default-device-colors",".5 .25 .125 rg 8 8 32 32 re f .25 G 4 w 8 48 m 72 48 l S q 32 0 0 32 40 8 cm /Im Do Q",
+           extra=resources,objects=[stream(bytes([64,128,32]),"/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB")])
+
+def special_mesh_fixtures():
+    base="[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]"
+    idx=f"[/Indexed {base} 2 <800000008000000080>]"
+    single("indexed-calibrated-path","/Palette cs 8 8 24 32 re f 1 sc 32 8 24 32 re f 2 sc 56 8 24 32 re f",extra=f"/Resources << /ColorSpace << /Palette {idx} >> >>")
+    single("indexed-calibrated-image","q 72 0 0 32 8 8 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(bytes([0,1,2]),f"/Type /XObject /Subtype /Image /Width 3 /Height 1 /BitsPerComponent 8 /ColorSpace {idx}")])
+    for name,space,values in [("calrgb",base,[128,64,32]),("separation","[/Separation /Brand /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0 0] /N 1 >>]",[255])]:
+        raw=bytes(v for xy in [(8,8),(80,8),(8,48),(80,48)] for v in (*xy,*values))
+        single("mesh-"+name,"/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",
+               objects=[stream(raw,f"/ShadingType 5 /ColorSpace {space} /VerticesPerRow 2 /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 255 0 255 "+"0 1 "*len(values)+"]")])
+
+def tint_fixtures():
+    cs="[/Separation /Brand /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0 0] /N 1 >>]"
+    single("separation-path","/Ink cs 1 scn 8 8 40 32 re f /Blank cs 1 scn 4 4 60 40 re f /Ink CS 1 SCN 4 w 8 48 m 68 48 l S",
+           extra=f"/Resources << /ColorSpace << /Ink {cs} /Blank {cs.replace('/Brand','/None')} >> >>")
+    single("separation-image","q 64 0 0 40 8 8 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(bytes([0,85,170,255]),f"/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace {cs}")])
+    dn="[/DeviceN [/Brand /Other] /DeviceRGB 5 0 R]"
+    fn=stream("{ 0 }","/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]")
+    single("devicen-path","/Ink cs 1 0 scn 8 8 40 32 re f 0 1 scn 48 8 32 32 re f",extra=f"/Resources << /ColorSpace << /Ink {dn} >> >>",objects=[fn])
+    single("devicen-image","q 64 0 0 40 8 8 cm /Im Do Q",extra="/Resources << /XObject << /Im 6 0 R >> >>",
+           objects=[fn,stream(bytes([0,0,255,0,0,255,255,255]),f"/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace {dn}")])
+    single("gradient-separation","/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",
+           objects=[f"<< /ShadingType 2 /ColorSpace {cs} /BBox [8 8 72 48] /Coords [8 8 72 8] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>"])
+
+def function_surface_fixtures():
+    for name,fn in [("calculator",stream("{ pop .5 lt { 1 0 0 } { 0 0 1 } ifelse }","/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]")),
+                    ("sampled",stream(bytes([255,0,0,0,255,0,0,0,255,255,255,255]),"/FunctionType 0 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /BitsPerSample 8 /Size [2 2]"))]:
+        single("gradient-surface-"+name,"/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",
+               objects=["<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [64 0 0 32 8 16] /BBox [8 16 72 48] /Function 6 0 R >>",fn])
+    single("gradient-axial-cmyk","/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",
+           objects=["<< /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [8 8 72 8] /BBox [8 8 72 48] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0 0] /C1 [1 0 0 0] /N 1 >> >>"])
+    single("mesh-cmyk-bbox","/S sh",extra="/Resources << /Shading << /S 5 0 R >> >>",
+           objects=[stream(bytes(v for xy in [(0,0),(96,0),(0,64),(96,64)] for v in (*xy,255,0,0,0)),
+            "/ShadingType 5 /ColorSpace /DeviceCMYK /BBox [8 8 72 48] /VerticesPerRow 2 /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 255 0 255 0 1 0 1 0 1 0 1]")])
+
+def fixed_annotation_fixtures():
+    for name,flags,angle in [("zoom",8,0),("rotate",16,90),("both",24,270)]:
+        single("annotation-fixed-"+name,"",extra=f"/Rotate {angle} /Annots [5 0 R]",
+               objects=[f"<< /Type /Annot /Subtype /Square /F {flags} /Rect [12 16 36 32] /AP << /N 6 0 R >> >>",
+                        stream("1 0 0 rg 0 0 24 16 re f 0 0 1 rg 0 0 8 4 re f","/Type /XObject /Subtype /Form /BBox [0 0 24 16]")])
+
 def jp2_color_fixtures():
     import struct
     from PIL import ImageCms
@@ -1107,6 +1166,12 @@ def text_clip_fixtures():
             doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
 
 def fixtures():
+    default_color_fixtures()
+    special_mesh_fixtures()
+    calibrated_fixtures()
+    tint_fixtures()
+    function_surface_fixtures()
+    fixed_annotation_fixtures()
     truetype_attachment_fixtures()
     composite_widget_fixtures()
     image_matte_fixtures()
@@ -1310,7 +1375,7 @@ def fixtures():
                    f"/Filter /CCITTFaxDecode /DecodeParms << {params} >>")])
     single("invalid-q-depth", "q "*257)
     single("invalid-content-length", "", contents="5 0 R", objects=[b"<< /Length 99999 >>\nstream\nq\nendstream"])
-    single("unsupported-shading", "/S sh",extra="/Resources << /Shading << /S << /ShadingType 1 >> >> >>")
+    single("unsupported-shading", "/S sh",extra="/Resources << /Shading << /S << /ShadingType 8 >> >> >>")
     fn = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >>"
     fn2 = "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 1 0] /N 2 >>"
     stitching = f"<< /FunctionType 3 /Domain [0 1] /Functions [{fn} {fn2}] /Bounds [.5] /Encode [0 1 0 1] >>"
@@ -1666,10 +1731,10 @@ def references(pattern="*.pdf"):
                 standard_font_reference(pdf,reference_pdf)
             for dpi in (72,144):
                 prefix = Path(temporary) / f"{pdf.stem}-{dpi}"
-                if pdf.stem.startswith("blend-knockout-") or pdf.stem in ("blend-softmask-transfer","blend-gray-group"):
+                if pdf.stem.startswith("blend-knockout-") or pdf.stem in ("blend-softmask-transfer","blend-gray-group","gradient-axial-cmyk","mesh-cmyk-bbox"):
                     import os
                     raster=prefix.with_suffix(".ppm")
-                    subprocess.run([os.environ.get("GHOSTSCRIPT","gs"),"-q","-dBATCH","-dNOPAUSE",*(["-dUseFastColor"] if pdf.stem=="blend-gray-group" else []),"-sDEVICE=ppmraw",f"-r{dpi}",f"-sOutputFile={raster}",str(pdf)],check=True)
+                    subprocess.run([os.environ.get("GHOSTSCRIPT","gs"),"-q","-dBATCH","-dNOPAUSE",*(["-dUseFastColor"] if pdf.stem in ("blend-gray-group","gradient-axial-cmyk","mesh-cmyk-bbox") else []),"-sDEVICE=ppmraw",f"-r{dpi}",f"-sOutputFile={raster}",str(pdf)],check=True)
                     with Image.open(io.BytesIO(raster.read_bytes())) as image:
                         if pdf.stem=="blend-knockout-nested":
                             # ISO 32000-1, intrinsic shape: group shape is the union of its

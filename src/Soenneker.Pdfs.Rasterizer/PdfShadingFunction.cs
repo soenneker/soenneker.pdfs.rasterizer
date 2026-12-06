@@ -21,6 +21,113 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
         return Function(doc, reference, channels, 0);
     }
 
+    internal PdfVectorFunction ParseVector(PdfDocument doc,object reference,int inputs,int channels,int depth=0)
+    {
+        if (depth>=8 || inputs is <1 or >32 || channels is <1 or >32) throw new InvalidDataException("Invalid vector function dimensions or nesting.");
+        if (inputs==1)
+        {
+            var scalar=Parse(doc,reference,channels);
+            return (input,output)=>scalar(input[0],output);
+        }
+        if (doc.Resolve(reference) is List<object> list)
+        {
+            if (list.Count!=channels) throw new InvalidDataException("Invalid function array size.");
+            var transforms=list.Select(f=>ParseVector(doc,f,inputs,1,depth+1)).ToArray();
+            return (input,output)=>
+            {
+                for (int i=0;i<transforms.Length;i++) transforms[i](input,output.Slice(i,1));
+            };
+        }
+        var data=doc.Dictionary(reference);
+        var domain=Numbers(doc,data["/Domain"],2*inputs);
+        var range=Numbers(doc,data["/Range"],2*channels);
+        int type=checked((int)doc.Number(data["/FunctionType"]));
+        for (int i=0;i<inputs;i++)
+            if (domain[2*i]>=domain[2*i+1]) throw new InvalidDataException("Invalid function domain.");
+        if (type==4)
+        {
+            var calculator=new PdfCalculator(readStream(reference),doc.Budget);
+            return (input,output)=>
+            {
+                Span<CalculatorValue> stack=stackalloc CalculatorValue[100];
+                for (int i=0;i<inputs;i++) stack[i]=CalculatorValue.Real(Math.Clamp(input[i],domain[2*i],domain[2*i+1]));
+                int n=calculator.Execute(stack,inputs);
+                if (n<channels) throw new InvalidDataException("Missing function results.");
+                for (int i=0;i<channels;i++) output[i]=Math.Clamp(stack[n-channels+i].Number,range[2*i],range[2*i+1]);
+            };
+        }
+        if (type!=0) throw new InvalidDataException("Expected a sampled or calculator function for multiple inputs.");
+        var size=Numbers(doc,data["/Size"],inputs);
+        var strides=new long[inputs];
+        var encode=new double[2*inputs];
+        long samples=channels;
+        for (int i=0;i<inputs;i++)
+        {
+            if (size[i]<1 || size[i]!=Math.Truncate(size[i])) throw new InvalidDataException("Invalid sample dimensions.");
+            encode[2*i+1]=size[i]-1;
+            strides[i]=samples;
+            samples=checked(samples*(int)size[i]);
+        }
+        if (data.TryGetValue("/Encode",out var encoded)) encode=Numbers(doc,encoded,inputs*2);
+        var decode=data.TryGetValue("/Decode",out var decoded)?Numbers(doc,decoded,channels*2):range;
+        int bits=checked((int)doc.Number(data["/BitsPerSample"]));
+        if (bits is not (1 or 2 or 4 or 8 or 12 or 16 or 24 or 32)) throw new InvalidDataException("Invalid sample precision.");
+        float order=data.TryGetValue("/Order",out var interpolation)?doc.Number(interpolation):1;
+        if (order is not (1 or 3)) throw new InvalidDataException("Invalid sample interpolation order.");
+        var bytes=readStream(reference);
+        if (checked(samples*bits+7)/8!=bytes.Length) throw new InvalidDataException("Invalid sample table length.");
+        double divisor=(1UL<<bits)-1;
+        return (input,output)=>
+        {
+            Span<double> weights=stackalloc double[inputs*4];
+            Span<long> offsets=stackalloc long[inputs*4];
+            Span<int> counts=stackalloc int[inputs];
+            int combinations=1;
+            for (int axis=0;axis<inputs;axis++)
+            {
+                double unit=(Math.Clamp(input[axis],domain[2*axis],domain[2*axis+1])-domain[2*axis])/(domain[2*axis+1]-domain[2*axis]);
+                double position=Math.Clamp(encode[2*axis]+unit*(encode[2*axis+1]-encode[2*axis]),0,size[axis]-1);
+                int low=(int)position;
+                double t=position-low;
+                int first=low,k=axis*4,count=1;
+                if (t==0) weights[k]=1;
+                else if (order==3 && size[axis]>=4)
+                {
+                    count=4;first--;
+                    weights[k]=-.5*t*(1-t)*(1-t);
+                    weights[k+1]=1+t*t*(-2.5+1.5*t);
+                    weights[k+2]=t*(.5+t*(2-1.5*t));
+                    weights[k+3]=-.5*t*t*(1-t);
+                }
+                else {count=2;weights[k]=1-t;weights[k+1]=t;}
+                counts[axis]=count;
+                combinations=checked(combinations*count);
+                for (int j=0;j<count;j++) offsets[k+j]=strides[axis]*Math.Clamp(first+j,0,(int)size[axis]-1);
+            }
+            doc.Budget.Scan(checked(combinations*channels*inputs));
+            output[..channels].Clear();
+            for (int index=0;index<combinations;index++)
+            {
+                int n=index;
+                double weight=1;
+                long offset=0;
+                for (int axis=0;axis<inputs;axis++)
+                {
+                    int which=axis*4+n%counts[axis];n/=counts[axis];
+                    weight*=weights[which];offset+=offsets[which];
+                }
+                for (int c=0;c<channels;c++)
+                {
+                    long start=(offset+c)*bits;
+                    uint v=0;
+                    for (int j=0;j<bits;j++) v=(v<<1)|(uint)((bytes[(start+j)/8]>>(7-(int)((start+j)%8)))&1);
+                    output[c]+=weight*v/divisor;
+                }
+            }
+            for (int i=0;i<channels;i++) output[i]=Math.Clamp(decode[2*i]+output[i]*(decode[2*i+1]-decode[2*i]),range[2*i],range[2*i+1]);
+        };
+    }
+
     internal static double[] Numbers(PdfDocument doc, object value, int length)
     {
         var values = doc.ArrayValue(value);
@@ -132,11 +239,15 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
         };
     }
 
-    internal static int Color(ReadOnlySpan<double> values)
+    internal static int Color(ReadOnlySpan<double> values,PdfRgbProfile? profile=null)
     {
         int color = 0;
         foreach (double v in values) color = (color << 8) + (int)Math.Floor(Math.Clamp(v, 0, 1) * 255 + .5);
-        return values.Length == 1 ? color * 0x010101 : color;
+        if (profile!=null) return profile.Convert(values.Length==1?color*0x010101:color);
+        return values.Length switch
+        {
+            1=>color*0x010101, 4=>DeviceCmyk.ToRgb((int)((uint)color>>24),(color>>16)&255,(color>>8)&255,color&255), _=>color
+        };
     }
 
 }
