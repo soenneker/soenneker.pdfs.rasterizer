@@ -46,6 +46,36 @@ public sealed class PdfRasterizerTests
         throw new Exception("Expected an unsupported shading error.");
     }
 
+    [Test, Arguments("nested-pages", 2), Arguments("blank", 1)]
+    public void DefaultRenderReturnsOneImagePerPageInOrder(string name, int count)
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
+        var pdf = new PdfRasterizer(input);
+        var images = pdf.Render().ToArray();
+        if (images.Length != count) throw new Exception("Unexpected image count.");
+        for (int i = 0; i < count; i++)
+        {
+            var expected = pdf.RenderPage(i);
+            if (images[i].Width != expected.Width || images[i].Height != expected.Height ||
+                !images[i].Pixels.Span.SequenceEqual(expected.Pixels.Span))
+                throw new Exception($"Image differs for page index {i}.");
+        }
+    }
+
+    [Test]
+    public void CancelsBetweenPages()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "nested-pages.pdf"));
+        var pdf = new PdfRasterizer(input);
+        using var cancellation = new System.Threading.CancellationTokenSource();
+        using var pages = pdf.Render(dpi: 144, cancellationToken: cancellation.Token).GetEnumerator();
+        if (!pages.MoveNext() || pages.Current.Width != 128) throw new Exception("Expected first page at 144 DPI.");
+        cancellation.Cancel();
+        try { pages.MoveNext(); }
+        catch (OperationCanceledException) { return; }
+        throw new Exception("Expected cancellation before rendering the second page.");
+    }
+
     [Test]
     public void SupportsRepeatedAndConcurrentPageSelection()
     {

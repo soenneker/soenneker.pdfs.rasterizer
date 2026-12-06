@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,6 +54,20 @@ public sealed class PdfRasterizer
     }
 
     public int PageCount => _document.Count;
+
+    /// <summary>Renders one independent image per page in document order. Each page is rendered when the sequence advances.</summary>
+    public IEnumerable<RasterImage> Render(int dpi = 72, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpi);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Pages();
+
+        IEnumerable<RasterImage> Pages()
+        {
+            for (int pageIndex = 0; pageIndex < PageCount; pageIndex++)
+                yield return RenderPage(pageIndex, dpi, cancellationToken);
+        }
+    }
 
     /// <summary>Renders a zero-based page at the requested dots per inch.</summary>
     /// <exception cref="NotSupportedException">The page uses a feature outside the supported PDF subset.</exception>

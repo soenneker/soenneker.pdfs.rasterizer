@@ -7,10 +7,15 @@ using Soenneker.Pdfs.Rasterizer;
 
 using var input = File.OpenRead("invoice.pdf");
 var pdf = new PdfRasterizer(input);
-RasterImage page = pdf.RenderPage(pageIndex: 0, dpi: 144);
-using var output = File.Create("invoice.png");
-page.WritePng(output);
+int pageNumber = 1;
+foreach (RasterImage page in pdf.Render(dpi: 144))
+{
+    using var output = File.Create($"invoice-{pageNumber++}.png");
+    page.WritePng(output);
+}
 ```
+
+To render only page 3 of a document, call `pdf.RenderPage(pageIndex: 2, dpi: 144)`. The default `pdf.Render()` yields one image per page at 72 DPI and renders each page on demand.
 
 The constructor reads from the current stream position and leaves the stream open. After construction, pages can be rendered repeatedly or concurrently. Page indices are zero-based. Each render returns an independent image. `Pixels` exposes packed RGB bytes with no row padding. Supply a cancellation token to `RenderPage` to cancel rendering.
 
