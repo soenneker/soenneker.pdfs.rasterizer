@@ -239,6 +239,18 @@ def cmyk_profile_fixture():
     return ref.tobytes()
 
 
+def pattern_fixtures():
+    for kind in (1,2):
+        color = "1 0 0 rg " if kind==1 else ""
+        settings = ("/Pattern cs /Tile scn" if kind==1 else "/Space cs .2 .6 .8 /Tile scn")
+        single("tiling-pattern-"+str(kind),settings+" 8 8 72 40 re f",
+            extra="/Resources << /ColorSpace << /Space [/Pattern /DeviceRGB] >> /Pattern << /Tile 5 0 R >> >>",
+            objects=[stream(color+"0 0 8 4 re f",f"/Type /Pattern /PatternType 1 /PaintType {kind} /TilingType 1 /BBox [0 0 8 8] /XStep 16 /YStep 8 /Resources << >> /Matrix [1 0 0 1 2 2]")])
+    single("gradient-pattern","/Pattern cs /P scn 8 8 72 40 re f",extra="/Resources << /Pattern << /P 5 0 R >> >>",
+        objects=["<< /Type /Pattern /PatternType 2 /Matrix [1 0 0 1 8 0] /Shading << /ShadingType 2 /ColorSpace /DeviceRGB "
+                 "/Coords [0 0 72 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> >> >>"])
+
+
 def triangle_mesh_fixtures():
     for kind in (4,5):
         vertices=[(8,8,30,90,150),(80,8,30,90,150),(8,56,30,90,150),(80,56,30,90,150)]
@@ -258,6 +270,7 @@ def blend_fixtures():
 
 def fixtures():
     symbol_fixtures()
+    pattern_fixtures()
     cmyk_profile_fixture()
     triangle_mesh_fixtures()
     geometric_annotation_fixtures()

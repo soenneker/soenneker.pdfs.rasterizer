@@ -12,7 +12,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 {
     private byte[]? _groupOpacity;
     private RasterImage _image = null!;
-    private Matrix3x2 _transform;
+    private Matrix3x2 _transform, _defaultMatrix;
     private int _color;
     private (PdfPaintSpace Fill, PdfPaintSpace Stroke) _components = (new(1), new(1));
     private readonly Dictionary<object, PdfRgbProfile> _profiles = new();
@@ -70,7 +70,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (page.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
         if (_resources.TryGetValue("/ColorSpace", out var spaces))
             PdfDocument.Reject(document.Dictionary(spaces), "/DefaultRGB", "/DefaultGray", "/DefaultCMYK");
-        var pageTransform = _transform;
+        var pageTransform = _defaultMatrix = _transform;
         if (page.TryGetValue("/Contents", out var content))
         {
             using var bytes = new MemoryStream();
@@ -216,10 +216,17 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "g": _components.Fill = new(1); goto case "sc";
                 case "rg": _components.Fill = new(3); goto case "sc";
                 case "k": _components.Fill = new(4); goto case "sc";
+                case "scn" when _components.Fill.IsPattern:
+                    _components.Fill = SelectPattern(_components.Fill, args, out _color);
+                    break;
                 case "scn": case "sc": _color = Color(_components.Fill); break;
                 case "G": _components.Stroke = new(1); goto case "SC";
                 case "RG": _components.Stroke = new(3); goto case "SC";
                 case "K": _components.Stroke = new(4); goto case "SC";
+                case "SCN" when _components.Stroke.IsPattern:
+                    _components.Stroke = SelectPattern(_components.Stroke, args, out var baseColor);
+                    _stroke = _stroke with { Color = baseColor };
+                    break;
                 case "SCN": case "SC": _stroke = _stroke with { Color = Color(_components.Stroke) }; break;
                 case "w": Count(1); _stroke = _stroke with { Width = N(0) }; break;
                 case "J": Count(1); _stroke = _stroke with { Cap = int.Parse(args[0], CultureInfo.InvariantCulture) }; break;
@@ -346,6 +353,22 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private void Fill(bool evenOdd, byte[]? coverage = null)
     {
         if (_paths.Count == 0) return;
+        if (coverage == null && _components.Fill.IsPattern)
+        {
+            if (_components.Fill.Pattern == null) return;
+            int length = checked(_image.Width * _image.Height);
+            Spend(length);
+            if (length > _streamBudget) throw new InvalidDataException("Pattern exceeds render budget.");
+            _streamBudget -= length;
+            var mask = new byte[length];
+            Fill(evenOdd, mask);
+            var clip = _clip;
+            _clip = mask;
+            PaintPattern(_components.Fill.Pattern);
+            _clip = clip;
+            _streamBudget += length;
+            return;
+        }
         var hits = new List<(float X, int Direction)>();
         int first = Boundary(_paths.Min(p => p.Min(v => v.Y)), _image.Height);
         int end = Boundary(_paths.Max(p => p.Max(v => v.Y)), _image.Height);
@@ -399,7 +422,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void Shade(string name)
     {
-        var reference = document.Dictionary(_resources["/Shading"])[name];
+        ShadeObject(document.Dictionary(_resources["/Shading"])[name]);
+    }
+
+    private void ShadeObject(object reference)
+    {
         var settings = document.Dictionary(reference);
         if (document.Number(settings["/ShadingType"]) is 4 or 5)
         {
@@ -614,6 +641,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 else Polygon(p, p + before, p + after);
             }
         }
+        var fillSpace = _components.Fill;
+        _components.Fill = _components.Stroke;
         int fillColor = _color;
         int fillAlpha = _alpha.Fill;
         _alpha.Fill = _alpha.Stroke;
@@ -621,6 +650,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         Fill(false);
         _alpha.Fill = fillAlpha;
         _color = fillColor;
+        _components.Fill = fillSpace;
         ClearPath();
     }
 
@@ -714,6 +744,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void DrawSimpleAnnotation(Dictionary<string, object> annotation, Matrix3x2 pageTransform)
     {
+        _components = (new(1), new(1));
         var subtype = document.Resolve(annotation["/Subtype"]);
         if (subtype is not ("/Square" or "/Circle" or "/Line" or "/Ink" or "/Polygon" or "/PolyLine" or "/Link"))
             throw new NotSupportedException("Visible annotation requires a normal appearance stream.");
@@ -832,7 +863,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (header.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
         if (_resources.TryGetValue("/ColorSpace", out var spaces))
             PdfDocument.Reject(document.Dictionary(spaces), "/DefaultGray", "/DefaultRGB", "/DefaultCMYK");
-        _transform = FormMatrix(header) * _transform;
+        var defaultMatrix = _defaultMatrix;
+        _defaultMatrix = _transform = FormMatrix(header) * _transform;
         var (min, max) = Box(header["/BBox"]);
         AddSubpath([Point(min.X, min.Y), Point(max.X, min.Y), Point(max.X, max.Y), Point(min.X, max.Y)]);
         _clipRule = false;
@@ -843,6 +875,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (_inText || _states.Count != _stateFloor || _clipRule != null) throw new InvalidDataException("Unbalanced form graphics state.");
         ClearPath();
         (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components) = saved;
+        _defaultMatrix = defaultMatrix;
         _formDepth--;
     }
 
@@ -881,9 +914,84 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _streamBudget += bytes;
     }
 
+    private PdfPaintSpace SelectPattern(PdfPaintSpace space, List<string> args, out int color)
+    {
+        if (args.Count != space.Channels + 1) throw new InvalidDataException("Invalid pattern color operands.");
+        int Byte(int i) => (int)MathF.Round(255 * Math.Clamp(PdfDocument.ParseNumber(args[i]), 0, 1));
+        color = space.Channels switch
+        {
+            0 => 0,
+            1 => Byte(0) * 0x010101,
+            3 => (Byte(0) << 16) | (Byte(1) << 8) | Byte(2),
+            4 => DeviceCmyk.ToRgb(Byte(0), Byte(1), Byte(2), Byte(3)),
+            _ => throw new InvalidDataException("Invalid pattern color space.")
+        };
+        return space with { Pattern = document.Dictionary(_resources["/Pattern"])[args[^1]] };
+    }
+
+    private void PaintPattern(object reference)
+    {
+        var header = document.Dictionary(reference);
+        var matrix = FormMatrix(header) * _defaultMatrix;
+        var transform = _transform;
+        if (document.Number(header["/PatternType"]) == 2)
+        {
+            PdfDocument.Reject(header, "/ExtGState");
+            _transform = matrix;
+            ShadeObject(header["/Shading"]);
+            _transform = transform;
+            return;
+        }
+        if (document.Number(header["/PatternType"]) != 1) throw new NotSupportedException("Unsupported pattern type.");
+        int paint = checked((int)document.Number(header["/PaintType"]));
+        if (paint != (_components.Fill.Channels == 0 ? 1 : 2)) throw new InvalidDataException("Pattern paint type and color space differ.");
+        if (!Matrix3x2.Invert(matrix, out var inverse)) return;
+        float dx = Math.Abs(document.Number(header["/XStep"])), dy = Math.Abs(document.Number(header["/YStep"]));
+        if (dx == 0 || dy == 0) throw new InvalidDataException("Invalid tiling pattern steps.");
+        var (lo, hi) = Box(header["/BBox"]);
+        Vector2[] corners = [Vector2.Zero, new(_image.Width, 0), new(0, _image.Height), new(_image.Width, _image.Height)];
+        var points = corners.Select(p => Vector2.Transform(p, inverse)).ToArray();
+        int x0 = checked((int)Math.Floor((points.Min(p => p.X) - hi.X) / dx)), x1 = checked((int)Math.Ceiling((points.Max(p => p.X) - lo.X) / dx));
+        int y0 = checked((int)Math.Floor((points.Min(p => p.Y) - hi.Y) / dy)), y1 = checked((int)Math.Ceiling((points.Max(p => p.Y) - lo.Y) / dy));
+        long tiles = checked(((long)x1 - x0) * ((long)y1 - y0));
+        if (tiles > 100000) throw new InvalidDataException("Tiling pattern exceeds render budget.");
+        var cell = new Dictionary<string, object>(header);
+        cell.Remove("/Matrix");
+        var contents = ReadStream(reference).Bytes;
+        var paths = _paths.ToArray();
+        var saved = (_components, _stroke, _inText, _clipRule, _pathPoints, _textMatrix, _lineMatrix);
+        _components = (new(3), new(3));
+        _stroke = _stroke with { Color = _color };
+        _inText = false;
+        _clipRule = null;
+        ClearPath();
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+            {
+                Spend(100);
+                _transform = Matrix3x2.CreateTranslation(x * dx, y * dy) * matrix;
+                DrawForm(cell, contents);
+            }
+        _transform = transform;
+        (_components, _stroke, _inText, _clipRule, _pathPoints, _textMatrix, _lineMatrix) = saved;
+        _paths.AddRange(paths);
+    }
+
     private PdfPaintSpace PaintSpace(string name)
     {
         object value = ResolveColorSpace(name);
+        if (Equals(value, "/Pattern")) return new(0, IsPattern: true);
+        if (value is List<object> { Count: 2 } patternSpace && Equals(patternSpace[0], "/Pattern"))
+        {
+            int count = document.Resolve(patternSpace[1]) switch
+            {
+                "/DeviceGray" => 1,
+                "/DeviceRGB" => 3,
+                "/DeviceCMYK" => 4,
+                _ => throw new NotSupportedException("Unsupported uncolored pattern base space.")
+            };
+            return new(count, IsPattern: true);
+        }
         if (value is List<object> { Count: 2 } list && Equals(list[0], "/ICCBased"))
         {
             int channels = PdfSampledImage.ChannelCount(document, list);

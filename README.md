@@ -19,7 +19,7 @@ For smoother text and curves, call `RenderAntialiasedPage(pageIndex: 0, dpi: 144
 ## Supported documents
 
 - Classic, stream-based, and hybrid cross-references, compressed objects, incremental revisions, inherited page boxes, rotation, scaling, and multiple content streams.
-- Filled, solid or dashed stroked paths, cubic Béziers, clipping, form XObjects, and linear and radial gradients using exponential or stitched color functions, and free-form or lattice triangle meshes with direct RGB or gray vertex colors.
+- Colored and device-color uncolored tiling patterns, shading patterns, filled and stroked paths with solid or dashed strokes, cubic Béziers, clipping, form XObjects, and linear and radial gradients using exponential or stitched color functions, and free-form or lattice triangle meshes with direct RGB or gray vertex colors.
 - Baseline and progressive Huffman JPEG images in grayscale or RGB, including chroma subsampling and restart markers. Four-channel JPEG supports Adobe CMYK and YCCK. Bilevel images support CCITT Group 3, Group 4, and embedded JBIG2 pages containing immediate MMR generic regions.
 - Grayscale, RGB, and device CMYK images with 1, 2, 4, 8, or 16 bits per component. Supports decode arrays, color-key masks, stencils, explicit masks, grayscale soft masks, and indexed palettes, grayscale tone curves, and RGB matrix/TRC ICC profiles. Device CMYK uses an unprofiled RGB preview. Embedded CMYK profiles support lut8/lut16 device-to-Lab or device-to-XYZ transforms, using the relative colorimetric table when available. Inline images support fixed-length raw samples and self-terminating ASCIIHex, ASCII85, and RunLength framing.
 - Flate, LZW, RunLength, ASCII85 and ASCIIHex stream filters. TIFF and PNG predictors support packed, eight-bit and sixteen-bit samples.
@@ -29,7 +29,7 @@ For smoother text and curves, call `RenderAntialiasedPage(pageIndex: 0, dpi: 144
 
 ### Compatibility limits
 
-The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2 arithmetic coding and symbol dictionaries, multi-stage ICC CMYK transforms, legacy Type 1 fonts, CID-keyed CFF and uncommon Type 2 charstring operators, vertical, inherited and predefined non-Identity CMaps, patterns, patch meshes, and function-based mesh colors, non-isolated and knockout groups, and synthesized widget, markup, and other specialized annotation appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
+The renderer works with a subset of PDF. Remaining gaps include password encryption, JPEG 2000, JBIG2 arithmetic coding and symbol dictionaries, multi-stage ICC CMYK transforms, legacy Type 1 fonts, CID-keyed CFF and uncommon Type 2 charstring operators, vertical, inherited and predefined non-Identity CMaps, shading patterns with extended graphics states, patch meshes and function-based mesh colors, non-isolated and knockout groups, and synthesized widget, markup, and other specialized annotation appearances. The renderer uses unhinted glyph outlines. Unsupported painting operations raise `NotSupportedException`. Malformed structures and exceeded processing limits raise `InvalidDataException`.
 
 Symbol and Zapf Dingbats use bundled quadratic outlines derived from PDFium’s Foxit symbol fonts. The package includes their copyright notices under `licenses/`.
 
