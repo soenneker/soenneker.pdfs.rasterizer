@@ -63,6 +63,18 @@ public sealed class PdfRasterizer
         catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF layer settings.",error); }
     }
 
+    /// <summary>Returns a view that uses the supplied TrueType font for an unembedded font with the given PDF BaseFont name.
+    /// The name is case-sensitive and may include the leading slash. The input bytes are copied.</summary>
+    public PdfRasterizer WithTrueTypeFont(string baseFontName, ReadOnlySpan<byte> fontData)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseFontName);
+        string name = baseFontName.StartsWith('/') ? baseFontName : "/" + baseFontName;
+        if (name.Length == 1) throw new ArgumentException("Expected a PDF font name.", nameof(baseFontName));
+        if (fontData.IsEmpty || fontData.Length > _document.Limits.MaxInputBytes)
+            throw new ArgumentOutOfRangeException(nameof(fontData));
+        return new PdfRasterizer(_document.WithTrueTypeFont(name, fontData.ToArray()));
+    }
+
     public int PageCount => _document.Count;
 
     /// <summary>Renders one independent image per page in document order. Each page is rendered when the sequence advances.</summary>

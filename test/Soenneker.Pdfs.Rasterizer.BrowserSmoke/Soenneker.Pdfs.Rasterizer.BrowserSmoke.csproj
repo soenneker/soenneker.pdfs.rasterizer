@@ -8,7 +8,7 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="11.0.0" />
     <Compile Include="../Soenneker.Pdfs.Rasterizer.Tests/ReferenceRaster.cs" Link="ReferenceRaster.cs" />
-    <EmbeddedResource Include="../Soenneker.Pdfs.Rasterizer.Tests/Fixtures/*.pdf;../Soenneker.Pdfs.Rasterizer.Tests/Fixtures/*.ppm.gz" LogicalName="%(Filename)%(Extension)" WithCulture="false" />
+    <EmbeddedResource Include="../Soenneker.Pdfs.Rasterizer.Tests/Fixtures/*.ttf;../Soenneker.Pdfs.Rasterizer.Tests/Fixtures/*.pdf;../Soenneker.Pdfs.Rasterizer.Tests/Fixtures/*.ppm.gz" LogicalName="%(Filename)%(Extension)" WithCulture="false" />
     <ProjectReference Include="../../src/Soenneker.Pdfs.Rasterizer/Soenneker.Pdfs.Rasterizer.csproj" Condition="'$(SmokePackageVersion)' == ''" />
     <PackageReference Include="Soenneker.Pdfs.Rasterizer" Version="$(SmokePackageVersion)" Condition="'$(SmokePackageVersion)' != ''" />
   </ItemGroup>

@@ -20,6 +20,13 @@ internal static class ReferenceRaster
         var pdf = new PdfRasterizer(file);
         if (name.StartsWith("layer-context-",StringComparison.Ordinal))
             pdf=pdf.WithLayerView(new PdfLayerView {Zoom=2,Language=name.EndsWith("preferred",StringComparison.Ordinal)?"en-AU":"en-US",Organization="Green"});
+        if (name.StartsWith("supplied-font-", StringComparison.Ordinal))
+        {
+            using var font = open("Anchors.ttf");
+            using var data = new MemoryStream();
+            font.CopyTo(data);
+            pdf = pdf.WithTrueTypeFont("Anchors", data.ToArray());
+        }
         var rendered = pdf.RenderPage(page, dpi);
         using var golden = open(reference);
         using var unzip = new GZipStream(golden, CompressionMode.Decompress);

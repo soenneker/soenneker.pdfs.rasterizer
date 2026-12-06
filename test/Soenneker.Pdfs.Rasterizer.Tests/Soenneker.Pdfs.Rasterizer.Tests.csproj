@@ -9,7 +9,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <None Update="Fixtures/**/*.pdf;Fixtures/**/*.gz" CopyToOutputDirectory="PreserveNewest" />
+        <None Update="Fixtures/**/*.ttf;Fixtures/**/*.pdf;Fixtures/**/*.gz" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <ItemGroup><PackageReference Include="TUnit" Version="1.90.6" />

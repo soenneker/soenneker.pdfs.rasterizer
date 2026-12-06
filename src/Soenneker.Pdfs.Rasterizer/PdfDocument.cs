@@ -23,6 +23,15 @@ internal sealed class PdfDocument
         if (_layerProperties!=null) view.Layers=new(view,_layerProperties,settings);
         return view;
     }
+    private Dictionary<string, byte[]> _suppliedFonts = new(StringComparer.Ordinal);
+    internal PdfDocument WithTrueTypeFont(string name, byte[] bytes)
+    {
+        var view = (PdfDocument)MemberwiseClone();
+        view._suppliedFonts = new(_suppliedFonts, StringComparer.Ordinal) { [name] = bytes };
+        return view;
+    }
+
+    internal byte[]? SuppliedFont(string name) => _suppliedFonts.GetValueOrDefault(name);
     internal object? AcroForm { get; }
     internal int Count => _pages.Count;
 

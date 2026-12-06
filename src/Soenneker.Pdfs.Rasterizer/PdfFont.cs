@@ -118,7 +118,8 @@ internal sealed class PdfFont
             if (_standard)
             {
                 var name = (string)font["/BaseFont"];
-                Outlines = StandardPdfFonts.Get(name);
+                var supplied = document.SuppliedFont(name);
+                Outlines = supplied == null ? StandardPdfFonts.Get(name) : new TrueTypeFont(supplied, false);
                 _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font.GetValueOrDefault("/Encoding"), name is "/Symbol" or "/ZapfDingbats" ? name + "Encoding" : "/StandardEncoding"));
                 return;
             }
@@ -150,8 +151,9 @@ internal sealed class PdfFont
         }
         if (outlines == null)
         {
-            if (!details.TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");
-            outlines = readStream(file);
+            outlines = details.TryGetValue("/FontFile2", out var file)
+                ? readStream(file)
+                : document.SuppliedFont((string)font["/BaseFont"]) ?? throw new NotSupportedException($"Missing TrueType font {font["/BaseFont"]}.");
         }
         bool explicitEncoding = !Composite && font.ContainsKey("/Encoding");
         Outlines = new TrueTypeFont(outlines, !Composite && !explicitEncoding);

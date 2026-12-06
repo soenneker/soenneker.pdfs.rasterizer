@@ -335,6 +335,15 @@ def opentype_quadratic_fixtures():
             del descriptor["/FontFile2"]
             doc.save(ROOT/("opentype-quadratic-"+name+".pdf"),deterministic_id=True)
 
+def supplied_font_fixtures():
+    for name in ("simple","cid"):
+        with pikepdf.open(ROOT/("opentype-quadratic-"+name+".pdf")) as doc:
+            font=doc.pages[0].Resources.Font.F
+            descriptor=(font if name=="simple" else font.DescendantFonts[0]).FontDescriptor
+            (ROOT/"Anchors.ttf").write_bytes(descriptor.FontFile3.read_bytes())
+            del descriptor["/FontFile3"]
+            doc.save(ROOT/("supplied-font-"+name+".pdf"),deterministic_id=True)
+
 def calibrated_fixtures():
     cs={"calgray":"[/CalGray << /WhitePoint [.95047 1 1.08883] /Gamma 2 >>]",
         "calrgb":"[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]",
@@ -1273,6 +1282,7 @@ def fixtures():
     truetype_attachment_fixtures()
     composite_widget_fixtures()
     opentype_quadratic_fixtures()
+    supplied_font_fixtures()
     image_matte_fixtures()
     jp2_color_fixtures()
     type3_fixtures()
@@ -1637,6 +1647,8 @@ def references(pattern="*.pdf"):
                     del page["/Annots"]
                     page.Contents=doc.make_stream(b"0 G 2 w 8 8 m 20 8 l 36 28 l S 1 1 0 rg 36 24 48 28 re f 37 25 46 26 re S")
                     doc.save(reference_pdf)
+            if pdf.stem.startswith("supplied-font-"):
+                reference_pdf=ROOT/(pdf.stem.replace("supplied-font-","opentype-quadratic-")+".pdf")
             if pdf.stem.startswith("widget-cid-"):
                 # The field value is A, B and a surrogate-pair character. Draw
                 # their known two-byte PDF codes with the original embedded font.
