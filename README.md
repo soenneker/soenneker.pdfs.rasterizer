@@ -38,7 +38,7 @@ The renderer works with a subset of PDF. Remaining gaps include password encrypt
 
 Symbol and Zapf Dingbats use bundled quadratic outlines derived from PDFium’s Foxit symbol fonts. The package includes their copyright notices under `licenses/`.
 
-For customer previews, call `RenderPagePreview(pageIndex, dpi, cancellationToken)` for each page. Inspect `Image`, `Failure` and `FontSubstitutions` on the result. A known page-level rendering failure leaves the image empty and other pages can still be requested. Opening an invalid document, invalid caller arguments and cancellation still raise exceptions. Preview rendering can substitute bundled Latin fonts for simple unembedded fonts using the PDF font descriptor. Missing symbolic fonts and forms that explicitly require dynamic layout produce an unavailable preview. The strict rendering APIs retain their missing-font exceptions.
+For customer previews, call `RenderPagePreview(pageIndex, dpi, cancellationToken)` for each page. An overload accepts one to four samples per pixel axis for antialiasing. Inspect `Image`, `Failure` and `FontSubstitutions` on the result. A known page-level rendering failure leaves the image empty and other pages can still be requested. Opening an invalid document, invalid caller arguments and cancellation still raise exceptions. Preview rendering can substitute bundled Latin fonts for simple unembedded fonts using the PDF font descriptor. Missing symbolic fonts and forms that explicitly require dynamic layout produce an unavailable preview. The strict rendering APIs retain their missing-font exceptions.
 
 ## Resource limits
 

@@ -44,7 +44,7 @@ internal static class ReferenceRaster
             var dynamicPage = new PdfRasterizer(dynamicInput).RenderPagePreview();
             if (dynamicPage.Image != null || dynamicPage.Failure?.Contains("dynamic layout", StringComparison.Ordinal) != true)
                 throw new Exception("Dynamic form was presented as a static preview.");
-            var second = pdf.RenderPagePreview(page, dpi);
+            var second = pdf.RenderPagePreview(page, dpi, samplesPerAxis: 3);
             rendered = second.Image ?? throw new Exception(second.Failure);
         }
         else rendered = pdf.RenderPage(page, dpi);

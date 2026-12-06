@@ -105,8 +105,15 @@ public sealed class PdfRasterizer
     }
 
     /// <summary>Previews one page, reporting substitutions and page-level failures. Cancellation and invalid arguments propagate to the caller.</summary>
-    public PdfPagePreview RenderPagePreview(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default)
+    public PdfPagePreview RenderPagePreview(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default) =>
+        RenderPagePreview(pageIndex, dpi, 1, cancellationToken);
+
+    /// <summary>Previews a page with one to four samples per pixel axis. Resource ceilings apply to the intermediate raster.</summary>
+    public PdfPagePreview RenderPagePreview(int pageIndex, int dpi, int samplesPerAxis, CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(samplesPerAxis, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(samplesPerAxis, 4);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(dpi, int.MaxValue / samplesPerAxis);
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, PageCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpi);
@@ -116,7 +123,8 @@ public sealed class PdfRasterizer
         try
         {
             var document = _document.ForRender(cancellationToken, substitutions);
-            var image = new PageRenderer(document, cancellationToken).Render(pageIndex, dpi);
+            var image = new PageRenderer(document, cancellationToken).Render(pageIndex, dpi * samplesPerAxis);
+            if (samplesPerAxis > 1) image = image.Downsample(samplesPerAxis, cancellationToken);
             return new PdfPagePreview(pageIndex, image, null, diagnostics);
         }
         catch (Exception error) when (error is InvalidDataException or NotSupportedException || IsSyntaxError(error))
