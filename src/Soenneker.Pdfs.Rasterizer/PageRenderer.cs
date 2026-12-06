@@ -74,16 +74,26 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var pageTransform = _defaultMatrix = _transform;
         if (page.TryGetValue("/Contents", out var content))
         {
-            using var bytes = new MemoryStream();
-            var parts = document.Resolve(content) as List<object> ?? [content];
-            foreach (var part in parts)
+            var parts = document.Resolve(content) as List<object>;
+            if (parts != null && parts.Count != 1)
             {
-                var decoded = ReadStream(part).Bytes;
-                if (bytes.Length + decoded.Length + 1 > 64 * 1024 * 1024) throw new InvalidDataException("Page content exceeds 64 MiB.");
-                bytes.Write(decoded);
-                bytes.WriteByte(10);
+                using var bytes = new MemoryStream();
+                foreach (var part in parts)
+                {
+                    var decoded = ReadStream(part).Bytes;
+                    if (bytes.Length + decoded.Length + 1 > 64 * 1024 * 1024) throw new InvalidDataException("Page content exceeds 64 MiB.");
+                    bytes.Write(decoded);
+                    bytes.WriteByte(10);
+                }
+                Execute(new PdfReader(bytes.GetBuffer(), document.Budget, end: checked((int)bytes.Length)));
             }
-            Execute(new PdfReader(bytes.ToArray(), document.Budget));
+            else
+            {
+                object part = parts == null ? content : parts[0];
+                var decoded = ReadStream(part).Bytes;
+                if (decoded.Length >= 64 * 1024 * 1024) throw new InvalidDataException("Page content exceeds 64 MiB.");
+                Execute(new PdfReader(decoded, document.Budget));
+            }
         }
         if (_inText || _clipRule != null || _states.Count != 0) throw new InvalidDataException("Unbalanced graphics state.");
         if (page.TryGetValue("/Annots", out var annotations))
@@ -770,7 +780,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 }
                 else if (annotation.TryGetValue("/Border", out var border) && document.ArrayValue(border) is { Count: >= 3 } values && document.Number(values[2]) == 0) return;
             }
-            DrawSimpleAnnotation(annotation, pageTransform);
+            if (Equals(annotation.GetValueOrDefault("/Subtype"), "/Widget"))
+                DrawTextWidget(annotation, pageTransform);
+            else DrawSimpleAnnotation(annotation, pageTransform);
             return;
         }
         object normal = document.Dictionary(appearance)["/N"];
@@ -800,6 +812,130 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _transform = Matrix3x2.CreateTranslation(-min) * Matrix3x2.CreateScale((upper - lower) / (max - min)) *
             Matrix3x2.CreateTranslation(lower) * pageTransform;
         DrawForm(header, bytes);
+    }
+
+    private void DrawTextWidget(Dictionary<string, object> widget, Matrix3x2 pageTransform)
+    {
+        var field = new PdfTextField(document, widget);
+        var (lo, hi) = Box(widget["/Rect"]);
+        if (lo.X == hi.X || lo.Y == hi.Y) return;
+        ClearPath();
+        _transform = pageTransform;
+        _clip = null;
+        _alpha = (255, 255, "/Normal");
+        _components = (new(1), new(1));
+        void Rect(Vector2 min, Vector2 max) =>
+            AddSubpath([Point(min.X,min.Y), Point(max.X,min.Y), Point(max.X,max.Y), Point(min.X,max.Y), Point(min.X,min.Y)]);
+        Rect(lo,hi);
+        _clipRule = false;
+        _clip = MakePendingClip();
+        ClearPath();
+        var mk = widget.TryGetValue("/MK", out var appearance) ? document.Dictionary(appearance) : new();
+        if (mk.TryGetValue("/R", out var rotation) && document.Number(rotation) != 0) throw new NotSupportedException("Rotated widget appearance.");
+        int Color(float[] values)
+        {
+            int B(int i) => (int)MathF.Round(Math.Clamp(values[i], 0, 1) * 255);
+            return values.Length switch
+            {
+                1 => B(0) * 0x010101, 3 => B(0) << 16 | B(1) << 8 | B(2), 4 => DeviceCmyk.ToRgb(B(0), B(1), B(2), B(3)),
+                _ => throw new InvalidDataException("Invalid widget color.")
+            };
+        }
+        if (mk.TryGetValue("/BG", out var background) && document.ArrayValue(background) is { Count: > 0 } bg)
+        {
+            _color = Color(bg.Select(document.Number).ToArray());
+            Rect(lo,hi); Fill(false); ClearPath();
+        }
+        float border = 0;
+        if (mk.TryGetValue("/BC", out var borderColor) && document.ArrayValue(borderColor) is { Count: > 0 } bc)
+        {
+            border = 1;
+            if (widget.TryGetValue("/BS", out var borderStyle))
+            {
+                var bs = document.Dictionary(borderStyle);
+                if (bs.TryGetValue("/S", out var style) && !Equals(document.Resolve(style), "/S"))
+                    throw new NotSupportedException("Unsupported widget border style.");
+                if (bs.TryGetValue("/W", out var width)) border = document.Number(width);
+            }
+            if (border < 0) throw new InvalidDataException("Negative widget border.");
+            if (border > 0)
+            {
+                _stroke = new(Color(bc.Select(document.Number).ToArray()), border, 0, 0, 10);
+                Rect(lo + new Vector2(border / 2), hi - new Vector2(border / 2)); Stroke();
+            }
+        }
+        string text = field.Text;
+        if (text.Length == 0) return;
+        var (fontName, size, color) = field.Appearance();
+        _color = Color(color);
+        var previousResources = _resources;
+        _resources = field.Resources;
+        var fontSettings = document.Dictionary(document.Dictionary(_resources["/Font"])[fontName]);
+        if (Equals(fontSettings["/Subtype"], "/Type0")) throw new NotSupportedException("Composite widget font.");
+        var encoding = PdfFontEncoding.Map(document, fontSettings.GetValueOrDefault("/Encoding"));
+        var codeMap = new Dictionary<int, char>(256);
+        for (int i = 0; i < encoding.Length; i++) codeMap.TryAdd(encoding[i], (char)i);
+        var codes = new char[text.Length];
+        for (int i = 0; i < text.Length; i++)
+        {
+            if ((i & 255) == 0) Spend(Math.Min(256, text.Length - i));
+            if (field.Multiline && text[i] == '\n') codes[i] = '\n';
+            else if (!codeMap.TryGetValue(text[i], out codes[i])) throw new NotSupportedException("Character missing from widget font encoding.");
+        }
+        _style = new(fontName, size, 0, 0, 0, 1, 0);
+        _inText = true;
+        var font = CurrentFont();
+        float margin = Math.Max(1, border) * 2;
+        float available = Math.Max(0, hi.X - lo.X - 2 * margin);
+        float height = hi.Y - lo.Y - 2 * margin;
+        if (size == 0)
+        {
+            float ems = 0;
+            foreach (char c in codes) ems += font.Width(c) / 1000;
+            size = field.Multiline ? Math.Min(height, 12) : Math.Min(height, ems > 0 ? available / ems : height);
+        }
+        if (size > 0 && available > 0 && height > 0)
+        {
+            if (border > 0)
+            {
+                Rect(lo + new Vector2(border), hi - new Vector2(border));
+                _clipRule = false;
+                _clip = MakePendingClip();
+                ClearPath();
+            }
+            _style = _style with { Size = size };
+            float baseline = field.Multiline ? hi.Y - margin - size - border : (hi.Y + lo.Y) / 2 - .375f * size;
+            int start = 0;
+            while (start < codes.Length && baseline + size >= lo.Y)
+            {
+                int end = start, space = -1;
+                float width = 0, beforeSpace = 0;
+                while (end < codes.Length && (!field.Multiline || codes[end] != '\n'))
+                {
+                    float advance = font.Width(codes[end]) * size / 1000;
+                    if (field.Multiline && end > start && width + advance > available)
+                    {
+                        if (space >= start) { end = space; width = beforeSpace; }
+                        break;
+                    }
+                    if (codes[end] == ' ') { space = end; beforeSpace = width; }
+                    width += advance;
+                    end++;
+                }
+                float x = field.Alignment switch
+                {
+                    0 => lo.X + margin, 1 => (hi.X + lo.X - width) / 2, 2 => hi.X - margin - width,
+                    _ => throw new InvalidDataException("Invalid widget alignment.")
+                };
+                _textMatrix = Matrix3x2.CreateTranslation(x, baseline);
+                if (end > start) ShowText(new string(codes, start, end - start));
+                start = end;
+                if (start < codes.Length && codes[start] is '\n' or ' ') start++;
+                baseline -= size;
+            }
+        }
+        _inText = false;
+        _resources = previousResources;
     }
 
     private void DrawSimpleAnnotation(Dictionary<string, object> annotation, Matrix3x2 pageTransform)

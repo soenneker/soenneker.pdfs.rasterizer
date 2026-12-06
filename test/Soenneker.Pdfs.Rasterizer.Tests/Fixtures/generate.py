@@ -220,6 +220,22 @@ def isolated_group_fixture():
 
 
 def geometric_annotation_fixtures():
+    widget = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /NeedAppearances true /DR << /Font << /Helv 7 0 R >> >> /DA (/Helv 16 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 96 64] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] /Contents 4 0 R >>",stream(""),
+        "<< /Type /Annot /Subtype /Widget /Rect [6 16 90 48] /Parent 6 0 R /MK << /BG [1 1 1] /BC [0] >> /BS << /W 1 /S /S >> >>",
+        "<< /FT /Tx /T (Company) /V (ACME) /Kids [5 0 R] /Q 1 >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
+    write("widget-text",widget)
+    for name,flags,value in [("utf16",0,"<FEFF00410043004D0045>"),("password",8192,"(ACME)"),("multiline",4096,"(ONE\\rTWO)")]:
+        case = widget.copy()
+        case[5] = case[5].replace("/V (ACME)",f"/Ff {flags} /V {value}")
+        if name=="multiline":
+            case[4]=case[4].replace("[6 16 90 48]","[6 3 90 61]")
+        write("widget-text-"+name,case)
+
+
     for name, geometry in [("Square","/IC [0 1 0]"),("Circle","/IC [0 1 0]"),
                            ("Line","/L [20 25 72 25]"),("Polygon","/Vertices [20 20 70 20 70 40 20 40] /IC [0 1 0]"),
                            ("PolyLine","/Vertices [20 20 70 20 70 40]"),("Ink","/InkList [[20 20 70 20] [20 32 70 32]]")]:
@@ -629,7 +645,7 @@ def standard_font_reference(pdf, destination):
     from reportlab.pdfbase import _fontdata
     import pikepdf as q
     with q.open(pdf) as doc:
-        font = doc.pages[0].Resources.Font.F
+        font = doc.Root.AcroForm.DR.Font.Helv if pdf.stem.startswith("widget-text") else doc.pages[0].Resources.Font.F
         name = str(font.BaseFont)[1:]
         if name in ("Symbol", "ZapfDingbats"):
             from symbol_fonts import original
@@ -721,7 +737,7 @@ def references(pattern="*.pdf"):
                 reference_pdf = ROOT / "packed-gray-16.pdf"
                 with pymupdf.open(pdf) as filtered, pymupdf.open(reference_pdf) as plain:
                     assert filtered[0].get_pixmap().samples == plain[0].get_pixmap().samples
-            if pdf.stem.startswith("standard-"):
+            if pdf.stem.startswith(("standard-", "widget-text")):
                 reference_pdf = Path(temporary) / (pdf.stem+".pdf")
                 standard_font_reference(pdf,reference_pdf)
             for dpi in (72,144):
