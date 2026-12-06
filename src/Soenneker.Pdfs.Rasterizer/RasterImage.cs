@@ -1,6 +1,9 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using System.IO.Compression;
 
 namespace Soenneker.Pdfs.Rasterizer;
@@ -56,25 +59,71 @@ public sealed class RasterImage
     public void WritePng(Stream destination)
     {
         ArgumentNullException.ThrowIfNull(destination);
-        destination.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
-        Span<byte> header = stackalloc byte[13];
-        header.Clear();
+        foreach (var packet in EncodePng(default))
+            destination.Write(packet.Span);
+    }
+
+    /// <summary>Writes a lossless RGB PNG in bounded chunks and leaves the destination open.</summary>
+    /// <remarks>Cancellation or an output error can leave a partial PNG in the destination.</remarks>
+    public async Task WritePngAsync(Stream destination, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        foreach (var packet in EncodePng(cancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await destination.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private IEnumerable<ReadOnlyMemory<byte>> EncodePng(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        const int chunkSize = 32768;
+        using var packet = new MemoryStream();
+        packet.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        var header = new byte[13];
         BinaryPrimitives.WriteInt32BigEndian(header, Width);
-        BinaryPrimitives.WriteInt32BigEndian(header[4..], Height);
+        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), Height);
         header[8] = 8;
         header[9] = 2;
-        Chunk(destination, "IHDR"u8, header);
-        using var bytes = new MemoryStream();
-        using (var compressor = new ZLibStream(bytes, CompressionLevel.Fastest, true))
+        Chunk(packet, "IHDR"u8, header);
+        yield return packet.GetBuffer().AsMemory(0, (int)packet.Length);
+
+        using var compressed = new MemoryStream();
+        using (var compressor = new ZLibStream(compressed, CompressionLevel.Fastest, true))
         {
+            int stride = Width * 3;
             for (int y = 0; y < Height; y++)
             {
                 compressor.WriteByte(0);
-                compressor.Write(Buffer.AsSpan(y * Width * 3, Width * 3));
+                for (int x = 0; x < stride; x += chunkSize)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    compressor.Write(Buffer.AsSpan(y * stride + x, Math.Min(chunkSize, stride - x)));
+                    if (compressed.Length >= chunkSize)
+                    {
+                        foreach (var data in DataChunks()) yield return data;
+                    }
+                }
             }
         }
-        Chunk(destination, "IDAT"u8, bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
-        Chunk(destination, "IEND"u8, []);
+        foreach (var data in DataChunks()) yield return data;
+        packet.SetLength(0);
+        Chunk(packet, "IEND"u8, []);
+        yield return packet.GetBuffer().AsMemory(0, (int)packet.Length);
+
+        IEnumerable<ReadOnlyMemory<byte>> DataChunks()
+        {
+            int length = (int)compressed.Length;
+            for (int offset = 0; offset < length; offset += chunkSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                packet.SetLength(0);
+                Chunk(packet, "IDAT"u8, compressed.GetBuffer().AsSpan(offset, Math.Min(chunkSize, length - offset)));
+                yield return packet.GetBuffer().AsMemory(0, (int)packet.Length);
+            }
+            compressed.SetLength(0);
+        }
     }
 
     private static void Chunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)

@@ -120,14 +120,50 @@ public sealed class PdfRasterizerTests
         var page = new PdfRasterizer(input).RenderPage();
         using var png = new MemoryStream();
         page.WritePng(png);
-        var bytes = png.ToArray();
+        VerifyPng(png.ToArray(), page);
+    }
+
+    [Test]
+    public async System.Threading.Tasks.Task AsyncPngStreamsAndPreservesPixels()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "chrome-photo-record.pdf"));
+        var page = new PdfRasterizer(input).RenderPage(dpi: 288);
+        using var output = new GatedPngStream();
+        var writing = page.WritePngAsync(output);
+        await output.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        if (writing.IsCompleted) throw new Exception("Expected writer to await the destination.");
+        output.Release.SetResult();
+        await writing;
+        if (output.Writes < 4) throw new Exception("Expected multiple IDAT chunks.");
+        VerifyPng(output.ToArray(), page);
+    }
+
+    [Test]
+    public async System.Threading.Tasks.Task AsyncPngCancelsBlockedDestination()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));
+        var page = new PdfRasterizer(input).RenderPage();
+        using var output = new GatedPngStream();
+        using var cancellation = new System.Threading.CancellationTokenSource();
+        var writing = page.WritePngAsync(output, cancellation.Token);
+        await output.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        try { await writing.WaitAsync(TimeSpan.FromSeconds(10)); }
+        catch (OperationCanceledException) when (output.Writes == 2 && output.CanWrite) { return; }
+        throw new Exception("Expected cancellation during IDAT output.");
+    }
+
+    private static void VerifyPng(byte[] bytes, RasterImage page)
+    {
         if (!bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) throw new Exception("PNG signature.");
         int offset = 8;
-        foreach (string chunk in new[] { "IHDR", "IDAT", "IEND" })
+        using var compressed = new MemoryStream();
+        bool ended = false;
+        while (offset < bytes.Length)
         {
             int length = BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset));
             var type = Encoding.ASCII.GetString(bytes, offset + 4, 4);
-            if (type != chunk) throw new Exception("PNG chunk order.");
+            if (ended || (offset == 8 ? type != "IHDR" : type != "IDAT" && type != "IEND")) throw new Exception("PNG chunk order.");
             uint crc = uint.MaxValue;
             foreach (byte b in bytes.AsSpan(offset + 4, length + 4))
             {
@@ -139,19 +175,21 @@ public sealed class PdfRasterizerTests
                 BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset + 12)) != page.Height)) throw new Exception("PNG dimensions.");
             if (type == "IDAT")
             {
-                using var compressed = new MemoryStream(bytes, offset + 8, length);
-                using var z = new ZLibStream(compressed, CompressionMode.Decompress);
-                var row = new byte[page.Width * 3];
-                for (int y = 0; y < page.Height; y++)
-                {
-                    if (z.ReadByte() != 0) throw new Exception("Unexpected PNG scanline filter.");
-                    z.ReadExactly(row);
-                    if (!page.Pixels.Span.Slice(y * row.Length, row.Length).SequenceEqual(row)) throw new Exception("PNG pixels.");
-                }
-                if (z.ReadByte() != -1) throw new Exception("Trailing image data.");
+                compressed.Write(bytes, offset + 8, length);
             }
+            if (type == "IEND") ended = length == 0;
             offset += 12 + length;
         }
-        if (offset != bytes.Length) throw new Exception("Trailing PNG data.");
+        if (!ended || offset != bytes.Length) throw new Exception("Incomplete PNG.");
+        compressed.Position = 0;
+        using var z = new ZLibStream(compressed, CompressionMode.Decompress);
+        var row = new byte[page.Width * 3];
+        for (int y = 0; y < page.Height; y++)
+        {
+            if (z.ReadByte() != 0) throw new Exception("Unexpected PNG scanline filter.");
+            z.ReadExactly(row);
+            if (!page.Pixels.Span.Slice(y * row.Length, row.Length).SequenceEqual(row)) throw new Exception("PNG pixels.");
+        }
+        if (z.ReadByte() != -1) throw new Exception("Trailing image data.");
     }
 }

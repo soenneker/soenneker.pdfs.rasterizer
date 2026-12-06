@@ -6,12 +6,12 @@ Render supported PDF pages to top-down RGB pixels or lossless PNG using .NET 11 
 using Soenneker.Pdfs.Rasterizer;
 
 using var input = File.OpenRead("invoice.pdf");
-var pdf = new PdfRasterizer(input);
+var pdf = await PdfRasterizer.OpenAsync(input);
 int pageNumber = 1;
 foreach (RasterImage page in pdf.Render(dpi: 144))
 {
     using var output = File.Create($"invoice-{pageNumber++}.png");
-    page.WritePng(output);
+    await page.WritePngAsync(output);
 }
 ```
 
