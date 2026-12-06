@@ -299,15 +299,15 @@ def print_state_fixture():
 
 
 def jpeg2000_fixtures():
-    for name, mode, levels, boxed, transform in [("gray","L",1,False,0),("rgb","RGB",1,True,0),("wavelet","RGB",4,True,1),("blocks","L",3,True,0),("lossy","RGB",4,True,1)]:
-        w,h=(131,91) if name=="blocks" else (31,23)
+    for name, mode, levels, boxed, transform in [("gray","L",1,False,0),("rgb","RGB",1,True,0),("wavelet","RGB",4,True,1),("blocks","L",3,True,0),("lossy","RGB",4,True,1),("tiled","RGB",3,True,1)]+[(prefix+order,"RGB",3,True,1) for prefix in ("layers-","precinct-") for order in ("LRCP","RLCP","RPCL","PCRL","CPRL")]:
+        w,h=(131,91) if name in ("blocks","tiled") or name.startswith("precinct-") else (31,23)
         source=Image.new(mode,(w,h))
         for y in range(h):
             for x in range(w):
                 value=(x*23+y*13+x*y*7)%256
                 source.putpixel((x,y),value if mode=="L" else (value,(x*3+y*23)%256,(x*y*5+y)%256))
         data=io.BytesIO()
-        source.save(data,format="JPEG2000",no_jp2=not boxed,num_resolutions=levels,irreversible=name=="lossy",quality_layers=[4] if name=="lossy" else [1],mct=transform,codeblock_size=(16,16))
+        source.save(data,format="JPEG2000",no_jp2=not boxed,tile_size=(43,37) if name=="tiled" or name.startswith("precinct-") else None,precinct_size=(16,16) if name.startswith("precinct-") else None,num_resolutions=levels,irreversible=name=="lossy",progression=name.split("-")[1] if "-" in name else "LRCP",quality_layers=[12,4,1] if "-" in name else [4] if name=="lossy" else [1],mct=transform,codeblock_size=(16,16))
         single("jpx-"+name,f"q {w} 0 0 {h} 4 4 cm /Im Do Q",extra=f"/MediaBox [0 0 {w+8} {h+8}] /Resources << /XObject << /Im 5 0 R >> >>",
                objects=[stream(data.getvalue(),f"/Type /XObject /Subtype /Image /Width {w} /Height {h} /Filter /JPXDecode")])
 
