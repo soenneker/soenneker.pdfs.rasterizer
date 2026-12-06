@@ -128,6 +128,16 @@ endcmap CMapName currentdict /CMap defineresource pop end end"""
         for content in doc.pages[0].Contents:
             content.write(re.sub(rb"<([0-9a-fA-F]+)>", replace, content.read_bytes()))
         doc.save(ROOT/"reportlab-mixed-cmap.pdf", deterministic_id=True)
+        parent = font.Encoding
+        child = doc.make_stream(mapping[:mapping.index(b"2 begincodespacerange")].replace(b"/TestMixed",b"/TestChild")
+            + b"/TestMixed usecmap 1 begincidchar <35> 54 endcidchar "
+            + mapping[mapping.index(b"endcmap"):])
+        child.Type = pikepdf.Name.CMap
+        child.CMapName = pikepdf.Name.TestChild
+        child.CIDSystemInfo = parent.CIDSystemInfo
+        child.UseCMap = parent
+        font.Encoding = child
+        doc.save(ROOT/"inherited-cmap.pdf", deterministic_id=True)
 
 
 def vertical_font_fixture():
@@ -260,6 +270,11 @@ def pattern_fixtures():
     single("gradient-pattern","/Pattern cs /P scn 8 8 72 40 re f",extra="/Resources << /Pattern << /P 5 0 R >> >>",
         objects=["<< /Type /Pattern /PatternType 2 /Matrix [1 0 0 1 8 0] /Shading << /ShadingType 2 /ColorSpace /DeviceRGB "
                  "/Coords [0 0 72 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [1 0 0] /N 1 >> >> >>"])
+
+    single("gradient-pattern-state","0 1 0 rg 0 0 96 64 re f /Pattern cs /P scn 8 8 72 40 re f 0 0 1 rg 4 4 12 16 re f",
+        extra="/Resources << /Pattern << /P 5 0 R >> >>",
+        objects=["<< /Type /Pattern /PatternType 2 /ExtGState << /ca 0.5 >> /Shading << /ShadingType 2 /ColorSpace /DeviceRGB "
+                 "/Coords [0 0 96 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"])
 
 
 def cid_cff_fixture():
@@ -625,6 +640,27 @@ def references(pattern="*.pdf"):
             if pdf.stem.startswith(("unsupported-", "invalid-", "oversized-", "cyclic-")):
                 continue
             reference_pdf = pdf
+            if pdf.stem == "gradient-pattern-state":
+                # Render the equivalent explicit clip and shading. Poppler skips the
+                # pattern dictionary's ExtGState when drawing the original pattern.
+                reference_pdf = Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    page = doc.pages[0]
+                    pattern = page.Resources.Pattern.P
+                    page.Resources.Shading = pikepdf.Dictionary(S=pattern.Shading)
+                    page.Resources.ExtGState = pikepdf.Dictionary(G=pattern.ExtGState)
+                    page.Contents = doc.make_stream(b"0 1 0 rg 0 0 96 64 re f q 8 8 72 40 re W n /G gs /S sh Q 0 0 1 rg 4 4 12 16 re f")
+                    doc.save(reference_pdf)
+            if pdf.stem == "inherited-cmap":
+                # Poppler resolves stream usecmap names from its font installation.
+                # Express the known parent mapping and the one child override explicitly.
+                reference_pdf = Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    font = doc.pages[0].Resources.Font.Vera
+                    font.Encoding = font.Encoding.UseCMap
+                    font.Encoding.write(font.Encoding.read_bytes().replace(
+                        b"1 begincidrange <00> <7F> 0", b"3 begincidrange <00> <34> 0 <35> <35> 54 <36> <7F> 54"))
+                    doc.save(reference_pdf)
             if pdf.stem=="icc-cmyk-lut":
                 rgb=cmyk_profile_fixture()
                 reference_pdf=Path(temporary)/pdf.name

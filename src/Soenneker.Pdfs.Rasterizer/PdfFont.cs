@@ -36,11 +36,8 @@ internal sealed class PdfFont
             Vertical = Equals(encoding, "/Identity-V");
             if (encoding is not string)
             {
-                var settings = document.Dictionary(font["/Encoding"]);
-                if (settings.ContainsKey("/UseCMap"))
-                    throw new NotSupportedException("Inherited CMaps are unsupported.");
-                _map = new PdfCidMap(readStream(font["/Encoding"]), document.Budget);
-                Vertical = settings.TryGetValue("/WMode", out var mode) ? document.Number(mode) switch { 0 => false, 1 => true, _ => throw new InvalidDataException("Invalid CMap writing mode.") } : _map.Vertical;
+                _map = PdfCidMap.Load(document, font["/Encoding"], readStream);
+                Vertical = _map.Vertical;
             }
             var descendants = document.ArrayValue(font["/DescendantFonts"]);
             if (descendants.Count != 1) throw new InvalidDataException("Invalid composite font descendant count.");

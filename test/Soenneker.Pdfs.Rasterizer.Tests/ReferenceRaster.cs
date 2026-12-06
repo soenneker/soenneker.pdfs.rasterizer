@@ -32,7 +32,7 @@ internal static class ReferenceRaster
         bool shapes = name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name is "triangle" or "annotation-auto-circle";
         bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
         bool chrome = name == "chrome-photo-record";
-        bool text = chrome || standardFont || name == "mupdf-unicode" || name.StartsWith("reportlab-", StringComparison.Ordinal);
+        bool text = chrome || standardFont || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("reportlab-", StringComparison.Ordinal);
         int different = 0;
         long photoError = 0;
         int photoSamples = 0;

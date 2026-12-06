@@ -5,15 +5,46 @@ using System.IO;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-// Horizontal embedded CMaps map encoded character bytes to CIDs independently of ToUnicode.
+// Encoding CMaps map character bytes to CIDs independently of ToUnicode.
 internal sealed class PdfCidMap
 {
     internal bool Vertical { get; private set; }
     private readonly List<(ulong Low, ulong High)> _spaces = [];
     private readonly SortedList<ulong, (ulong End, int Cid)> _ranges = new();
 
-    internal PdfCidMap(byte[] source, PdfParseBudget budget)
+    private PdfCidMap? _parent;
+    private readonly SortedList<ulong, (ulong End, int Cid)> _missing = new();
+    private string? _name;
+
+    private PdfCidMap(string name)
     {
+        if (name is not ("/Identity-H" or "/Identity-V")) throw new NotSupportedException($"Unsupported predefined CMap {name}.");
+        _name = name;
+        Vertical = name == "/Identity-V";
+        _spaces.Add((0x10000, 0x1ffff));
+        _ranges.Add(0x10000, (0x1ffff, 0));
+    }
+
+    internal static PdfCidMap Load(PdfDocument doc, object entry, Func<object, byte[]> readStream, int depth = 0)
+    {
+        if (depth >= 16) throw new InvalidDataException("Excessive CMap inheritance depth.");
+        if (doc.Resolve(entry) is string name) return new PdfCidMap(name);
+        var settings = doc.Dictionary(entry);
+        var parent = settings.TryGetValue("/UseCMap", out var inherited) ? Load(doc, inherited, readStream, depth + 1) : null;
+        var result = new PdfCidMap(readStream(entry), doc.Budget, parent);
+        if (settings.TryGetValue("/CMapName", out var mapName)) result._name = doc.Resolve(mapName) as string;
+        if (settings.TryGetValue("/WMode", out var mode)) result.Vertical = doc.Number(mode) switch
+        {
+            0 => false, 1 => true, _ => throw new InvalidDataException("Invalid CMap writing mode.")
+        };
+        return result;
+    }
+
+    private PdfCidMap(byte[] source, PdfParseBudget budget, PdfCidMap? parent)
+    {
+        _parent = parent;
+        bool? vertical = null;
+        string lastName = "";
         var reader = new PdfReader(source, budget);
         ulong Key()
         {
@@ -26,18 +57,26 @@ internal sealed class PdfCidMap
         }
         int count = 0;
         var ranges = new List<(ulong Start, ulong End, int Cid)>();
+        var missing = new List<(ulong Start, ulong End, int Cid)>();
         for (string token = reader.Token(); token.Length > 0; token = reader.Token())
         {
             budget.Value();
             if (int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int n)) { count = n; continue; }
-            if (token == "/WMode") { Vertical = reader.Token() switch { "0" => false, "1" => true, _ => throw new InvalidDataException("Invalid CMap writing mode.") }; continue; }
-            if (token is "usecmap" or "beginnotdefrange" or "beginnotdefchar") throw new NotSupportedException("Unsupported CMap mapping operator.");
-            if (token is not ("begincidchar" or "begincidrange" or "begincodespacerange")) { count = 0; continue; }
-            if (count > 65536 || ranges.Count + count > 131072) throw new InvalidDataException("Oversized CMap.");
+            if (token == "/CMapName") { _name = reader.Token(); continue; }
+            if (token == "/WMode") { vertical = reader.Token() switch { "0" => false, "1" => true, _ => throw new InvalidDataException("Invalid CMap writing mode.") }; continue; }
+            if (token == "usecmap")
+            {
+                _parent ??= new PdfCidMap(lastName);
+                if (_parent._name != lastName) throw new InvalidDataException("CMap base name differs from its dictionary.");
+                continue;
+            }
+            lastName = token;
+            if (token is not ("begincidchar" or "begincidrange" or "begincodespacerange" or "beginnotdefrange" or "beginnotdefchar")) { count = 0; continue; }
+            if (count > 65536 || ranges.Count + missing.Count + count > 131072) throw new InvalidDataException("Oversized CMap.");
             for (int i = 0; i < count; i++)
             {
                 budget.Value();
-                ulong first = Key(), last = token == "begincidchar" ? first : Key();
+                ulong first = Key(), last = token is "begincidchar" or "beginnotdefchar" ? first : Key();
                 if (first > last || System.Numerics.BitOperations.Log2(first) / 8 != System.Numerics.BitOperations.Log2(last) / 8)
                     throw new InvalidDataException("Invalid CMap range.");
                 if (token == "begincodespacerange")
@@ -47,21 +86,52 @@ internal sealed class PdfCidMap
                     continue;
                 }
                 int cid = int.Parse(reader.Token(), NumberStyles.None, CultureInfo.InvariantCulture);
+                if (token is "beginnotdefrange" or "beginnotdefchar")
+                {
+                    if (cid > 65535) throw new InvalidDataException("Invalid fallback CID.");
+                    missing.Add((first, last, cid));
+                    continue;
+                }
                 if ((ulong)cid + last - first > 65535) throw new InvalidDataException("Invalid CID range.");
                 ranges.Add((first, last, cid));
             }
             if (reader.Token() != "end" + token[5..]) throw new InvalidDataException("Invalid CMap block.");
             count = 0;
         }
-        if (_spaces.Count == 0) throw new InvalidDataException("Missing CMap codespace.");
-        ranges.Sort();
+        Vertical = vertical ?? _parent?.Vertical ?? false;
+        if (_spaces.Count == 0 && _parent == null) throw new InvalidDataException("Missing CMap codespace.");
+        AddRanges(ranges, _ranges);
+        AddRanges(missing, _missing);
+    }
+
+    private static void AddRanges(List<(ulong Start, ulong End, int Cid)> values, SortedList<ulong, (ulong End, int Cid)> target)
+    {
+        values.Sort();
         ulong end = 0;
-        foreach (var range in ranges)
+        foreach (var range in values)
         {
             if (range.Start <= end) throw new InvalidDataException("Overlapping CMap CID ranges.");
-            _ranges.Add(range.Start, (range.End, range.Cid));
+            target.Add(range.Start, (range.End, range.Cid));
             end = range.End;
         }
+    }
+
+    private int? Lookup(ulong code, bool fallback)
+    {
+        var ranges = fallback ? _missing : _ranges;
+        int left = 0, right = ranges.Count;
+        while (left < right)
+        {
+            int mid = left + (right - left) / 2;
+            if (ranges.GetKeyAtIndex(mid) <= code) left = mid + 1;
+            else right = mid;
+        }
+        if (left > 0)
+        {
+            var (end, cid) = ranges.GetValueAtIndex(left - 1);
+            if (code <= end) return fallback ? cid : checked(cid + (int)(code - ranges.GetKeyAtIndex(left - 1)));
+        }
+        return _parent?.Lookup(code, fallback);
     }
 
     internal int Read(string text, ref int index)
@@ -70,20 +140,10 @@ internal sealed class PdfCidMap
         for (int length = 1; length <= 4 && index < text.Length; length++)
         {
             code = (code << 8) | text[index++];
-            foreach (var (low, high) in _spaces)
-            {
-                if (code < low || code > high) continue;
-                int left = 0, right = _ranges.Count;
-                while (left < right)
-                {
-                    int mid = left + (right - left) / 2;
-                    if (_ranges.GetKeyAtIndex(mid) <= code) left = mid + 1;
-                    else right = mid;
-                }
-                if (left == 0) return 0;
-                var (end, cid) = _ranges.GetValueAtIndex(left - 1);
-                return code <= end ? checked(cid + (int)(code - _ranges.GetKeyAtIndex(left - 1))) : 0;
-            }
+            for (PdfCidMap? map = this; map != null; map = map._parent)
+                foreach (var (low, high) in map._spaces)
+                    if (code >= low && code <= high)
+                        return Lookup(code, false) ?? Lookup(code, true) ?? 0;
         }
         throw new InvalidDataException("Character outside the CMap codespace.");
     }

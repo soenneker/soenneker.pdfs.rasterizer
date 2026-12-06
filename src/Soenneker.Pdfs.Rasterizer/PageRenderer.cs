@@ -297,7 +297,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     break;
                 case "Tj": Count(0); ShowText(literal ?? throw new InvalidDataException("Missing text string.")); literal = null; break;
                 case "sh": Count(1); Shade(args[0]); break;
-                case "gs": Count(1); SetGraphicsState(args[0]); break;
+                case "gs": Count(1); SetGraphicsState(document.Dictionary(document.Dictionary(_resources["/ExtGState"])[args[0]])); break;
                 case "BI": Count(0); InlineImage(reader); break;
                 case "Do": Count(1); DrawObject(args[0]); break;
                 default: throw new NotSupportedException($"Unsupported PDF graphics operator '{op}'.");
@@ -460,9 +460,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _flatnessSquared = tolerance * tolerance;
     }
 
-    private void SetGraphicsState(string name)
+    private void SetGraphicsState(Dictionary<string, object> state)
     {
-        var state = document.Dictionary(document.Dictionary(_resources["/ExtGState"])[name]);
         int Alpha(object value) => (int)MathF.Round(Math.Clamp(document.Number(value), 0, 1) * 255);
         foreach (var (key, value) in state)
         {
@@ -961,9 +960,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var transform = _transform;
         if (document.Number(header["/PatternType"]) == 2)
         {
-            PdfDocument.Reject(header, "/ExtGState");
+            var patternState = (_alpha, _stroke, _flatnessSquared);
             _transform = matrix;
+            if (header.TryGetValue("/ExtGState", out var state)) SetGraphicsState(document.Dictionary(state));
             ShadeObject(header["/Shading"]);
+            (_alpha, _stroke, _flatnessSquared) = patternState;
             _transform = transform;
             return;
         }
