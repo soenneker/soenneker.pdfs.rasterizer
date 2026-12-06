@@ -9,6 +9,7 @@ internal sealed class Type2Glyph(ReadOnlyMemory<byte>[] global, ReadOnlyMemory<b
     Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve)
 {
     private readonly List<float> _args = [];
+    internal (Vector2 Offset, int Base, int Accent)? Composite { get; private set; }
     private int _stems;
     private float[]? _storage;
     private uint _random = 1;
@@ -184,7 +185,13 @@ internal sealed class Type2Glyph(ReadOnlyMemory<byte>[] global, ReadOnlyMemory<b
                 case 11: if (depth == 0) throw new InvalidDataException("Unexpected CFF return."); return false;
                 case 14:
                     Width(n is 1 or 5);
-                    if (a.Count != 0) throw new NotSupportedException("Composite CFF endchar is unsupported.");
+                    if (a.Count != 0)
+                    {
+                        Count(4);
+                        int accent = PopInteger(), baseCode = PopInteger();
+                        if ((uint)accent > 255 || (uint)baseCode > 255) throw new InvalidDataException("Invalid composite CFF character code.");
+                        Composite = (new Vector2(a[0], a[1]), baseCode, accent);
+                    }
                     Close(); return true;
                 case 1200: break; // Obsolete dotsection hint.
                 case >= 1203 and <= 1230: StackOperator(op); continue;

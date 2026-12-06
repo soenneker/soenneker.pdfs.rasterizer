@@ -121,12 +121,15 @@ internal sealed class CffFont
         }
         _ids[".notdef"] = 0;
         pos = checked((int)(dict.GetValueOrDefault(15)?[0] ?? 0));
-        if (pos is 1 or 2) throw new NotSupportedException("CFF expert charsets are unsupported.");
-        int format = pos == 0 ? -1 : data.Span[pos++];
+        int charset = pos;
+        ReadOnlySpan<ushort> expert = charset == 1 ? CffExpert.FullCharset : CffExpert.SubsetCharset;
+        if (charset < 3 && (IsCid || _glyphs.Length > (charset == 0 ? 229 : expert.Length)))
+            throw new InvalidDataException("Invalid predefined CFF charset.");
+        int format = charset < 3 ? -1 : data.Span[pos++];
         for (int g = 1; g < _glyphs.Length;)
         {
             budget.Value();
-            int sid = format == -1 ? g : U16(data, ref pos);
+            int sid = format >= 0 ? U16(data, ref pos) : charset == 0 ? g : expert[g];
             int count = format switch { -1 or 0 => 1, 1 => 1 + data.Span[pos++], 2 => 1 + U16(data, ref pos), _ => throw new InvalidDataException("Invalid CFF charset.") };
             if (count > _glyphs.Length - g) throw new InvalidDataException("Invalid CFF charset range.");
             for (int j = 0; j < count; j++)
@@ -138,7 +141,12 @@ internal sealed class CffFont
         if (IsCid) return;
         pos = checked((int)(dict.GetValueOrDefault(16)?[0] ?? 0));
         if (pos == 0) { Array.Copy(MapNames(PdfFontEncoding.StandardGlyphNames), Encoding, 256); return; }
-        if (pos == 1) throw new NotSupportedException("CFF expert encoding is unsupported.");
+        if (pos == 1)
+        {
+            for (int code = 0; code < Encoding.Length; code++)
+                Encoding[code] = Glyph(StandardNames[CffExpert.Encoding[code]]);
+            return;
+        }
         int kind = data.Span[pos++], records = data.Span[pos++], glyph = 1;
         for (int i = 0; i < records; i++)
         {
@@ -158,9 +166,26 @@ internal sealed class CffFont
     internal void Draw(int glyph, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2, Vector2> curve)
     {
         Matrix3x2 matrix = IsCid ? _fontMatrices[_selection[glyph]] : _matrix;
-        new Type2Glyph(_global, IsCid ? _subroutines[_selection[glyph]] : _local, _budget,
-            p => move(Vector2.Transform(p, matrix)), p => line(Vector2.Transform(p, matrix)),
-            (a, b, c) => curve(Vector2.Transform(a, matrix), Vector2.Transform(b, matrix), Vector2.Transform(c, matrix))).Draw(_glyphs[glyph]);
+        DrawGlyph(glyph, matrix, false);
+
+        void DrawGlyph(int index, Matrix3x2 transform, bool component)
+        {
+            var interpreter = new Type2Glyph(_global, IsCid ? _subroutines[_selection[index]] : _local, _budget,
+                p => move(Vector2.Transform(p, transform)), p => line(Vector2.Transform(p, transform)),
+                (a, b, c) => curve(Vector2.Transform(a, transform), Vector2.Transform(b, transform), Vector2.Transform(c, transform)));
+            interpreter.Draw(_glyphs[index]);
+            if (interpreter.Composite is not { } parts) return;
+            if (component || IsCid) throw new InvalidDataException("Invalid composite CFF glyph.");
+            int Resolve(int code)
+            {
+                var name = PdfFontEncoding.StandardGlyphNames[code];
+                if (name == ".notdef" || !_ids.TryGetValue(name, out int id))
+                    throw new InvalidDataException("Missing composite CFF component.");
+                return id;
+            }
+            DrawGlyph(Resolve(parts.Base), transform, true);
+            DrawGlyph(Resolve(parts.Accent), Matrix3x2.CreateTranslation(parts.Offset) * transform, true);
+        }
     }
 
     private static double Operand(double[] values) => values.Length == 1 ? values[0] : throw new InvalidDataException("Invalid CFF DICT operand count.");

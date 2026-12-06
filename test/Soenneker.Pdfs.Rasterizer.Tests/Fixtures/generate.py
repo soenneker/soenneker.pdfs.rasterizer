@@ -416,6 +416,34 @@ def type1_fixtures():
             "<< /Type /FontDescriptor /FontName /Fixture /Flags 32 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 7 0 R >>",
             stream(header+encrypted+trailer,f"/Length1 {len(header)} /Length2 {len(encrypted)} /Length3 {len(trailer)}")])
 
+def simple_cff_fixtures():
+    import struct
+    def index(parts):
+        if not parts: return bytes(2)
+        offsets=[1]
+        for part in parts: offsets.append(offsets[-1]+len(part))
+        return struct.pack(">HB",len(parts),1)+bytes(offsets)+b"".join(parts)
+    num=lambda value: b"\x1d"+struct.pack(">i",value)
+    csnum=lambda value: b"\x1c"+struct.pack(">h",value)
+    def op(code,*args): return b"".join(csnum(a) for a in args)+bytes([code])
+    base=op(21,0,0)+op(5,450,0,0,400,-450,0)+op(14)
+    accent=op(21,0,0)+op(5,150,0,0,100,-150,0)+op(14)
+    for name,charset,encoded in [("expert",1,33),("expert-subset",2,36),("composite",0,65)]:
+        prefix=bytes.fromhex("01000401")+index([b"Fixture"])
+        composite=name=="composite"
+        glyphs=index([op(14),base,accent,op(14,150,500,65,194)] if composite else [op(14),op(14),base])
+        custom=bytes.fromhex("000022007d00ab") if composite else b""
+        def top(offset):
+            return index([num(offset if composite else charset)+bytes([15])+num(0 if composite else 1)+bytes([16])+
+                          num(offset+len(custom))+bytes([17])+num(0)+num(offset+len(custom+glyphs))+bytes([18])])
+        offset=len(prefix+top(0)+index([])*2)
+        payload=prefix+top(offset)+index([])*2+custom+glyphs
+        encoding="/Encoding << /Differences [65 /Aacute] >>" if composite else ""
+        single("cff-"+name,f"BT /F 40 Tf 1 0 0 1 12 12 Tm <{encoded:02x}> Tj ET",extra="/Resources << /Font << /F 5 0 R >> >>",objects=[
+          f"<< /Type /Font /Subtype /Type1 /BaseFont /Fixture /FirstChar {encoded} /LastChar {encoded} /Widths [600] /FontDescriptor 6 0 R {encoding} >>",
+          "<< /Type /FontDescriptor /FontName /Fixture /Flags 4 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /FontFile3 7 0 R >>",
+          stream(payload,"/Subtype /Type1C")])
+
 def cid_cff_fixture():
     import struct
     # Tiny CID-keyed CFF with two nonconsecutive character identifiers.
@@ -620,6 +648,7 @@ def fixtures():
     symbol_fixtures()
     print_state_fixture()
     type1_fixtures()
+    simple_cff_fixtures()
     cid_cff_fixture()
     jpeg2000_fixtures()
     pattern_fixtures()
