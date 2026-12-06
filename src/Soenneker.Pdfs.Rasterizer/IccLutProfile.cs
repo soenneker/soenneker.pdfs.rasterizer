@@ -5,23 +5,25 @@ using System.Numerics;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-// ICC lut8Type and lut16Type convert device CMYK to the D50 profile connection space.
-internal sealed class CmykLutProfile
+// Device-to-PCS transforms for ICC LUT8, LUT16 and multistage A-to-B tables.
+internal sealed class IccLutProfile
 {
     private readonly ReadOnlyMemory<byte> _table;
     private readonly int _size, _output, _clut, _outputCurves;
-    private readonly int[] _grid = new int[4];
+    private readonly int[] _grid;
+    private readonly bool _direct;
     private readonly (int Index, float Fraction)[] _inputs = new (int, float)[1024];
     private readonly ReadOnlyMemory<byte>[]? _middle, _final;
     private readonly float[]? _matrix;
     private readonly bool _lab, _legacyLab;
 
-    internal CmykLutProfile(ReadOnlyMemory<byte> table, bool lab, int version)
+    internal IccLutProfile(ReadOnlyMemory<byte> table, bool lab, int version,int channels)
     {
         _table = table;
         var data = table.Span;
         _lab = lab;
-        if (data[8] != 4 || data[9] != 3) throw new InvalidDataException("Invalid ICC CMYK channel count.");
+        _grid=new int[channels];
+        if (data[8] != channels || data[9] != 3) throw new InvalidDataException("Invalid ICC lookup channel count.");
         if (data.StartsWith("mAB "u8))
         {
             int Offset(int pos) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(table.Span[pos..]));
@@ -34,28 +36,29 @@ internal sealed class CmykLutProfile
                 _matrix = new float[12];
                 for (int i = 0; i < 12; i++) _matrix[i] = BinaryPrimitives.ReadInt32BigEndian(data[(matrix+i*4)..]) / 65536f;
             }
-            var input = Curves(table,first,4);
-            if (lookup < 32) throw new InvalidDataException("Missing four-channel ICC CLUT.");
-            for (int i=0; i<4; i++) _grid[i]=data[lookup+i];
+            if (lookup==0 && first==0 && channels==3) {_direct=true;return;}
+            var input = Curves(table,first,channels);
+            if (lookup < 32) throw new InvalidDataException("Missing ICC color lookup table.");
+            for (int i=0; i<channels; i++) _grid[i]=data[lookup+i];
             _size = data[lookup+16];
             if (_size is not (1 or 2)) throw new InvalidDataException("Invalid ICC CLUT precision.");
             _clut = checked(lookup+20);
             CheckTable();
-            for (int c=0; c<4; c++)
+            for (int c=0; c<channels; c++)
                 for (int i=0; i<256; i++) SetInput(c,i,(float)PdfRgbProfile.Curve(input[c].Span,i/255d));
             return;
         }
-        _size = data.StartsWith("mft1"u8) ? 1 : data.StartsWith("mft2"u8) ? 2 : throw new NotSupportedException("Unsupported ICC CMYK transform.");
+        _size = data.StartsWith("mft1"u8) ? 1 : data.StartsWith("mft2"u8) ? 2 : throw new NotSupportedException("Unsupported ICC lookup transform.");
         _legacyLab = lab && _size == 2 && version < 4;
         Array.Fill(_grid,(int)data[10]);
         int entries = _size == 1 ? 256 : BinaryPrimitives.ReadUInt16BigEndian(data[48..]);
         _output = _size == 1 ? 256 : BinaryPrimitives.ReadUInt16BigEndian(data[50..]);
         if (entries is < 2 or > 4096 || _output is < 2 or > 4096) throw new InvalidDataException("Invalid ICC table length.");
         int curves = _size == 1 ? 48 : 52;
-        _clut = checked(curves + 4 * entries * _size);
+        _clut = checked(curves + channels * entries * _size);
         _outputCurves = CheckTable();
-        if (checked(_outputCurves + 3 * _output * _size) > data.Length) throw new InvalidDataException("Truncated CMYK profile.");
-        for (int c=0; c<4; c++)
+        if (checked(_outputCurves + 3 * _output * _size) > data.Length) throw new InvalidDataException("Truncated ICC profile.");
+        for (int c=0; c<channels; c++)
             for (int i=0; i<256; i++) SetInput(c,i,Curve(curves+c*entries*_size,entries,i/255f));
     }
 
@@ -111,20 +114,21 @@ internal sealed class CmykLutProfile
         return (1 - fraction) * Sample(offset, low) + fraction * Sample(offset, low + 1);
     }
 
-    internal int Convert(int cmyk)
+    internal int Convert(int packed)
     {
         Span<int> indices = stackalloc int[4];
         Span<float> fractions = stackalloc float[4];
-        for (int i = 0; i < 4; i++)
+        int channels=_grid.Length;
+        for (int i = 0; i < channels; i++)
         {
-            (indices[i],fractions[i])=_inputs[i*256+((cmyk >> (24 - i*8)) & 255)];
+            (indices[i],fractions[i])=_inputs[i*256+((packed >> (8*(channels-1-i))) & 255)];
         }
-        var pcs = Vector3.Zero;
-        for (int corner = 0; corner < 16; corner++)
+        var pcs = _direct?new Vector3((packed>>16)&255,(packed>>8)&255,packed&255)/255f:Vector3.Zero;
+        for (int corner = 0; corner < (_direct?0:1<<channels); corner++)
         {
             int index = 0;
             float weight = 1;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < channels; i++)
             {
                 int bit = (corner >> i) & 1;
                 index = index * _grid[i] + indices[i] + bit;

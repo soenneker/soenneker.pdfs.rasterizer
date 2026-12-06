@@ -597,6 +597,37 @@ def geometric_annotation_fixtures():
             f"<< /Type /Annot /Subtype /{name} /Rect [8 8 80 48] /C [1 0 0] /BS << /W 2 /S /S >> {geometry} >>"])
 
 
+def device_lut_fixture(mode, direct=False):
+    import struct,itertools
+    from PIL import ImageCms
+    pack=lambda fmt,*args:struct.pack(">"+fmt,*args)
+    channels=3 if mode=="RGB" else 1
+    header=bytearray(128)
+    header[8:12]=bytes.fromhex("02100000")
+    header[12:24]=b"scnr"+(b"RGB " if channels==3 else b"GRAY")+b"Lab "
+    header[36:40]=b"acsp"
+    header[68:80]=pack("iii",63190,65536,54061)
+    identity=pack("9i",65536,0,0,0,65536,0,0,0,65536)
+    table=bytearray()
+    for grid in itertools.product(range(2),repeat=channels):
+        level=20+sum(grid)*(60//channels)
+        table.extend(pack("3H",round(65280*level/100),32768,32768))
+    curve=pack("2H",0,65535)
+    lut=b"mft2"+bytes(4)+bytes([channels,3,2,0])+identity+pack("2H",2,2)+curve*channels+table+curve*3
+    if direct:
+        header[8:12]=bytes.fromhex("04300000")
+        header[20:24]=b"XYZ "
+        linear=b"curv"+bytes(8)
+        lut=b"mAB "+bytes(4)+bytes([3,3,0,0])+pack("5I",32,0,0,0,0)+linear*3
+    white=b"XYZ "+bytes(4)+header[68:80]
+    profile=header+pack("I",2)+b"A2B0"+pack("2I",156,len(lut))+b"wtpt"+pack("2I",156+len(lut),len(white))+lut+white
+    profile[:4]=pack("I",len(profile))
+    samples=bytes((i*41+13)%256 for i in range(4*channels))
+    single("icc-lookup-"+("direct" if direct else mode.lower()),"q 64 0 0 32 16 16 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(samples,"/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace [/ICCBased 6 0 R]"),
+                    stream(profile,f"/N {channels}")])
+    return ImageCms.profileToProfile(Image.frombytes(mode,(4,1),samples),ImageCms.ImageCmsProfile(io.BytesIO(profile)),ImageCms.createProfile("sRGB"),renderingIntent=1,outputMode="RGB").tobytes()
+
 def cmyk_profile_fixture(multistage=0):
     import struct
     from PIL import ImageCms
@@ -1201,6 +1232,9 @@ def text_clip_fixtures():
             doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
 
 def fixtures():
+    device_lut_fixture("RGB", True)
+    device_lut_fixture("RGB")
+    device_lut_fixture("L")
     layer_context_fixtures()
     line_detail_fixtures()
     free_text_fixtures()
@@ -1752,6 +1786,14 @@ def references(pattern="*.pdf"):
                     font.Encoding = font.Encoding.UseCMap
                     font.Encoding.write(font.Encoding.read_bytes().replace(
                         b"1 begincidrange <00> <7F> 0", b"3 begincidrange <00> <34> 0 <35> <35> 54 <36> <7F> 54"))
+                    doc.save(reference_pdf)
+            if pdf.stem.startswith("icc-lookup-"):
+                rgb=device_lut_fixture("L" if pdf.stem.endswith("-l") else "RGB", pdf.stem.endswith("-direct"))
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    image.write(rgb)
+                    image.ColorSpace=pikepdf.Name.DeviceRGB
                     doc.save(reference_pdf)
             if pdf.stem=="icc-cmyk-lut" or pdf.stem.startswith("icc-cmyk-mab-"):
                 rgb=cmyk_profile_fixture(int(pdf.stem[-1]) if "mab-" in pdf.stem else 0)

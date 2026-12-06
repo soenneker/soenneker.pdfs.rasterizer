@@ -9,7 +9,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 // ICC matrix/TRC RGB profiles have a D50 XYZ profile connection space.
 internal sealed class PdfRgbProfile
 {
-    private readonly CmykLutProfile? _cmyk;
+    private readonly IccLutProfile? _lookup;
     private readonly double[] _linear;
     private static readonly double[] Thresholds = BuildThresholds();
     private static readonly byte[] LinearBuckets = BuildBuckets();
@@ -60,8 +60,8 @@ internal sealed class PdfRgbProfile
         var data = profile.AsSpan();
         if (U32(data, 0) != data.Length || !data.Slice(36, 4).SequenceEqual("acsp"u8)) throw new InvalidDataException("Invalid ICC header.");
         bool lab = data.Slice(20, 4).SequenceEqual("Lab "u8);
-        if (channels == 4 && (!data.Slice(16, 4).SequenceEqual("CMYK"u8) || !lab && !data.Slice(20, 4).SequenceEqual("XYZ "u8))) throw new NotSupportedException("Unsupported CMYK ICC connection space.");
-        if (channels != 4 && !data.Slice(16, 8).SequenceEqual(channels == 1 ? "GRAYXYZ "u8 : "RGB XYZ "u8)) throw new NotSupportedException("Unsupported ICC input or connection space.");
+        if (!data.Slice(16,4).SequenceEqual(channels switch {1=>"GRAY"u8,3=>"RGB "u8,4=>"CMYK"u8,_=>throw new InvalidDataException("Invalid ICC channel count.")}) ||
+            !lab && !data.Slice(20,4).SequenceEqual("XYZ "u8)) throw new NotSupportedException("Unsupported ICC device or connection space.");
         int count = U32(data, 128);
         if (count > 1024) throw new InvalidDataException("Too many ICC profile tags.");
         var tags = new Dictionary<string, ReadOnlyMemory<byte>>();
@@ -69,18 +69,15 @@ internal sealed class PdfRgbProfile
         {
             int pos = 132 + 12 * i;
             string id = Encoding.ASCII.GetString(data.Slice(pos, 4));
-            if (channels != 4 && id is ("A2B0" or "A2B1" or "A2B2" or "D2B0" or "D2B1" or "D2B2" or "D2B3"))
-                throw new NotSupportedException("ICC lookup-table transforms are unsupported.");
             tags.Add(id, profile.AsMemory(U32(data, pos + 4), U32(data, pos + 8)));
         }
-        if (channels == 4)
+        if (tags.TryGetValue("A2B1",out var table) || tags.TryGetValue("A2B0",out table))
         {
-            if (!tags.TryGetValue("A2B1", out var table) && !tags.TryGetValue("A2B0", out table))
-                throw new NotSupportedException("Missing ICC CMYK lookup transform.");
-            _linear = [];
-            _cmyk = new CmykLutProfile(table, lab, data[8]);
+            _linear=[];
+            _lookup=new IccLutProfile(table,lab,data[8],channels);
             return;
         }
+        if (channels==4 || lab) throw new NotSupportedException("Missing device-to-PCS lookup table.");
         _linear = new double[3 * 256 * 3];
         if (channels == 1)
         {
@@ -161,7 +158,7 @@ internal sealed class PdfRgbProfile
 
     internal int Convert(int color)
     {
-        if (_cmyk != null) return _cmyk.Convert(color);
+        if (_lookup != null) return _lookup.Convert(color);
         int r = ((color >> 16) & 255) * 3, g = (256 + ((color >> 8) & 255)) * 3, b = (512 + (color & 255)) * 3;
         int red = Encode(_linear[r] + _linear[g] + _linear[b]);
         int green = Encode(_linear[r+1] + _linear[g+1] + _linear[b+1]);
