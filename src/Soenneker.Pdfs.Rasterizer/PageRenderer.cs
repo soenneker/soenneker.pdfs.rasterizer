@@ -432,14 +432,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var settings = document.Dictionary(reference);
         if (document.Number(settings["/ShadingType"]) is 4 or 5)
         {
-            var mesh = new PdfTriangleMesh(document, settings, ReadStream(reference).Bytes);
+            var mesh = new PdfTriangleMesh(document, settings, ReadStream(reference).Bytes, f => ReadStream(f).Bytes);
             mesh.Draw(_transform, _image.Width, _image.Height, Spend, (x, y, color) =>
             {
                 if (_clip == null || _clip[y * _image.Width + x] != 0) Pixel(x, y, color);
             });
             return;
         }
-        var shading = new PdfShading(document, settings);
+        var shading = new PdfShading(document, settings, f => ReadStream(f).Bytes);
         if (!Matrix3x2.Invert(_transform, out var inverse)) return;
         for (int y = 0; y < _image.Height; y++)
         {

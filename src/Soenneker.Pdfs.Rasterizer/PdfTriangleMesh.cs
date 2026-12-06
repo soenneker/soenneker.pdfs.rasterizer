@@ -11,9 +11,12 @@ internal sealed class PdfTriangleMesh
     private readonly List<(Vector2 Point, Vector3 Color)> _vertices = [];
     private readonly List<(int A, int B, int C)> _triangles = [];
 
-    internal PdfTriangleMesh(PdfDocument doc, Dictionary<string, object> settings, byte[] data)
+    private readonly PdfColorFunction? _function;
+    private readonly int _channels;
+
+    internal PdfTriangleMesh(PdfDocument doc, Dictionary<string, object> settings, byte[] data, Func<object, byte[]> readStream)
     {
-        PdfDocument.Reject(settings, "/Function", "/BBox");
+        PdfDocument.Reject(settings, "/BBox");
         int Int(string key) => checked((int)doc.Number(settings[key]));
         int type = Int("/ShadingType"), coordinateBits = Int("/BitsPerCoordinate"), colorBits = Int("/BitsPerComponent");
         int flagBits = type == 4 ? Int("/BitsPerFlag") : 0;
@@ -26,6 +29,12 @@ internal sealed class PdfTriangleMesh
             "/DeviceGray" => 1,
             _ => throw new NotSupportedException("Unsupported mesh color space.")
         };
+        _channels = channels;
+        if (settings.TryGetValue("/Function", out var function))
+        {
+            _function = new PdfShadingFunction(readStream).Parse(doc, function, channels);
+            channels = 1;
+        }
         var decode = doc.ArrayValue(settings["/Decode"]).Select(doc.Number).ToArray();
         if (decode.Length != 4 + channels * 2) throw new InvalidDataException("Invalid mesh decode ranges.");
         int stride = (flagBits + 2 * coordinateBits + channels * colorBits + 7) / 8;
@@ -78,6 +87,7 @@ internal sealed class PdfTriangleMesh
     {
         static double Edge(Vector2 a, Vector2 b, Vector2 p) => ((double)b.X - a.X) * (p.Y - a.Y) - ((double)b.Y - a.Y) * (p.X - a.X);
         static bool Owns(Vector2 a, Vector2 b) => a.Y < b.Y || a.Y == b.Y && a.X > b.X;
+        Span<double> output = stackalloc double[_channels];
         foreach (var indices in _triangles)
         {
             var (a, ca) = _vertices[indices.A]; var (b, cb) = _vertices[indices.B]; var (c, cc) = _vertices[indices.C];
@@ -96,7 +106,14 @@ internal sealed class PdfTriangleMesh
                     var p = new Vector2(x + .5f, y + .5f);
                     double u = Edge(b, c, p), v = Edge(c, a, p), w = Edge(a, b, p);
                     if (u < 0 || v < 0 || w < 0 || u == 0 && !Owns(b, c) || v == 0 && !Owns(c, a) || w == 0 && !Owns(a, b)) continue;
-                    var rgb = Vector3.Clamp(ca * (float)(u / area) + cb * (float)(v / area) + cc * (float)(w / area), Vector3.Zero, Vector3.One) * 255;
+                    var interpolated = ca * (float)(u / area) + cb * (float)(v / area) + cc * (float)(w / area);
+                    if (_function != null)
+                    {
+                        _function(interpolated.X, output);
+                        pixel(x, y, PdfShadingFunction.Color(output));
+                        continue;
+                    }
+                    var rgb = Vector3.Clamp(interpolated, Vector3.Zero, Vector3.One) * 255;
                     pixel(x, y, ((int)MathF.Round(rgb.X) << 16) | ((int)MathF.Round(rgb.Y) << 8) | (int)MathF.Round(rgb.Z));
                 }
             }

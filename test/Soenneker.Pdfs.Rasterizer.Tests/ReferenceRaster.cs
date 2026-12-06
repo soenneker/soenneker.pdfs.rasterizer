@@ -30,6 +30,7 @@ internal static class ReferenceRaster
         var actual = rendered.Pixels.ToArray();
         if (expected.Length != actual.Length) throw new Exception("Invalid reference raster.");
         bool shapes = name.StartsWith("stroke-", StringComparison.Ordinal) || name.StartsWith("bezier", StringComparison.Ordinal) || name is "triangle" or "annotation-auto-circle";
+        bool functionMesh = name.StartsWith("mesh-function-", StringComparison.Ordinal);
         bool standardFont = name.StartsWith("standard-", StringComparison.Ordinal);
         bool chrome = name == "chrome-photo-record";
         bool text = chrome || standardFont || name is "mupdf-unicode" or "inherited-cmap" || name.StartsWith("reportlab-", StringComparison.Ordinal);
@@ -49,6 +50,21 @@ internal static class ReferenceRaster
                     photoError += Math.Abs(actual[i] - expected[i]) + Math.Abs(actual[i + 1] - expected[i + 1]) + Math.Abs(actual[i + 2] - expected[i + 2]);
                     photoSamples += 3;
                     continue;
+                }
+            }
+            if (functionMesh)
+            {
+                double x = (i / 3 % rendered.Width + .5) * 72 / dpi;
+                double y = (rendered.Height - i / 3 / rendered.Width - .5) * 72 / dpi;
+                if (x is >= 8 and < 80 && y is >= 8 and < 56)
+                {
+                    double t = Math.Pow((x - 8) / 72, 2);
+                    if (Math.Abs(actual[i] - 255 * .75 * t) > .501 ||
+                        Math.Abs(actual[i+1] - 255 * (.25 + .25 * t)) > .501 ||
+                        Math.Abs(actual[i+2] - 255 * (.5 - .5 * t)) > .501)
+                        throw new Exception("Mesh color differs from its analytic quadratic function.");
+                    if (Math.Abs(actual[i]-expected[i]) <= 4 && Math.Abs(actual[i+1]-expected[i+1]) <= 4 &&
+                        Math.Abs(actual[i+2]-expected[i+2]) <= 4) continue;
                 }
             }
             if (Same(expected, i, actual, i)) continue;

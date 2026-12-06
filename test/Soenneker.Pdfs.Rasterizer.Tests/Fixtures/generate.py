@@ -328,6 +328,10 @@ def jpeg2000_fixtures():
 
 
 def triangle_mesh_fixtures():
+    # Three RGB samples, four bits per channel, packed without padding between samples.
+    single("gradient-sampled","/S sh",extra="/Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 96 0] /Function 5 0 R >> >> >>",
+        objects=[stream(bytes.fromhex("f004c300f0"),"/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [3] /BitsPerSample 4 /Encode [2 0]")])
+
     for kind in (4,5):
         vertices=[(8,8,30,90,150),(80,8,30,90,150),(8,56,30,90,150),(80,56,30,90,150)]
         vertices = [(x,y,30+2*x,50+2*y,150) for x,y,*_ in vertices]
@@ -335,6 +339,13 @@ def triangle_mesh_fixtures():
         hdr=f"/ShadingType {kind} /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 255 0 255 0 1 0 1 0 1]"
         single("mesh-"+str(kind),"/M sh",extra="/Resources << /Shading << /M 5 0 R >> >>",objects=[
             stream(payload,hdr+(" /BitsPerFlag 8" if kind==4 else " /VerticesPerRow 2"))])
+        payload=b"".join((bytes([int(i==3)]) if kind==4 else b"")+bytes([x,y,t]) for i,(x,y,t) in
+                         enumerate([(8,8,0),(80,8,255),(8,56,0),(80,56,255)]))
+        hdr=f"/ShadingType {kind} /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 255 0 255 0 1]"
+        function="/Function << /FunctionType 2 /Domain [0 1] /C0 [0 .25 .5] /C1 [.75 .5 0] /N 2 >>"
+        single("mesh-function-"+str(kind),"/M sh",extra="/Resources << /Shading << /M 5 0 R >> >>",objects=[
+            stream(payload,hdr+" "+function+(" /BitsPerFlag 8" if kind==4 else " /VerticesPerRow 2"))])
+
 
 
 def jbig2_arithmetic_fixtures():

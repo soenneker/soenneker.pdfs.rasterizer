@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Numerics;
 
 namespace Soenneker.Pdfs.Rasterizer;
@@ -11,12 +10,11 @@ internal sealed class PdfShading
 {
     private readonly double[] _coordinates, _domain;
     private readonly bool _start, _end;
-    private int _functionCount;
     private readonly PdfColorFunction _function;
     private readonly double[]? _box;
     private readonly int _channels;
 
-    internal PdfShading(PdfDocument doc, Dictionary<string, object> shading)
+    internal PdfShading(PdfDocument doc, Dictionary<string, object> shading, Func<object, byte[]> readStream)
     {
         int type = checked((int)doc.Number(shading["/ShadingType"]));
         if (type is not (2 or 3)) throw new NotSupportedException($"Unsupported shading type {type}.");
@@ -26,10 +24,10 @@ internal sealed class PdfShading
             "/DeviceRGB" => 3,
             _ => throw new NotSupportedException("Unsupported shading color space.")
         };
-        _coordinates = Numbers(doc, shading["/Coords"], type == 2 ? 4 : 6);
+        _coordinates = PdfShadingFunction.Numbers(doc, shading["/Coords"], type == 2 ? 4 : 6);
         if (type == 3 && (_coordinates[2] < 0 || _coordinates[5] < 0)) throw new InvalidDataException("Negative shading radius.");
-        _domain = shading.TryGetValue("/Domain", out var domain) ? Numbers(doc, domain, 2) : [0, 1];
-        if (shading.TryGetValue("/BBox", out var box)) _box = Numbers(doc, box, 4);
+        _domain = shading.TryGetValue("/Domain", out var domain) ? PdfShadingFunction.Numbers(doc, domain, 2) : [0, 1];
+        if (shading.TryGetValue("/BBox", out var box)) _box = PdfShadingFunction.Numbers(doc, box, 4);
         _channels = channels;
         if (shading.TryGetValue("/Extend", out var extend))
         {
@@ -38,79 +36,7 @@ internal sealed class PdfShading
             _start = Equals(doc.Resolve(ends[0]), "true");
             _end = Equals(doc.Resolve(ends[1]), "true");
         }
-        object functions = doc.Resolve(shading["/Function"]);
-        if (functions is List<object> list)
-        {
-            if (list.Count != channels) throw new InvalidDataException("Invalid shading function count.");
-            var transforms = list.Select(f => Function(doc, doc.Dictionary(f), 1, 0)).ToArray();
-            _function = (t, output) => { for (int i = 0; i < channels; i++) transforms[i](t, output.Slice(i, 1)); };
-        }
-        else _function = Function(doc, (Dictionary<string, object>)functions, channels, 0);
-    }
-
-    private static double[] Numbers(PdfDocument doc, object value, int length)
-    {
-        var values = doc.ArrayValue(value);
-        if (values.Count != length) throw new InvalidDataException("Invalid shading parameter count.");
-        return values.Select(n => (double)doc.Number(n)).ToArray();
-    }
-
-    private PdfColorFunction Function(PdfDocument doc, Dictionary<string, object> data, int channels, int depth)
-    {
-        if (depth > 8 || ++_functionCount > 512) throw new InvalidDataException("Shading function nesting limit exceeded.");
-        double[] domain = Numbers(doc, data["/Domain"], 2);
-        if (domain[0] >= domain[1]) throw new InvalidDataException("Invalid function domain.");
-        double[]? range = data.TryGetValue("/Range", out var bounds) ? Numbers(doc, bounds, 2 * channels) : null;
-        PdfColorFunction evaluate;
-        switch (doc.Number(data["/FunctionType"]))
-        {
-            case 2:
-                var c0 = data.TryGetValue("/C0", out var a) ? Numbers(doc, a, channels) : channels == 1 ? [0d] : throw new InvalidDataException("Missing shading endpoints.");
-                var c1 = data.TryGetValue("/C1", out var b) ? Numbers(doc, b, channels) : channels == 1 ? [1d] : throw new InvalidDataException("Missing shading endpoints.");
-                double exponent = doc.Number(data["/N"]);
-                evaluate = (x, result) =>
-                {
-                    double p = exponent == 1 ? x : Math.Pow(x, exponent);
-                    if (!double.IsFinite(p)) throw new InvalidDataException("Invalid exponential shading function.");
-                    for (int i = 0; i < channels; i++) result[i] = c0[i] + p * (c1[i] - c0[i]);
-                };
-                break;
-            case 3:
-                var parts = doc.ArrayValue(data["/Functions"]);
-                if (parts.Count is < 1 or > 256) throw new InvalidDataException("Invalid stitching function count.");
-                var functions = parts.Select(p => Function(doc, doc.Dictionary(p), channels, depth + 1)).ToArray();
-                var splits = Numbers(doc, data["/Bounds"], parts.Count - 1);
-                var encode = Numbers(doc, data["/Encode"], 2 * parts.Count);
-                double previous = domain[0];
-                foreach (double split in splits)
-                {
-                    if (split <= previous || split >= domain[1]) throw new InvalidDataException("Invalid shading bounds.");
-                    previous = split;
-                }
-                evaluate = (x, result) =>
-                {
-                    int index = Array.BinarySearch(splits, x);
-                    index = index >= 0 ? index + 1 : ~index;
-                    double lo = index == 0 ? domain[0] : splits[index - 1], hi = index == splits.Length ? domain[1] : splits[index];
-                    double u = (x - lo) / (hi - lo);
-                    functions[index](encode[2 * index] * (1 - u) + encode[2 * index + 1] * u, result);
-                };
-                break;
-            default: throw new NotSupportedException("Unsupported PDF shading function.");
-        }
-        return (x, result) =>
-        {
-            evaluate(Math.Clamp(x, domain[0], domain[1]), result);
-            if (range != null)
-                for (int i = 0; i < channels; i++) result[i] = Math.Clamp(result[i], range[2 * i], range[2 * i + 1]);
-        };
-    }
-
-    private static int Color(ReadOnlySpan<double> values)
-    {
-        int color = 0;
-        foreach (double v in values) color = (color << 8) + (int)Math.Floor(Math.Clamp(v, 0, 1) * 255 + .5);
-        return values.Length == 1 ? color * 0x010101 : color;
+        _function = new PdfShadingFunction(readStream).Parse(doc, shading["/Function"], channels);
     }
 
     internal int? At(Vector2 point)
@@ -150,6 +76,6 @@ internal sealed class PdfShading
         t = Math.Clamp(t, 0, 1);
         Span<double> output = stackalloc double[_channels];
         _function(_domain[0] + t * (_domain[1] - _domain[0]), output);
-        return Color(output);
+        return PdfShadingFunction.Color(output);
     }
 }
