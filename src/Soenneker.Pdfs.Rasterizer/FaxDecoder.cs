@@ -26,6 +26,14 @@ internal sealed class FaxDecoder(ReadOnlyMemory<byte> input, CancellationToken c
 
     internal byte[] DecodeMmr(int width, int rows, long budget) => DecodeRows(width, rows, -1, true, false, false, budget);
 
+    internal void EndMmrPlane()
+    {
+        int marker = 0;
+        for (int i = 0; i < 24; i++) marker = (marker << 1) | Bit();
+        if (marker != 0x001001) throw new InvalidDataException("Missing halftone MMR end marker.");
+        _bit = (_bit + 7) & ~7;
+    }
+
     private byte[] DecodeRows(int width, int rows, int k, bool blackIsOne, bool byteAligned, bool requireEol, long budget)
     {
         int stride = (width + 7) / 8, length = checked(stride * rows);

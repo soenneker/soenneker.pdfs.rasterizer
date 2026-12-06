@@ -203,6 +203,39 @@ def jbig2_fixture():
     single("jbig2-mmr", "q 91 0 0 47 2 8 cm /Im Do Q", extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 91 /Height 47 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
 
+    def mmr(w,h,sample):
+        bitmap=Image.new("1",(w,h))
+        for y in range(h):
+            for x in range(w): bitmap.putpixel((x,y),255 if sample(x,y) else 0)
+        temp=io.BytesIO()
+        bitmap.save(temp,format="TIFF",compression="group4")
+        temp.seek(0)
+        with Image.open(temp) as encoded:
+            start=encoded.tag_v2[273][0]; length=encoded.tag_v2[279][0]
+        return temp.getvalue()[start:start+length]
+
+    patterns=struct.pack(">BBBI",1,4,4,3)+mmr(16,4,lambda x,y: (x%4+y)%4 < x//4)
+    grid=lambda x,y:(x+y)%4
+    planes=b"".join(mmr(10,7,lambda x,y: ((grid(x,y)^(grid(x,y)>>1))>>i)&1) for i in (1,0))
+    halftone=struct.pack(">IIIIBBIIiiHH",40,28,0,0,0,1,10,7,0,0,1024,0)+planes
+    for shared in (False,True):
+        dictionary=struct.pack(">IBBBI",1,16,0,0 if shared else 1,len(patterns))+patterns
+        page=segment(2,48,struct.pack(">IIIIBH",40,28,0,0,0,0))
+        region=struct.pack(">IBBBBI",3,22,32,1,1,len(halftone))+halftone
+        payload=(b"" if shared else dictionary)+page+region
+        options=" /DecodeParms << /JBIG2Globals 6 0 R >>" if shared else ""
+        objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 40 /Height 28 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode"+options)]
+        if shared: objects.append(stream(dictionary,compressed=True))
+        single("jbig2-halftone-"+("global" if shared else "local"),"q 80 0 0 56 8 4 cm /Im Do Q",
+               extra="/Resources << /XObject << /Im 5 0 R >> >>",objects=objects)
+
+    # Arithmetic-coded pattern and bitplane payloads from T.88 Annex H, segments 12 and 13.
+    patterns=bytes.fromhex("0604040000000f90716b6d99a7aa497df2e5481fdc68bc6e40bbffac")
+    halftone=struct.pack(">IIIIBBIIiiHH",32,36,0,0,0,2,8,9,0,0,1024,0)+bytes.fromhex("87cb821e66a414eb3c4a15faccd6f3b16f4cedbfa7bfffac")
+    payload=segment(1,48,struct.pack(">IIIIBH",32,36,0,0,0,0))+segment(2,16,patterns)+struct.pack(">IBBBBI",3,23,32,2,1,len(halftone))+halftone
+    single("jbig2-halftone-arithmetic","q 32 0 0 36 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(payload,"/Type /XObject /Subtype /Image /Width 32 /Height 36 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode")])
+
 
 def symbol_fixtures():
     for name in ("Symbol", "ZapfDingbats"):

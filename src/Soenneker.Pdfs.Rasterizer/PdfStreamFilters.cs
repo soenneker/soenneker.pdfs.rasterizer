@@ -52,11 +52,16 @@ internal static class PdfStreamFilters
                 case "/JBIG2Decode":
                     if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
                         throw new NotSupportedException("JBIG2 decoding requires a final image filter.");
+                    byte[] globals = [];
                     if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
-                        document.Dictionary(parameters[index]).ContainsKey("/JBIG2Globals"))
-                        throw new NotSupportedException("Shared JBIG2 dictionaries are unsupported.");
+                        document.Dictionary(parameters[index]).TryGetValue("/JBIG2Globals", out var shared))
+                    {
+                        var globalHeader = document.Dictionary(shared);
+                        if (globalHeader.ContainsKey("/Subtype")) throw new InvalidDataException("Invalid JBIG2 global stream subtype.");
+                        globals = document.ReadStream(shared, cancellation, ref remaining).Bytes;
+                    }
                     decoded = Jbig2Decoder.Decode(data, checked((int)document.Number(header["/Width"])),
-                        checked((int)document.Number(header["/Height"])), remaining, cancellation);
+                        checked((int)document.Number(header["/Height"])), remaining, cancellation, globals);
                     break;
                 case "/CCITTFaxDecode":
                     if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)

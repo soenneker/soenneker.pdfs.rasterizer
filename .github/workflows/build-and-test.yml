@@ -94,4 +94,4 @@ jobs:
       - name: Publish WebAssembly AOT consumer
         run: dotnet publish test/Soenneker.Pdfs.Rasterizer.BrowserSmoke -c Release -p:SmokePackageVersion=11.0.0-smoke -p:RestoreAdditionalProjectSources="$GITHUB_WORKSPACE/artifacts/packages" -o artifacts/browser
       - name: Verify reference rasters in Chrome
-        run: python3 test/Soenneker.Pdfs.Rasterizer.BrowserSmoke/run-browser.py artifacts/browser/wwwroot
+        run: dotnet run -c Release --project test/Soenneker.Pdfs.Rasterizer.ChromeSmoke -- artifacts/browser/wwwroot
