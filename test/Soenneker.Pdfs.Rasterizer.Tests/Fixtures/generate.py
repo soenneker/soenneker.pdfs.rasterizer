@@ -319,6 +319,22 @@ def composite_widget_fixtures():
             doc.Root.AcroForm.Fields[0].V=pikepdf.String("AA")
             doc.save(ROOT/("widget-cid-font-"+("mapped" if mapped else "identity")+".pdf"),deterministic_id=True)
 
+def opentype_quadratic_fixtures():
+    for name,source in [("simple","truetype-points"),("cid","widget-cid-font-mapped")]:
+        with pikepdf.open(ROOT/(source+".pdf")) as doc:
+            if name=="simple":
+                descriptor=doc.pages[0].Resources.Font.F.FontDescriptor
+            else:
+                page=doc.pages[0]
+                del page["/Annots"]
+                page.Resources=doc.Root.AcroForm.DR
+                page.Contents=doc.make_stream(b"BT /F 16 Tf 8 26 Td <00040004> Tj ET")
+                descriptor=page.Resources.Font.F.DescendantFonts[0].FontDescriptor
+            descriptor.FontFile3=descriptor.FontFile2
+            descriptor.FontFile3.Subtype=pikepdf.Name("/OpenType")
+            del descriptor["/FontFile2"]
+            doc.save(ROOT/("opentype-quadratic-"+name+".pdf"),deterministic_id=True)
+
 def calibrated_fixtures():
     cs={"calgray":"[/CalGray << /WhitePoint [.95047 1 1.08883] /Gamma 2 >>]",
         "calrgb":"[/CalRGB << /WhitePoint [.95047 1 1.08883] /Matrix [.4124564 .2126729 .0193339 .3575761 .7151522 .1191920 .1804375 .0721750 .9503041] >>]",
@@ -1256,6 +1272,7 @@ def fixtures():
     fixed_annotation_fixtures()
     truetype_attachment_fixtures()
     composite_widget_fixtures()
+    opentype_quadratic_fixtures()
     image_matte_fixtures()
     jp2_color_fixtures()
     type3_fixtures()

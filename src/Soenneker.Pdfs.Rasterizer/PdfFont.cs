@@ -125,12 +125,20 @@ internal sealed class PdfFont
         }
         if (!font.TryGetValue("/FontDescriptor", out var descriptor)) throw new NotSupportedException("Missing font descriptor.");
         var details = document.Dictionary(descriptor);
+        byte[]? outlines = null;
         if (details.TryGetValue("/FontFile3", out var compact) && document.Dictionary(compact).GetValueOrDefault("/Subtype") is "/Type1C" or "/OpenType" or "/CIDFontType0C")
         {
-            Cff = new CffFont(readStream(compact), document.Budget);
-            if (Composite != Cff.IsCid) throw new InvalidDataException("CFF charset and PDF font subtype differ.");
-            if (!Composite) _simpleGlyphs = PdfFontEncoding.NamedGlyphMap(Cff.Encoding, Cff.Glyph, document, font.GetValueOrDefault("/Encoding"));
-            return;
+            var bytes = readStream(compact);
+            if (Equals(document.Dictionary(compact).GetValueOrDefault("/Subtype"), "/OpenType") &&
+                bytes.Length >= 4 && BinaryPrimitives.ReadUInt32BigEndian(bytes) is 0x10000 or 0x74727565)
+                outlines = bytes;
+            else
+            {
+                Cff = new CffFont(bytes, document.Budget);
+                if (Composite != Cff.IsCid) throw new InvalidDataException("CFF charset and PDF font subtype differ.");
+                if (!Composite) _simpleGlyphs = PdfFontEncoding.NamedGlyphMap(Cff.Encoding, Cff.Glyph, document, font.GetValueOrDefault("/Encoding"));
+                return;
+            }
         }
         if (!Composite && details.TryGetValue("/FontFile", out var type1))
         {
@@ -140,9 +148,13 @@ internal sealed class PdfFont
             _simpleGlyphs = PdfFontEncoding.NamedGlyphMap(Type1.Encoding, Type1.Glyph, document, font.GetValueOrDefault("/Encoding"));
             return;
         }
-        if (!details.TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");
+        if (outlines == null)
+        {
+            if (!details.TryGetValue("/FontFile2", out var file)) throw new NotSupportedException("Missing embedded TrueType font.");
+            outlines = readStream(file);
+        }
         bool explicitEncoding = !Composite && font.ContainsKey("/Encoding");
-        Outlines = new TrueTypeFont(readStream(file), !Composite && !explicitEncoding);
+        Outlines = new TrueTypeFont(outlines, !Composite && !explicitEncoding);
         if (explicitEncoding) _simpleGlyphs = Outlines.MapUnicode(PdfFontEncoding.Map(document, font["/Encoding"]));
     }
 
