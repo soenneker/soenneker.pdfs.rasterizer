@@ -8,6 +8,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class PdfFont
 {
     private TrueTypeFont? Outlines { get; }
+    internal PdfType3Font? Type3 { get; }
     internal Type1Font? Type1 { get; }
     internal CffFont? Cff { get; }
     internal float UnitsPerEm => Outlines?.UnitsPerEm ?? 1000;
@@ -102,11 +103,16 @@ internal sealed class PdfFont
         {
             _standard = (font["/Subtype"] is "/Type1" or "/TrueType") &&
                 (!font.TryGetValue("/FontDescriptor", out var fd) || !HasFontFile(document.Dictionary(fd)));
-            if (!_standard && font["/Subtype"] is not ("/TrueType" or "/Type1")) throw new NotSupportedException("Unsupported font outline format.");
+            if (!_standard && font["/Subtype"] is not ("/TrueType" or "/Type1" or "/Type3")) throw new NotSupportedException("Unsupported font outline format.");
             if (font.TryGetValue("/Widths", out var widths))
             {
                 int first = Code(document.Number(font["/FirstChar"]));
                 foreach (var width in document.ArrayValue(widths)) _widths.Add(first++, document.Number(width));
+            }
+            if (Equals(font["/Subtype"],"/Type3"))
+            {
+                Type3=new PdfType3Font(document,font,readStream);
+                return;
             }
             if (_standard)
             {
@@ -149,7 +155,8 @@ internal sealed class PdfFont
         return (text[index++] << 8) | text[index++];
     }
 
-    internal float Width(int code) => _widths.TryGetValue(code, out var width) ? width :
+    internal float Width(int code) => _widths.TryGetValue(code, out var width) ? (Type3==null?width:1000*width*Type3.Matrix.M11) :
+        Type3!=null ? 0 :
         Composite ? _defaultWidth : _standard ? TrueType.Advance(Glyph(code)) : throw new NotSupportedException("Missing simple font width.");
 
     internal int Glyph(int code)

@@ -78,9 +78,10 @@ internal static class PdfStreamFilters
                     if (maskMode is <0 or >2) throw new InvalidDataException("Invalid JPX opacity mode.");
                     int colors=header.TryGetValue("/ColorSpace",out var cs)?PdfSampledImage.ChannelCount(document,document.Resolve(cs)):0;
                     decoded = jpx.Decode(data,maskMode,colors);
+                    if (jpx.Profile is {} profile) header["DecodedJpxProfile"]=profile;
                     if (jpx.Opacity is { } opacity) { Charge(ref remaining,opacity.Length); header["DecodedJpxOpacity"]=opacity; }
                     if (!header.ContainsKey("/ColorSpace"))
-                        header.Add("/ColorSpace",jpx.Channels switch {1 => "/DeviceGray", 3 => "/DeviceRGB", _ => throw new NotSupportedException("Four-channel JPEG 2000 requires a PDF color space.")});
+                        header.Add("/ColorSpace",jpx.Channels switch {1 => "/DeviceGray", 3 => "/DeviceRGB", 4 when jpx.Profile!=null => "/DeviceCMYK", _ => throw new NotSupportedException("Four-channel JPEG 2000 requires a PDF color space.")});
                     if ((jpx.HasMixedPrecision || jpx.Precision != jpx.SampleBits) && header.TryGetValue("/Mask", out var keyMask) && document.Resolve(keyMask) is List<object>)
                         throw new NotSupportedException("Color-key mask with scaled JPEG 2000 samples.");
                     if (PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"])) != jpx.Channels ||

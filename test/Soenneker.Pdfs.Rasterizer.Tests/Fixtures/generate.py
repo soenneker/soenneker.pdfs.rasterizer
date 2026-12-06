@@ -281,6 +281,111 @@ def knockout_fixtures():
            objects=[stream("1 0 0 rg 4 4 82 52 re f /Child Do",group+"/K true /I true >> /Resources << /XObject << /Child 6 0 R >> >>"),
                     stream("/Half gs 0 1 0 rg 24 12 50 28 re f /Clear gs 36 45 10 8 re f",group+"/I false >> "+state)])
 
+def image_matte_fixtures():
+    for name,space,matte,src in [("rgb","DeviceRGB","[1 1 1]",[0,120,240]),("gray","DeviceGray","[1]",[60])]:
+        levels=[0,85,170,255]
+        pixels=bytes((v*a+255*(255-a)+127)//255 for a in levels for v in src)
+        single("image-matte-"+name,"0 1 0 rg 0 0 96 64 re f q 64 0 0 40 8 8 cm /Im Do Q",
+               extra="/Resources << /XObject << /Im 5 0 R >> >>",objects=[
+               stream(pixels,f"/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /{space} /BitsPerComponent 8 /SMask 6 0 R"),
+               stream(bytes(levels),f"/Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte {matte}")])
+
+def jp2_color_fixtures():
+    import struct
+    from PIL import ImageCms
+    def box(tag,value): return struct.pack(">I",len(value)+8)+tag+value
+    def profile():
+        data=bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        data[24:36]=struct.pack(">6H",2020,1,1,0,0,0)
+        for i in range(int.from_bytes(data[128:132],"big")):
+            pos=132+12*i
+            if data[pos:pos+4] in (b"rTRC",b"gTRC",b"bTRC"):
+                offset=int.from_bytes(data[pos+4:pos+8],"big")
+                data[offset:offset+16]=b"para"+bytes(8)+bytes.fromhex("00010000")
+        return bytes(data)
+    for name in ("sycc","icc","override"):
+        im=Image.new("RGB",(8,8))
+        im.putdata([((x*17+y*7)%256,48+15*x,48+17*y) for y in range(8) for x in range(8)])
+        encoded=io.BytesIO()
+        im.save(encoded,format="JPEG2000",mct=0)
+        raw=encoded.getvalue()
+        start=raw.index(b"jp2h")-4
+        end=start+int.from_bytes(raw[start:start+4],"big")
+        meta=raw[start+8:end]
+        pos=meta.index(b"colr")-4
+        stop=pos+int.from_bytes(meta[pos:pos+4],"big")
+        value=(bytes.fromhex("020000")+profile()) if name=="icc" else bytes.fromhex("01000000000012")
+        raw=raw[:start]+box(b"jp2h",meta[:pos]+box(b"colr",value)+meta[stop:])+raw[end:]
+        color=" /ColorSpace /DeviceRGB" if name=="override" else ""
+        single("jpx-colr-"+name,"q 32 0 0 32 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+               objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 8 /Height 8 /Filter /JPXDecode"+color)])
+
+def truetype_attachment_fixtures():
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib.tables._g_l_y_f import Glyph,GlyphComponent
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+    for name,fmt in [("points",4),("format12",12),("format13",13)]:
+        fb=FontBuilder(1000,isTTF=True)
+        order=[".notdef","base","accent","joined"]
+        fb.setupGlyphOrder(order)
+        def outline(coords):
+            pen=TTGlyphPen(None)
+            pen.moveTo(coords[0])
+            for point in coords[1:]: pen.lineTo(point)
+            pen.closePath()
+            return pen.glyph()
+        base=outline([(0,0),(0,500),(500,500),(500,0)])
+        accent=outline([(0,0),(0,250),(250,250),(250,0)])
+        combined=Glyph()
+        combined.numberOfContours=-1
+        a,b=GlyphComponent(),GlyphComponent()
+        a.glyphName="base"
+        a.x,a.y,a.flags=0,0,0
+        b.glyphName="accent"
+        b.firstPt,b.secondPt,b.flags=1,0,0
+        combined.components=[a,b]
+        fb.setupGlyf({".notdef":Glyph(),"base":base,"accent":accent,"joined":combined})
+        fb.setupHorizontalMetrics({n:(625,0) for n in order})
+        fb.setupHorizontalHeader(ascent=800,descent=-200)
+        fb.setupCharacterMap({65:"joined"})
+        fb.setupNameTable({"familyName":"Anchors","styleName":"Regular","psName":"Anchors"})
+        fb.setupOS2()
+        fb.setupPost()
+        fb.setupMaxp()
+        cmap=CmapSubtable.newSubtable(fmt)
+        cmap.platformID,cmap.platEncID,cmap.language=3,(1 if fmt==4 else 10),0
+        cmap.cmap={65:"joined"}
+        fb.font["cmap"].tables=[cmap]
+        fb.font["head"].created=fb.font["head"].modified=3500000000
+        output=io.BytesIO()
+        fb.save(output)
+        raw=output.getvalue()
+        single("truetype-"+name,"BT /F 32 Tf 8 16 Td (AAA) Tj ET",extra="/Resources << /Font << /F 5 0 R >> >>",
+               objects=["<< /Type /Font /Subtype /TrueType /BaseFont /Anchors /FirstChar 65 /LastChar 65 /Widths [625] /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+               "<< /Type /FontDescriptor /FontName /Anchors /Flags 32 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>",
+               stream(raw,f"/Length1 {len(raw)}")])
+
+def type3_fixtures():
+    font="<< /Type /Font /Subtype /Type3 /FontBBox [0 0 8 8] /FontMatrix [.125 0 0 .125 0 0] /FirstChar 65 /LastChar 66 /Widths [8 8] /Encoding << /Type /Encoding /Differences [65 /Shape /Second] >> /CharProcs << /Shape 6 0 R /Second 7 0 R >> /Resources << /XObject << /Cell 8 0 R >> >> >>"
+    for name,shape in [("inherited","8 0 0 0 8 8 d1 0 0 4 8 re f"),("colored","8 0 d0 0 0 1 rg 0 0 4 8 re f"),
+                       ("form","8 0 d0 /Cell Do")]:
+        single("type3-"+name,"0 1 0 rg BT /F 16 Tf 8 16 Td (ABA) Tj ET 1 0 0 rg 72 4 6 6 re f",
+               extra="/Resources << /Font << /F 5 0 R >> >>",objects=[font,stream(shape),stream("8 0 0 0 8 8 d1 0 4 8 4 re f"),
+               stream("1 0 1 rg 2 2 4 4 re f","/Type /XObject /Subtype /Form /BBox [0 0 8 8]")])
+
+def graphics_mask_fixtures():
+    resources="/Resources << /ExtGState << /Masked << /SMask 5 0 R >> /Clear << /SMask /None >> >> >>"
+    for name,kind,extra,space in [("alpha","Alpha","","DeviceRGB"),("luminosity","Luminosity","","DeviceRGB"),
+            ("backdrop","Luminosity","/BC [.5]","DeviceGray"),("transfer","Alpha","/TR 7 0 R","DeviceRGB")]:
+        mask=f"<< /S /{kind} /G 6 0 R {extra} >>"
+        form=stream("1 0 0 rg 8 8 32 32 re f /Half gs 0 1 0 rg 40 8 32 32 re f",
+                f"/Type /XObject /Subtype /Form /BBox [0 0 80 48] /Group << /S /Transparency /CS /{space} /I true >> /Resources << /ExtGState << /Half << /ca .5 >> >> >>")
+        single("blend-softmask-"+name,"q 1 0 0 1 4 2 cm /Masked gs 0 0 1 rg 0 0 88 56 re f q /Clear gs 1 0 0 rg 0 0 8 8 re f Q 0 1 0 rg 72 40 8 8 re f Q",
+            extra=resources,objects=[mask,form,"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"])
+    single("blend-gray-group","1 0 0 rg 0 0 96 64 re f /Form Do",extra="/Resources << /XObject << /Form 5 0 R >> >>",
+           objects=[stream("0 1 0 rg 8 8 40 32 re f","/Type /XObject /Subtype /Form /BBox [0 0 96 64] /Group << /S /Transparency /CS /DeviceGray /I true >>")])
+
 def isolated_group_fixture():
     single("blend-isolated-group",".2 .6 .8 rg 0 0 96 64 re f /Fade gs /Group Do",
            extra="/Resources << /XObject << /Group 5 0 R >> /ExtGState << /Fade << /ca .6 >> >> >>",
@@ -976,6 +1081,11 @@ def text_clip_fixtures():
             doc.save(ROOT/f"type1-textclip-{mode}.pdf",deterministic_id=True)
 
 def fixtures():
+    truetype_attachment_fixtures()
+    image_matte_fixtures()
+    jp2_color_fixtures()
+    type3_fixtures()
+    graphics_mask_fixtures()
     interpolated_images()
     layer_fixtures()
     symbol_fixtures()
@@ -1277,7 +1387,6 @@ def references(pattern="*.pdf"):
                 # PDF leaves the interpolation kernel to the renderer. Use the
                 # known four texels to independently integrate the bilinear color
                 # or stencil coverage at every device pixel center.
-                import gzip
                 for dpi in (72,144):
                     scale=dpi//72
                     n=40*scale
@@ -1296,6 +1405,27 @@ def references(pattern="*.pdf"):
                             data[pos:pos+3]=pixel
                     (ROOT/f"{pdf.stem}-{dpi}-1.ppm.gz").write_bytes(gzip.compress(f"P6\n{n} {n}\n255\n".encode()+data,mtime=0))
                 continue
+            if pdf.stem in ("jpx-colr-sycc","jpx-colr-icc"):
+                # Poppler ignores the JP2 colour box. Independently convert
+                # the input samples using Pillow / LittleCMS before placement.
+                from PIL import ImageCms
+                reference_pdf=Path(temporary)/pdf.name
+                with pikepdf.open(pdf) as doc:
+                    image=doc.pages[0].Resources.XObject.Im
+                    raw=image.read_raw_bytes()
+                    pos=raw.index(b"colr")
+                    sycc=pdf.stem.endswith("sycc")
+                    samples=Image.new("YCbCr" if sycc else "RGB",(8,8))
+                    samples.putdata([((x*17+y*7)%256,48+15*x,48+17*y) for y in range(8) for x in range(8)])
+                    if sycc: rgb=samples.convert("RGB")
+                    else:
+                        size=int.from_bytes(raw[pos-4:pos],"big")
+                        profile=ImageCms.ImageCmsProfile(io.BytesIO(raw[pos+7:pos-4+size]))
+                        rgb=ImageCms.profileToProfile(samples,profile,ImageCms.createProfile("sRGB"))
+                    image.write(rgb.tobytes())
+                    image.ColorSpace=pikepdf.Name.DeviceRGB
+                    image.BitsPerComponent=8
+                    doc.save(reference_pdf)
             if pdf.stem=="layer-usage":
                 # pdftoppm uses the base state without applying /AS View events.
                 # Make the independently known effective View state explicit.
@@ -1488,10 +1618,10 @@ def references(pattern="*.pdf"):
                 standard_font_reference(pdf,reference_pdf)
             for dpi in (72,144):
                 prefix = Path(temporary) / f"{pdf.stem}-{dpi}"
-                if pdf.stem.startswith("blend-knockout-"):
+                if pdf.stem.startswith("blend-knockout-") or pdf.stem in ("blend-softmask-transfer","blend-gray-group"):
                     import os
                     raster=prefix.with_suffix(".ppm")
-                    subprocess.run([os.environ.get("GHOSTSCRIPT","gs"),"-q","-dBATCH","-dNOPAUSE","-sDEVICE=ppmraw",f"-r{dpi}",f"-sOutputFile={raster}",str(pdf)],check=True)
+                    subprocess.run([os.environ.get("GHOSTSCRIPT","gs"),"-q","-dBATCH","-dNOPAUSE",*(["-dUseFastColor"] if pdf.stem=="blend-gray-group" else []),"-sDEVICE=ppmraw",f"-r{dpi}",f"-sOutputFile={raster}",str(pdf)],check=True)
                     with Image.open(io.BytesIO(raster.read_bytes())) as image:
                         if pdf.stem=="blend-knockout-nested":
                             # ISO 32000-1, intrinsic shape: group shape is the union of its

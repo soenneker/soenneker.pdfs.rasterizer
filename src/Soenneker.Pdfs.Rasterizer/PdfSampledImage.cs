@@ -21,10 +21,20 @@ internal sealed class PdfSampledImage
     internal bool HasShapeMask => Stencil || _keyMask!=null;
     private readonly bool _interpolate;
     private readonly byte[]? _opacity;
+    private double[]? _matte;
+    private PdfSampledImage? _matteMask;
+
+    internal void SetMatte(double[] matte,PdfSampledImage mask)
+    {
+        if (Width!=mask.Width || Height!=mask.Height || matte.Length!=Channels)
+            throw new InvalidDataException("Image and matte mask dimensions differ.");
+        _matte=matte;
+        _matteMask=mask;
+    }
 
     internal PdfSampledImage(PdfDocument doc, Dictionary<string, object> header, byte[] samples, Func<object, byte[]> readStream)
     {
-        PdfDocument.Reject(header, "/Alternates", "/Matte");
+        // Rasterization selects the base image for the screen appearance.
         _interpolate=header.TryGetValue("/Interpolate",out var interpolate) && Equals(doc.Resolve(interpolate),"true");
         _opacity=header.GetValueOrDefault("DecodedJpxOpacity") as byte[];
         Stencil = header.TryGetValue("/ImageMask", out var stencil) && Equals(doc.Resolve(stencil), "true");
@@ -39,6 +49,7 @@ internal sealed class PdfSampledImage
         {
             _profile = PdfRgbProfile.Load(doc, list[1], Channels, readStream);
         }
+        else _profile=header.GetValueOrDefault("DecodedJpxProfile") as PdfRgbProfile;
         Width = Integer(doc, header["/Width"]);
         Height = Integer(doc, header["/Height"]);
         _bits = header.TryGetValue("/BitsPerComponent", out var bpc) ? Integer(doc, bpc) : Stencil ? 1 : 0;
@@ -143,13 +154,14 @@ internal sealed class PdfSampledImage
 
     private int Texel(int x,int y,out bool transparent)
     {
-        if (_directRgb)
+        if (_directRgb && _matte==null)
         {
             int pos = y * _stride + x * 3;
             int rgb = _samples[pos] << 16 | _samples[pos+1] << 8 | _samples[pos+2];
             transparent = false;
             return _profile?.Convert(rgb) ?? rgb;
         }
+        double maskAlpha=_matteMask==null?1:(_matteMask.Texel(x,y,out _) & 255)/255d;
         int result = 0;
         transparent = _keyMask != null;
         for (int c = 0; c < Channels; c++)
@@ -164,6 +176,7 @@ internal sealed class PdfSampledImage
             };
             if (_keyMask != null) transparent &= raw >= _keyMask[c * 2] && raw <= _keyMask[c * 2 + 1];
             double normalized = (1 - raw / (double)_maximum) * _decode[2 * c] + raw / (double)_maximum * _decode[2 * c + 1];
+            if (_matte!=null && maskAlpha>0) normalized=_matte[c]+(normalized-_matte[c])/maskAlpha;
             if (_palette != null) return _palette[(int)Math.Clamp(Math.Floor(normalized + .5), 0, _palette.Length - 1)];
             int component = (int)Math.Floor(Math.Clamp(normalized, 0, 1) * 255 + .5);
             if (Stencil) transparent = component >= 128;

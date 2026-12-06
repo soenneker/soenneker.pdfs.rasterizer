@@ -52,7 +52,10 @@ internal sealed class TrueTypeFont
                     return;
             }
         }
-        throw new NotSupportedException("Unsupported embedded TrueType character map.");
+        var codes=new int[256];
+        for (int i=0;i<256;i++) codes[i]=i;
+        var mapped=MapUnicode(codes);
+        for (int i=0;i<256;i++) _glyphs[i]=checked((ushort)mapped[i]);
     }
 
     private ReadOnlySpan<byte> Table(string tag)
@@ -75,12 +78,54 @@ internal sealed class TrueTypeFont
     internal int[] MapUnicode(int[] codes)
     {
         var cmap = Table("cmap");
+        for (int pass=0;pass<2;pass++)
         for (int i = 0; i < U16(cmap, 2); i++)
         {
             int pos = 4 + i * 8, platform = U16(cmap, pos), encoding = U16(cmap, pos + 2);
             if (platform != 0 && !(platform == 3 && encoding is 1 or 10)) continue;
             var table = cmap[checked((int)U32(cmap, pos + 4))..];
-            if (U16(table, 0) != 4) continue;
+            int format=U16(table,0);
+            if (format is 12 or 13)
+            {
+                table=table[..checked((int)U32(table,4))];
+                int groups=checked((int)U32(table,12));
+                if (groups>(table.Length-16)/12) throw new InvalidDataException("Truncated TrueType character map.");
+                var mapped=new int[codes.Length];
+                for (int j=0;j<codes.Length;j++)
+                {
+                    if (codes[j]<=0) continue;
+                    uint code=(uint)codes[j];
+                    int lo=0,hi=groups-1;
+                    while (lo<=hi)
+                    {
+                        int mid=lo+(hi-lo)/2,off=16+12*mid;
+                        uint start=U32(table,off),end=U32(table,off+4);
+                        if (code<start) hi=mid-1;
+                        else if (code>end) lo=mid+1;
+                        else
+                        {
+                            mapped[j]=checked((ushort)(U32(table,off+8)+(format==12?code-start:0)));
+                            break;
+                        }
+                    }
+                }
+                return mapped;
+            }
+            if (pass==0) continue;
+            if (format is 0 or 6 or 10)
+            {
+                table=table[..(format==10?checked((int)U32(table,4)):U16(table,2))];
+                int first=format==0?0:format==6?U16(table,6):checked((int)U32(table,12));
+                int count=format==0?256:format==6?U16(table,8):checked((int)U32(table,16));
+                var mapped=new int[codes.Length];
+                for (int j=0;j<mapped.Length;j++)
+                {
+                    int n=codes[j]-first;
+                    if (codes[j]>0 && (uint)n<count) mapped[j]=format==0?table[6+n]:U16(table,(format==6?10:20)+2*n);
+                }
+                return mapped;
+            }
+            if (format != 4) continue;
             table = table[..U16(table, 2)];
             int segments = U16(table, 6) / 2;
             var result = new int[codes.Length];
@@ -102,7 +147,7 @@ internal sealed class TrueTypeFont
             }
             return result;
         }
-        throw new NotSupportedException("Expected a Unicode format 4 font character map.");
+        throw new NotSupportedException("Unsupported Unicode TrueType character map.");
     }
 
     private int Offset(int glyph) => I16(Table("head"), 50) switch
@@ -120,7 +165,7 @@ internal sealed class TrueTypeFont
         DrawOutline(glyph, Matrix3x2.Identity, 0, ref components, move, line, quadratic);
     }
 
-    private void DrawOutline(int glyph, Matrix3x2 transform, int depth, ref int components, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2> quadratic)
+    private void DrawOutline(int glyph, Matrix3x2 transform, int depth, ref int components, Action<Vector2> move, Action<Vector2> line, Action<Vector2, Vector2> quadratic, List<Vector2>? attachmentPoints=null, bool measure=false)
     {
         if (depth > 16 || --components < 0) throw new InvalidDataException("Composite glyph nesting limit exceeded.");
         int start = Offset(glyph), end = Offset(glyph + 1);
@@ -130,18 +175,30 @@ internal sealed class TrueTypeFont
         if (contours < 0)
         {
             int position = 10, componentFlags;
+            if (attachmentPoints==null)
+            {
+                // Allocate a point list only if a component uses point attachment.
+                for (int cursor=10;;)
+                {
+                    int component=U16(data,cursor);
+                    if ((component&2)==0) {attachmentPoints=[];break;}
+                    if ((component&32)==0) break;
+                    cursor+=4+((component&1)!=0?4:2)+((component&8)!=0?2:(component&64)!=0?4:(component&128)!=0?8:0);
+                }
+            }
+            int firstPoint=attachmentPoints?.Count??0;
             do
             {
                 componentFlags = U16(data, position);
                 int child = U16(data, position + 2);
                 position += 4;
-                if ((componentFlags & 2) == 0) throw new NotSupportedException("Point-matched composite glyphs are unsupported.");
+                bool offset=(componentFlags & 2)!=0;
                 int x, y;
                 if ((componentFlags & 1) != 0)
                 {
-                    x = I16(data, position); y = I16(data, position + 2); position += 4;
+                    x = offset?I16(data,position):U16(data,position); y = offset?I16(data,position+2):U16(data,position+2); position += 4;
                 }
-                else { x = (sbyte)data[position++]; y = (sbyte)data[position++]; }
+                else { x=offset?(sbyte)data[position]:data[position]; y=offset?(sbyte)data[position+1]:data[position+1]; position+=2; }
                 var matrix = Matrix3x2.Identity;
                 if ((componentFlags & 8) != 0)
                 {
@@ -162,8 +219,17 @@ internal sealed class TrueTypeFont
                     matrix.M22 = I16(data, position + 6) / 16384f;
                     position += 8;
                 }
-                matrix.Translation = (componentFlags & 2048) != 0 ? Vector2.TransformNormal(new(x, y), matrix) : new(x, y);
-                DrawOutline(child, matrix * transform, depth + 1, ref components, move, line, quadratic);
+                if (offset) matrix.Translation = (componentFlags & 2048) != 0 ? Vector2.TransformNormal(new(x, y), matrix) : new(x, y);
+                matrix *= transform;
+                if (!offset)
+                {
+                    var anchors=new List<Vector2>();
+                    DrawOutline(child,matrix,depth+1,ref components,move,line,quadratic,anchors,true);
+                    if (firstPoint+x>=attachmentPoints!.Count || y>=anchors.Count)
+                        throw new InvalidDataException("Invalid composite glyph attachment point.");
+                    matrix.Translation+=attachmentPoints[firstPoint+x]-anchors[y];
+                }
+                DrawOutline(child,matrix,depth+1,ref components,move,line,quadratic,attachmentPoints,measure);
             } while ((componentFlags & 32) != 0);
             return;
         }
@@ -192,6 +258,12 @@ internal sealed class TrueTypeFont
             }
         }
         for (int i = 0; i < points; i++) coords[i] = Vector2.Transform(coords[i], transform);
+        if (attachmentPoints!=null)
+        {
+            if (attachmentPoints.Count+points>65536) throw new InvalidDataException("Composite glyph point limit exceeded.");
+            foreach (var point in coords) attachmentPoints.Add(point);
+        }
+        if (measure) return;
         int first = 0;
         for (int c = 0; c < contours; c++)
         {

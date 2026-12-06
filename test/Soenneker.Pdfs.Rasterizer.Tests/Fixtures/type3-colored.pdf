@@ -1,0 +1,54 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 96 64]  >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 63  >>
+stream
+0 1 0 rg BT /F 16 Tf 8 16 Td (ABA) Tj ET 1 0 0 rg 72 4 6 6 re f
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type3 /FontBBox [0 0 8 8] /FontMatrix [.125 0 0 .125 0 0] /FirstChar 65 /LastChar 66 /Widths [8 8] /Encoding << /Type /Encoding /Differences [65 /Shape /Second] >> /CharProcs << /Shape 6 0 R /Second 7 0 R >> /Resources << /XObject << /Cell 8 0 R >> >> >>
+endobj
+6 0 obj
+<< /Length 28  >>
+stream
+8 0 d0 0 0 1 rg 0 0 4 8 re f
+endstream
+endobj
+7 0 obj
+<< /Length 27  >>
+stream
+8 0 0 0 8 8 d1 0 4 8 4 re f
+endstream
+endobj
+8 0 obj
+<< /Length 21 /Type /XObject /Subtype /Form /BBox [0 0 8 8] >>
+stream
+1 0 1 rg 2 2 4 4 re f
+endstream
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000144 00000 n 
+0000000245 00000 n 
+0000000359 00000 n 
+0000000654 00000 n 
+0000000733 00000 n 
+0000000811 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R  >>
+startxref
+928
+%%EOF

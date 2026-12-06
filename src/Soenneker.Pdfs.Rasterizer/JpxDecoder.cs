@@ -23,6 +23,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
     private static int U16(ReadOnlySpan<byte> data) => BinaryPrimitives.ReadUInt16BigEndian(data);
     private static int U32(ReadOnlySpan<byte> data) => checked((int)BinaryPrimitives.ReadUInt32BigEndian(data));
     internal byte[]? Opacity { get; private set; }
+    internal PdfRgbProfile? Profile { get; private set; }
     internal int Channels => _channels;
     internal int Precision { get; private set; }
     internal int SampleBits => Precision switch {1 or 2 or 4 => Precision, <=8 => 8, _ => 16};
@@ -30,7 +31,8 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
 
     internal byte[] Decode(ReadOnlyMemory<byte> source,int maskMode=0,int explicitChannels=0)
     {
-        int colorSpace = 0;
+        int colorSpace = 0, colorChannels = explicitChannels;
+        bool foundColor = false;
         JpxChannelMap? channelMap=null;
         if (!source.Span.StartsWith(new byte[] { 255, 79 }))
         {
@@ -43,11 +45,25 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                 for (int h = 0; h < box.Length;)
                 {
                     var entry = Box(box, ref h, out int kind);
-                    if (kind == 0x636f6c72)
+                    if (kind == 0x636f6c72 && !foundColor && explicitChannels==0)
                     {
-                        if (entry.Span[0] != 1) throw new NotSupportedException("Profiled JP2 color space.");
-                        colorSpace = U32(entry.Span[3..]);
-                        if (colorSpace is not (16 or 17)) throw new NotSupportedException("Unsupported JP2 color space.");
+                        foundColor=true;
+                        if (entry.Length<7) throw new InvalidDataException("Truncated JP2 color specification.");
+                        if (entry.Span[0]==1)
+                        {
+                            colorSpace=U32(entry.Span[3..]);
+                            colorChannels=colorSpace switch {16 or 18=>3,17=>1,_=>throw new NotSupportedException("Unsupported JP2 enumerated color space.")};
+                        }
+                        else if (entry.Span[0] is 2 or 3)
+                        {
+                            var icc=entry[3..];
+                            if (icc.Length<132 || icc.Length>budget) throw new InvalidDataException("Invalid JP2 color profile length.");
+                            var signature=icc.Span.Slice(16,4);
+                            colorChannels=signature.SequenceEqual("GRAY"u8)?1:signature.SequenceEqual("RGB "u8)?3:
+                                signature.SequenceEqual("CMYK"u8)?4:throw new NotSupportedException("Unsupported JP2 ICC space.");
+                            Profile=new PdfRgbProfile(icc.ToArray(),colorChannels);
+                        }
+                        else throw new NotSupportedException("Unsupported JP2 color specification method.");
                     }
                     if (kind is 0x70636c72 or 0x636d6170 or 0x63646566) (channelMap??=new()).Box(kind,entry);
                 }
@@ -58,10 +74,29 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         {
             if (channelMap!=null || maskMode!=0)
             {
-                int colors=explicitChannels!=0?explicitChannels:colorSpace==16?3:colorSpace==17?1:_channels-(maskMode!=0?1:0);
+                int colors=colorChannels!=0?colorChannels:_channels-(maskMode!=0?1:0);
                 pixels=(channelMap??new()).Apply(pixels,checked(width*height),_precision,SampleBits,colors,maskMode,budget,
                     out int precision,out bool mixed,out var opacity,cancellation);
                 Precision=precision;HasMixedPrecision=mixed;Opacity=opacity;_channels=colors;
+            }
+            if (colorSpace==18)
+            {
+                int step=SampleBytes, maximum=(1<<SampleBits)-1, center=1<<(SampleBits-1);
+                int Read(int offset) => step==1?pixels[offset]:U16(pixels.AsSpan(offset));
+                void Write(int offset,double value)
+                {
+                    int sample=(int)Math.Clamp(Math.Floor(value+.5),0,maximum);
+                    if (step==1) pixels[offset]=(byte)sample;
+                    else BinaryPrimitives.WriteUInt16BigEndian(pixels.AsSpan(offset),(ushort)sample);
+                }
+                for (int i=0;i<pixels.Length;i+=step*3)
+                {
+                    if ((i&4095)==0) cancellation.ThrowIfCancellationRequested();
+                    int y=Read(i),cb=Read(i+step)-center,cr=Read(i+2*step)-center;
+                    Write(i,y+1.402*cr);
+                    Write(i+step,y-.344136*cb-.714136*cr);
+                    Write(i+2*step,y+1.772*cb);
+                }
             }
             return PackSamples(pixels);
         }
@@ -120,7 +155,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
             {
                 if(!siz || !cod || !qcd || current==null || tileEnd<pos || tileEnd>data.Length-2)
                     throw new InvalidDataException("Invalid JPEG 2000 tile bounds.");
-                if(channelMap==null && maskMode==0 && colorSpace!=0 && _channels!=(colorSpace==16?3:1)) throw new InvalidDataException("JP2 channel count mismatch.");
+                if(channelMap==null && maskMode==0 && colorChannels!=0 && _channels!=colorChannels) throw new InvalidDataException("JP2 channel count mismatch.");
                 current.Packets.Add(source.Slice(pos,tileEnd-pos));
                 pos=tileEnd;current=null;continue;
             }

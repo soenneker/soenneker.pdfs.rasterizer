@@ -12,7 +12,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 {
     private byte[]? _groupOpacity;
     private byte[]? _groupContribution, _groupShape;
-    private bool _knockout;
+    private bool _knockout, _grayBlend;
     private RasterImage? _initialBackdrop;
     private byte[]? _initialOpacity;
     private int _initialAlpha = 255;
@@ -27,13 +27,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private Matrix3x2 _textMatrix, _lineMatrix;
     private bool _inText;
     private readonly Dictionary<object, PdfFont> _fonts = new();
-    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
+    private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, byte[]? Clip, byte[]? Mask, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
     private int _pathPoints;
     private readonly List<List<Vector2>> _paths = new();
     private readonly Stack<List<Vector2>> _glyphContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
     private Dictionary<string, object> _resources = new();
-    private byte[]? _clip, _textClip;
+    private byte[]? _clip, _textClip, _softMask;
     private bool _visible=true;
     private bool LayerVisible(object layer) => document.Layers?.Visible(document,layer) ??
         throw new InvalidDataException("Missing optional-content configuration.");
@@ -52,8 +52,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             var settings = document.Dictionary(group);
             _knockout = GroupFlag(settings, "/K");
+            _grayBlend = Equals(settings.GetValueOrDefault("/CS"), "/DeviceGray");
             if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
-                settings.TryGetValue("/CS", out var space) && document.Resolve(space) is not "/DeviceRGB")
+                settings.TryGetValue("/CS", out var space) && document.Resolve(space) is not ("/DeviceRGB" or "/DeviceGray"))
                 throw new NotSupportedException("Unsupported page group blending space.");
         }
         var media = Box(page["/MediaBox"]);
@@ -229,8 +230,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                         BeginMarked(op=="BDC" && args[0]=="/OC"?document.Dictionary(_resources["/Properties"])[args[1]]:null);
                     break;
                 case "EMC": Count(0); if (!marked.TryPop(out _visible)) throw new InvalidDataException("Unbalanced marked content."); break;
-                case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _alpha, _components, _flatnessSquared)); break;
-                case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _alpha, _components, _flatnessSquared) = state; break;
+                case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _softMask, _alpha, _components, _flatnessSquared)); break;
+                case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _softMask, _alpha, _components, _flatnessSquared) = state; break;
                 case "cm": Count(6); _transform = new Matrix3x2(N(0), N(1), N(2), N(3), N(4), N(5)) * _transform; break;
                 case "cs":
                 case "CS":
@@ -445,7 +446,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     Spend(stop - start);
                     if (_clip == null && coverage != null)
                         coverage.AsSpan(row * _image.Width + start, stop - start).Fill(1);
-                    else if (_clip == null && coverage == null && _alpha is (255, _, "/Normal"))
+                    else if (_clip == null && coverage == null && _softMask == null && !_grayBlend && _alpha is (255, _, "/Normal"))
                     {
                         int offset = row * _image.Width + start;
                         FillRgb(_image.Buffer.AsSpan(offset * 3, (stop - start) * 3), _color);
@@ -564,7 +565,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "/LC": _stroke = _stroke with { Cap = checked((int)document.Number(value)) }; break;
                 case "/LJ": _stroke = _stroke with { Join = checked((int)document.Number(value)) }; break;
                 case "/BM": _alpha.Blend = PdfBlendMode.Select(document, value); break;
-                case "/SMask" when Equals(document.Resolve(value), "/None"): break;
+                case "/SMask":
+                    _softMask = Equals(document.Resolve(value), "/None") ? null : RenderSoftMask(document.Dictionary(value));
+                    break;
                 case "/AIS" when Equals(document.Resolve(value), "false"): break;
                 case "/TK" when Equals(document.Resolve(value), "true"): break;
                 default: throw new NotSupportedException($"Unsupported graphics state parameter {key}.");
@@ -572,11 +575,77 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
     }
 
+    private byte[] RenderSoftMask(Dictionary<string, object> mask)
+    {
+        bool luminosity = mask.GetValueOrDefault("/S") switch
+        {
+            "/Alpha" => false, "/Luminosity" => true,
+            _ => throw new InvalidDataException("Invalid soft-mask subtype.")
+        };
+        var (header, contents) = ReadStream(mask["/G"]);
+        if (!Equals(header.GetValueOrDefault("/Subtype"), "/Form") || !header.TryGetValue("/Group", out var group))
+            throw new InvalidDataException("Expected a transparency group for a soft mask.");
+        var settings = document.Dictionary(group);
+        var space = settings.TryGetValue("/CS", out var cs) ? ResolveColorSpace(cs) : "/DeviceRGB";
+        bool gray = Equals(space, "/DeviceGray");
+        if (!gray && !Equals(space, "/DeviceRGB")) throw new NotSupportedException("Unsupported soft-mask blending space.");
+        int pixels = checked(_image.Width * _image.Height);
+        long bytes = 4L * pixels;
+        if (bytes > _streamBudget) throw new InvalidDataException("Soft mask exceeds render budget.");
+        Spend(pixels);
+        var child = new PageRenderer(document, cancellation)
+        {
+            _image = new RasterImage(_image.Width, _image.Height), _transform = _transform, _resources = _resources,
+            _formDepth = _formDepth, _budget = _budget, _streamBudget = _streamBudget - bytes,
+            _groupOpacity = luminosity ? null : new byte[pixels]
+        };
+        if (luminosity)
+        {
+            int backdrop = 0;
+            if (mask.TryGetValue("/BC", out var bc))
+            {
+                var components = PdfShadingFunction.Numbers(document, bc, gray ? 1 : 3);
+                foreach (double component in components)
+                    backdrop = backdrop * 256 + (int)Math.Round(255 * Math.Clamp(component, 0, 1));
+                if (gray) backdrop *= 0x010101;
+            }
+            FillRgb(child._image.Buffer, backdrop);
+        }
+        child.DrawForm(header, contents);
+        _budget = child._budget;
+        _streamBudget = child._streamBudget + 3L * pixels;
+        var coverage = child._groupOpacity ?? new byte[pixels];
+        var rgb = child._image.Buffer;
+        Span<byte> transfer = stackalloc byte[256];
+        bool mapped = mask.TryGetValue("/TR", out var tr) && !Equals(document.Resolve(tr), "/Identity");
+        if (mapped)
+        {
+            var function = new PdfShadingFunction(v => ReadStream(v).Bytes).Parse(document, tr!, 1);
+            Span<double> output = stackalloc double[1];
+            for (int i = 0; i < 256; i++)
+            {
+                function(i / 255d, output);
+                transfer[i] = (byte)Math.Round(255 * Math.Clamp(output[0], 0, 1));
+            }
+        }
+        for (int i = 0; i < coverage.Length; i++)
+        {
+            if ((i & 4095) == 0) cancellation.ThrowIfCancellationRequested();
+            int v = luminosity ? (30 * rgb[3*i] + 59 * rgb[3*i+1] + 11 * rgb[3*i+2] + 50) / 100 : coverage[i];
+            coverage[i] = mapped ? transfer[v] : (byte)v;
+        }
+        return coverage;
+    }
+
+    private static int Luma(int r,int g,int b) => (30*r+59*g+11*b+50)/100;
+
     private void Pixel(int x, int y, int color, int maskAlpha = 255)
     {
         int i = (y * _image.Width + x) * 3;
         int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
+        if (_grayBlend) color=Luma((color>>16)&255,(color>>8)&255,color&255)*0x010101;
         int pixel = i / 3;
+        if (_softMask != null) alpha = (alpha * _softMask[pixel] + 127) / 255;
         if (_groupShape != null) _groupShape[pixel] = 1;
         if (_knockout)
         {
@@ -585,6 +654,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (_groupContribution != null) _groupContribution[pixel] = 0;
             if (_groupOpacity != null) _groupOpacity[pixel] = (byte)(_initialOpacity?[pixel] ?? _initialAlpha);
             if (_initialBackdrop == null) _image.Buffer.AsSpan(i, 3).Fill(255);
+            else if (_grayBlend)
+            {
+                var rgb = _initialBackdrop.Buffer;
+                _image.Buffer.AsSpan(i,3).Fill((byte)Luma(rgb[i],rgb[i+1],rgb[i+2]));
+            }
             else _initialBackdrop.Buffer.AsSpan(i, 3).CopyTo(_image.Buffer.AsSpan(i, 3));
         }
         if (alpha == 0) return;
@@ -796,6 +870,23 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             Spend(50);
             int start = i;
             int code = font.ReadCode(text, ref i);
+            if (font.Type3 is {} type3)
+            {
+                if (_style.Mode!=3 && _visible && type3.Procedure(code) is {} program)
+                {
+                    var saved=(_transform,_textMatrix,_lineMatrix,_textClip);
+                    _transform=type3.Matrix * Matrix3x2.CreateScale(_style.Size*_style.HorizontalScale,_style.Size) *
+                        Matrix3x2.CreateTranslation(0,_style.Rise) * _textMatrix * _transform;
+                    _inText=false;
+                    _textClip=null;
+                    DrawForm(type3.Form,program,true);
+                    (_transform,_textMatrix,_lineMatrix,_textClip)=saved;
+                    _inText=true;
+                }
+                float step=font.Width(code)*_style.Size/1000+_style.CharacterSpacing+(code==32?_style.WordSpacing:0);
+                _textMatrix=Matrix3x2.CreateTranslation(step*_style.HorizontalScale,0)*_textMatrix;
+                continue;
+            }
             float scale = _style.Size / font.UnitsPerEm;
             var vertical = font.Vertical ? font.VerticalMetrics(code) : default;
             var origin = new Vector2(-vertical.X * _style.Size * _style.HorizontalScale / 1000, _style.Rise - vertical.Y * _style.Size / 1000);
@@ -903,6 +994,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         ClearPath();
         _clip = null;
         _color = 0;
+        _softMask = null;
         _alpha = (255, 255, "/Normal");
         _components = (new(1), new(1));
         _style = new(null, 0, 0, 0, 0, 1, 0);
@@ -968,6 +1060,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         ClearPath();
         _transform = pageTransform;
         _clip = null;
+        _softMask = null;
         _alpha = (255, 255, "/Normal");
         _components = (new(1), new(1));
         void Rect(Vector2 min, Vector2 max) =>
@@ -1224,6 +1317,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         ClearPath();
         _transform = pageTransform;
         _clip = null;
+        _softMask = null;
         _alpha = (255, 255, "/Normal");
         if (annotation.TryGetValue("/CA", out var opacity))
             _alpha.Fill = _alpha.Stroke = (int)MathF.Round(255 * Math.Clamp(document.Number(opacity), 0, 1));
@@ -1383,49 +1477,68 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             "true" => true, "false" => false, _ => throw new InvalidDataException("Invalid transparency group flag.")
         };
 
-    private void DrawForm(Dictionary<string, object> header, byte[] contents)
+    private void DrawForm(Dictionary<string, object> header, byte[] contents, bool glyph = false)
     {
         if (header.TryGetValue("/OC",out var layer) && !LayerVisible(layer)) return;
         PdfDocument.Reject(header, "/Ref");
-        bool isolated = false, knockout = false;
+        bool isolated = false, knockout = false, gray = _grayBlend;
         if (header.TryGetValue("/Group", out var group))
         {
             var settings = document.Dictionary(group);
             isolated = GroupFlag(settings, "/I");
             knockout = GroupFlag(settings, "/K");
             if (!Equals(settings.GetValueOrDefault("/S"), "/Transparency") ||
-                settings.TryGetValue("/CS", out var space) && !Equals(document.Resolve(space), "/DeviceRGB"))
+                settings.TryGetValue("/CS", out var space) && ResolveColorSpace(space) is not ("/DeviceRGB" or "/DeviceGray"))
                 throw new NotSupportedException("Unsupported transparency group blending space.");
+            if (settings.TryGetValue("/CS", out var groupSpace)) gray = Equals(ResolveColorSpace(groupSpace), "/DeviceGray");
         }
         if (++_formDepth > 32) throw new InvalidDataException("Form nesting limit exceeded.");
         if (_inText || _paths.Count > 0 || _clipRule != null) throw new NotSupportedException("Form inside an unfinished drawing operation.");
-        var saved = (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components, _flatnessSquared);
+        var saved = (_transform, _color, _stroke, _style, _resources, _clip, _softMask, _stateFloor, _alpha, _components, _flatnessSquared);
         _stateFloor = _states.Count;
         if (header.TryGetValue("/Resources", out var resources)) _resources = document.Dictionary(resources);
         if (_resources.TryGetValue("/ColorSpace", out var spaces))
             PdfDocument.Reject(document.Dictionary(spaces), "/DefaultGray", "/DefaultRGB", "/DefaultCMYK");
         var defaultMatrix = _defaultMatrix;
         _defaultMatrix = _transform = FormMatrix(header) * _transform;
-        var (min, max) = Box(header["/BBox"]);
-        AddSubpath([Point(min.X, min.Y), Point(max.X, min.Y), Point(max.X, max.Y), Point(min.X, max.Y)]);
-        _clipRule = false;
-        _clip = MakePendingClip();
-        ClearPath();
-        if (group != null) DrawTransparencyGroup(contents, isolated, knockout);
-        else Execute(new PdfReader(contents, document.Budget));
+        if (!glyph)
+        {
+            var (min, max) = Box(header["/BBox"]);
+            AddSubpath([Point(min.X, min.Y), Point(max.X, min.Y), Point(max.X, max.Y), Point(min.X, max.Y)]);
+            _clipRule = false;
+            _clip = MakePendingClip();
+            ClearPath();
+        }
+        if (group != null) DrawTransparencyGroup(contents, isolated, knockout, gray);
+        else
+        {
+            var reader=new PdfReader(contents,document.Budget);
+            if (glyph)
+            {
+                // A Type 3 CharProc begins with its width and optional glyph bounds.
+                int count=0;
+                for (string token=reader.Token();;token=reader.Token())
+                {
+                    if (token=="d0" && count==2 || token=="d1" && count==6) break;
+                    if (++count>6) throw new InvalidDataException("Invalid Type 3 glyph metrics.");
+                    PdfDocument.ParseNumber(token);
+                }
+            }
+            Execute(reader);
+        }
         if (_inText || _states.Count != _stateFloor || _clipRule != null) throw new InvalidDataException("Unbalanced form graphics state.");
         ClearPath();
-        (_transform, _color, _stroke, _style, _resources, _clip, _stateFloor, _alpha, _components, _flatnessSquared) = saved;
+        (_transform, _color, _stroke, _style, _resources, _clip, _softMask, _stateFloor, _alpha, _components, _flatnessSquared) = saved;
         _defaultMatrix = defaultMatrix;
         _formDepth--;
     }
 
-    private void DrawTransparencyGroup(byte[] contents, bool isolated, bool knockout)
+    private void DrawTransparencyGroup(byte[] contents, bool isolated, bool knockout, bool gray)
     {
         var backdrop = _image;
         var backdropOpacity = _groupOpacity;
         var parentContribution = _groupContribution;
-        var groupState = _alpha;
+        var groupState = (_alpha, _softMask, _grayBlend);
         var parentShape = _groupShape;
         var parentState = (_knockout, _initialBackdrop, _initialOpacity, _initialAlpha);
         var baseImage = isolated ? null : _knockout ? _initialBackdrop : backdrop;
@@ -1456,14 +1569,19 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             _groupOpacity = baseOpacity != null ? (byte[])baseOpacity.Clone() : independentAlpha ? new byte[pixels] : null;
             _groupContribution = opacity;
         }
+        _softMask = null;
         _alpha = (255, 255, "/Normal");
+        _grayBlend = gray;
+        if (gray && !isolated)
+            for (int i=0;i<surface.Buffer.Length;i+=3)
+                surface.Buffer[i]=surface.Buffer[i+1]=surface.Buffer[i+2]=(byte)Luma(surface.Buffer[i],surface.Buffer[i+1],surface.Buffer[i+2]);
         Execute(new PdfReader(contents, document.Budget));
         _groupShape = parentShape;
         (_knockout, _initialBackdrop, _initialOpacity, _initialAlpha) = parentState;
         _image = backdrop;
         _groupOpacity = backdropOpacity;
         _groupContribution = parentContribution;
-        _alpha = groupState;
+        (_alpha, _softMask, _grayBlend) = groupState;
         for (int y = 0; y < surface.Height; y++)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -1487,7 +1605,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     for (int channel = 0; channel < 3; channel++)
                     {
                         int composite = surface.Buffer[i + channel];
-                        int numerator = composite * divisor + (composite - (baseImage?.Buffer[i + channel] ?? 255)) * weight;
+                        int background = baseImage == null ? 255 : gray
+                            ? Luma(baseImage.Buffer[i],baseImage.Buffer[i+1],baseImage.Buffer[i+2]) : baseImage.Buffer[i+channel];
+                        int numerator = composite * divisor + (composite - background) * weight;
                         color = (color << 8) | Math.Clamp((numerator + divisor / 2) / divisor, 0, 255);
                     }
                 }
@@ -1519,11 +1639,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var transform = _transform;
         if (document.Number(header["/PatternType"]) == 2)
         {
-            var patternState = (_alpha, _stroke, _flatnessSquared);
+            var patternState = (_softMask, _alpha, _stroke, _flatnessSquared);
             _transform = matrix;
             if (header.TryGetValue("/ExtGState", out var state)) SetGraphicsState(document.Dictionary(state));
             ShadeObject(header["/Shading"]);
-            (_alpha, _stroke, _flatnessSquared) = patternState;
+            (_softMask, _alpha, _stroke, _flatnessSquared) = patternState;
             _transform = transform;
             return;
         }
@@ -1693,6 +1813,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             mask = new PdfSampledImage(document, maskHeader, maskBytes, v => ReadStream(v).Bytes);
             if (!Equals(maskHeader["/Subtype"], "/Image") || mask.Channels != 1 || mask.Stencil == soft)
                 throw new InvalidDataException("Invalid PDF image mask.");
+            if (soft && maskHeader.TryGetValue("/Matte",out var matte))
+                image.SetMatte(PdfShadingFunction.Numbers(document,matte,image.Channels),mask);
         }
         if (!Matrix3x2.Invert(_transform, out var inverse)) return;
         Vector2[] corners = [Point(0, 0), Point(1, 0), Point(0, 1), Point(1, 1)];
