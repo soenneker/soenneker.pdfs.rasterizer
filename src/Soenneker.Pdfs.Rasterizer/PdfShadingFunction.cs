@@ -110,6 +110,10 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                     functions[index](encode[2 * index] * (1 - u) + encode[2 * index + 1] * u, result);
                 };
                 break;
+            case 4:
+                if (range == null) throw new InvalidDataException("Missing calculator function range.");
+                evaluate = new PdfCalculator(readStream(reference), doc.Budget).Evaluate;
+                break;
             default: throw new NotSupportedException("Unsupported PDF shading function.");
         }
         return (x, result) =>

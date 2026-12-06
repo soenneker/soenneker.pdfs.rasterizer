@@ -416,6 +416,17 @@ def type1_fixtures():
             "<< /Type /FontDescriptor /FontName /Fixture /Flags 32 /FontBBox [0 0 700 800] /ItalicAngle 0 /Ascent 800 /Descent 0 /CapHeight 700 /StemV 80 /FontFile 7 0 R >>",
             stream(header+encrypted+trailer,f"/Length1 {len(header)} /Length2 {len(encrypted)} /Length3 {len(trailer)}")])
 
+def calculator_fixtures():
+    functions={
+        "branch": b"{ % two bands with nested conditions\n .5 lt { 1 0 0 } { true { 0 1 0 } if } ifelse }",
+        "stack": b"{ pop 0 1 0 3 1 roll 1 index exch pop 1 copy add 2 div }",
+        "arithmetic": b"{ pop -5 abs 2 idiv 1 sub 1 0 atan 90 div 1 4 bitshift 17 xor cvr }",
+        "boolean": b"{ pop false not 1 2 lt and true eq { 0 1 0 } { 1 0 1 } ifelse }",
+    }
+    for name,program in functions.items():
+        single("gradient-calculator-"+name,"/S sh",extra="/Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 96 0] /Function 5 0 R >> >> >>",
+            objects=[stream(program,"/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]")])
+
 def simple_cff_fixtures():
     import struct
     def index(parts):
@@ -648,6 +659,7 @@ def fixtures():
     symbol_fixtures()
     print_state_fixture()
     type1_fixtures()
+    calculator_fixtures()
     simple_cff_fixtures()
     cid_cff_fixture()
     jpeg2000_fixtures()
