@@ -42,7 +42,7 @@ For customer previews, call `RenderPagePreview(pageIndex, dpi, cancellationToken
 
 ## Resource limits
 
-The input and individual decoded streams are each limited to 64 MiB. A single render allows up to 16,777,216 output pixels, 128 MiB of decoded stream work, and a bounded drawing workload. Page trees, form recursion, and graphics state nesting have separate limits. Use `PdfRasterizerLimits` to lower the input, page count, pixel, decoded byte, or parsed value ceiling. For uploads, `await PdfRasterizer.OpenAsync(input, limits, cancellationToken)` honors cancellation while reading and parsing. Pass a cancellation token separately for each render. Concurrent requests have independent budgets, so upload services should also bound worker concurrency and memory.
+The input and individual decoded streams are each limited to 64 MiB. A single render allows up to 16,777,216 output pixels, 128 MiB of decoded stream work, and a bounded drawing workload. Page trees, form recursion, and graphics state nesting have separate limits. Use `PdfRasterizerLimits` to lower the input, page count, pixel, decoded byte, parsed value, or drawing work ceiling. For uploads, `await PdfRasterizer.OpenAsync(input, limits, cancellationToken)` honors cancellation while reading and parsing. Pass a cancellation token separately for each render. Concurrent requests have independent budgets, so upload services should also bound worker concurrency and memory.
 
 ## Verification
 

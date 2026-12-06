@@ -16,8 +16,12 @@ public sealed record PdfRasterizerLimits
     /// <summary>Maximum number of parsed values during opening or during a single page render, including repeated references.</summary>
     public int MaxParsedValues { get; init; } = 2_000_000;
 
+    /// <summary>Maximum drawing work per page. The renderer charges for operations, path complexity and affected pixels.</summary>
+    public int MaxDrawingWork { get; init; } = 100_000_000;
+
     internal void Validate()
     {
+        Check(MaxDrawingWork, 100_000_000, nameof(MaxDrawingWork));
         Check(MaxInputBytes, 64 * 1024 * 1024, nameof(MaxInputBytes));
         Check(MaxPages, 25_000, nameof(MaxPages));
         Check(MaxPixels, 16_777_216, nameof(MaxPixels));

@@ -43,7 +43,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private PdfStrokeStyle _stroke = new(0, 1, 0, 0, 10);
     private long _streamBudget = document.Limits.MaxDecodedBytes;
     private (Dictionary<string, object> Header, byte[] Bytes) ReadStream(object value) => document.ReadStream(value, cancellation, ref _streamBudget, ResolveColorSpace);
-    private long _budget = 100_000_000;
+    private long _budget = document.Limits.MaxDrawingWork;
 
     internal RasterImage Render(int index, int dpi)
     {

@@ -91,6 +91,34 @@ public sealed class UploadTests
         }
     }
 
+    [Test]
+    public void PreviewHonorsCallerDrawingLimit()
+    {
+        using var input = new MemoryStream(Sample("color-overlap"));
+        var pdf = new PdfRasterizer(input, new PdfRasterizerLimits { MaxDrawingWork = 1 });
+        var result = pdf.RenderPagePreview();
+        if (result.Image != null || result.Failure?.Contains("complexity limit", StringComparison.Ordinal) != true)
+            throw new Exception("Expected the caller's drawing budget to stop the preview.");
+        RequireInvalid(() => pdf.RenderPage());
+    }
+
+    [Test]
+    public void ConcurrentPagePreviewsHaveIndependentDiagnostics()
+    {
+        using var input = new MemoryStream(Sample("preview-substitute-serif"));
+        var pdf = new PdfRasterizer(input);
+        var first = pdf.RenderPagePreview();
+        var expected = first.Image ?? throw new Exception(first.Failure);
+        Parallel.For(0, 16, _ =>
+        {
+            var result = pdf.RenderPagePreview();
+            if (result.Image == null || !result.Image.Pixels.Span.SequenceEqual(expected.Pixels.Span) ||
+                ReferenceEquals(result.FontSubstitutions, first.FontSubstitutions) ||
+                result.FontSubstitutions["/AbsentFace"] != "/Times-Italic")
+                throw new Exception("Concurrent preview results differ.");
+        });
+    }
+
     private static void RequireInvalid(Action action)
     {
         try { action(); }
