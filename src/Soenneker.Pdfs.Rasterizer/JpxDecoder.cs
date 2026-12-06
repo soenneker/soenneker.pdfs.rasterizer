@@ -105,7 +105,6 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         if (U16(data) != 0xff4f) throw new InvalidDataException("Missing JPEG 2000 codestream.");
         int tileEnd=0,tile=-1,tw=0,th=0,gridX=0,gridY=0,imageX=0,imageY=0,columns=0,totalParts=0;
         JpxTileParts?[] tiles = [];
-        byte[]? result=null;
         JpxTileParts? current=null;
         bool siz = false, cod = false, qcd = false;
         for (int pos = 2; pos < data.Length;)
@@ -113,8 +112,9 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
             int marker = U16(data[pos..]); pos += 2;
             if(marker==0xffd9)
             {
-                if(pos!=data.Length || current!=null || result==null)
+                if(pos!=data.Length || current!=null || !siz)
                     throw new InvalidDataException("Incomplete JPEG 2000 tile grid.");
+                var result = new byte[checked(width * height * _channels * SampleBytes)];
                 double[][]? assembled = null;
                 if (_subsampled && tiles.Length > 1)
                 {
@@ -122,6 +122,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     for (int c = 0; c < _channels; c++)
                         assembled[c] = new double[checked((Ceil(imageX+width,_dx[c])-Ceil(imageX,_dx[c])) * (Ceil(imageY+height,_dy[c])-Ceil(imageY,_dy[c])))];
                 }
+                var blockDecoder = new JpxCodeBlock(cancellation);
                 for (tile = 0; tile < tiles.Length; tile++)
                 {
                     var parts = tiles[tile];
@@ -130,7 +131,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     int tx=checked(gridX+tile%columns*tw),ty=checked(gridY+tile/columns*th);
                     int ex=(int)Math.Min((long)imageX+width,(long)tx+tw),ey=(int)Math.Min((long)imageY+height,(long)ty+th);
                     tx=Math.Max(tx,imageX);ty=Math.Max(ty,imageY);
-                    var planes=parts.Decoder.DecodeTile(parts.Packets,tx,ty,ex,ey);
+                    var planes=parts.Decoder.DecodeTile(parts.Packets,tx,ty,ex,ey,blockDecoder);
                     if (assembled != null)
                     {
                         for (int c = 0; c < _channels; c++)
@@ -144,13 +145,11 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         }
                         continue;
                     }
-                    var pixels=parts.Decoder.ColorPixels(planes,tx,ty,ex,ey);
-                    if (tiles.Length == 1) return Finish(pixels);
-                    int rowBytes=checked((ex-tx)*_channels*SampleBytes);
-                    for(int y=ty;y<ey;y++)
-                        pixels.AsSpan((y-ty)*rowBytes,rowBytes).CopyTo(result.AsSpan(((y-imageY)*width+tx-imageX)*_channels*SampleBytes,rowBytes));
+                    parts.Decoder.ColorPixels(planes, tx, ty, ex, ey, result, (ty - imageY) * width + tx - imageX, width);
                 }
-                return Finish(assembled == null ? result : ColorPixels(assembled,imageX,imageY,imageX+width,imageY+height));
+                if (assembled != null)
+                    ColorPixels(assembled, imageX, imageY, imageX + width, imageY + height, result, 0, width);
+                return Finish(result);
             }
             if(marker==0xff93)
             {
@@ -194,7 +193,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                         if (_dx[i]==0 || _dy[i]==0) throw new InvalidDataException("Invalid JPEG 2000 sampling interval.");
                         _subsampled |= _dx[i]!=1 || _dy[i]!=1;
                     }
-                    result=count == 1 || _subsampled ? [] : new byte[checked(width*height*_channels*SampleBytes)];siz = true; break;
+                    siz = true; break;
                 case 0xff52:
                     if (current?.Packets.Count > 0) throw new InvalidDataException("Late JPEG 2000 coding style.");
                     (current?.Decoder ?? this).Coding(body);
@@ -293,7 +292,7 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
 
     private static int Ceil(int value,int divisor) => (int)(((long)value+divisor-1)/divisor);
 
-    private double[][] DecodeTile(List<ReadOnlyMemory<byte>> parts,int tx,int ty,int ex,int ey)
+    private double[][] DecodeTile(List<ReadOnlyMemory<byte>> parts,int tx,int ty,int ex,int ey,JpxCodeBlock blockDecoder)
     {
         if (_transform != 0 && _channels != 3) throw new InvalidDataException("Invalid JPEG 2000 component metadata.");
         var coding = new JpxDecoder[_channels];
@@ -414,9 +413,11 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
                     int bandIndex = r == 0 ? 0 : 3 * (r - 1) + b.Band;
                     int gain = b.Band == 0 ? 0 : b.Band == 3 ? 2 : 1;
                     double step = style._reversible ? 1 : Math.ScaleB(1 + quant[c].Mantissa(bandIndex) / 2048d, _precision[c] + gain - quant[c].Exponent(bandIndex));
-                    var decoded = new JpxCodeBlock(b.W, b.H, b.Band, style._blockStyle, cancellation).Decode(b, b.Plane, b.Passes, step, style._reversible, _roiShifts[c]);
-                    if (r == 0) { for (int y = 0; y < b.H; y++) Array.Copy(decoded, y * b.W, samples, (y + b.Y) * w + b.X, b.W); continue; }
-                    for (int y = 0; y < b.H; y++) for (int x = 0; x < b.W; x++) samples[(2 * (y + b.Y) + ((b.Band >> 1)^py)) * w + 2 * (x + b.X) + ((b.Band & 1)^px)] = decoded[y * b.W + x];
+                    int spacing = r == 0 ? 1 : 2;
+                    int xOffset = r == 0 ? b.X : 2 * b.X + ((b.Band & 1) ^ px);
+                    int yOffset = r == 0 ? b.Y : 2 * b.Y + ((b.Band >> 1) ^ py);
+                    blockDecoder.Decode(b, style._blockStyle, step, style._reversible, _roiShifts[c],
+                        samples, yOffset * w + xOffset, spacing * w, spacing);
                 }
                 if (r > 0 && w != 0 && h != 0)
                 {
@@ -431,10 +432,9 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
         return planes;
     }
 
-    private byte[] ColorPixels(double[][] planes,int tx,int ty,int ex,int ey)
+    private void ColorPixels(double[][] planes, int tx, int ty, int ex, int ey, byte[] output, int firstPixel, int stridePixels)
     {
         int w=ex-tx,h=ey-ty;
-        var output = new byte[checked(w * h * _channels * SampleBytes)];
         int outMax = (1 << SampleBits) - 1;
         void Store(int index, int channel, double sample)
         {
@@ -444,33 +444,35 @@ internal sealed class JpxDecoder(int width, int height, long budget, Cancellatio
             if (Precision <= 8) output[index] = (byte)level;
             else BinaryPrimitives.WriteUInt16BigEndian(output.AsSpan(index*2), (ushort)level);
         }
-        for (int i = 0; i < w * h; i++)
+        for (int row = 0; row < h; row++)
+        for (int col = 0; col < w; col++)
         {
+            int i = row * w + col;
+            int dest = (firstPixel + row * stridePixels + col) * _channels;
             if ((i & 4095) == 0) cancellation.ThrowIfCancellationRequested();
             if (_subsampled)
             {
-                int x=tx+i%w,y=ty+i/w;
+                int x=tx+col,y=ty+row;
                 for (int c=0;c<_channels;c++)
                 {
                     int left=Ceil(tx,_dx[c]),top=Ceil(ty,_dy[c]),stride=Ceil(ex,_dx[c])-left;
                     int offset=Math.Max(0,y/_dy[c]-top)*stride+Math.Max(0,x/_dx[c]-left);
                     if ((uint)offset >= planes[c].Length) throw new InvalidDataException("Empty JPEG 2000 component.");
-                    Store(i*_channels+c,c,planes[c][offset]);
+                    Store(dest+c,c,planes[c][offset]);
                 }
             }
             else if (_transform != 0 && !(_componentCoding[0] ?? this)._reversible)
             {
                 double l = planes[0][i], cb = planes[1][i], cr = planes[2][i];
-                Store(3 * i, 0, l + 1.402 * cr); Store(3 * i + 1, 1, l - .344136 * cb - .714136 * cr); Store(3 * i + 2, 2, l + 1.772 * cb);
+                Store(dest, 0, l + 1.402 * cr); Store(dest + 1, 1, l - .344136 * cb - .714136 * cr); Store(dest + 2, 2, l + 1.772 * cb);
             }
             else if (_transform != 0)
             {
                 double g = planes[0][i] - Math.Floor((planes[1][i] + planes[2][i]) / 4);
-                Store(3 * i, 0, g + planes[2][i]); Store(3 * i + 1, 1, g); Store(3 * i + 2, 2, g + planes[1][i]);
+                Store(dest, 0, g + planes[2][i]); Store(dest + 1, 1, g); Store(dest + 2, 2, g + planes[1][i]);
             }
-            else for (int c = 0; c < _channels; c++) Store(i * _channels + c, c, planes[c][i]);
+            else for (int c = 0; c < _channels; c++) Store(dest + c, c, planes[c][i]);
         }
-        return output;
     }
 
     private byte[] PackSamples(byte[] samples)

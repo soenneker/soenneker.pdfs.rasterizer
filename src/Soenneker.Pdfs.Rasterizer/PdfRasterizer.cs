@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Buffers;
 using System.IO;
 using System.Collections.ObjectModel;
 using System.Threading;
@@ -35,15 +36,39 @@ public sealed class PdfRasterizer
         limits ??= new PdfRasterizerLimits();
         limits.Validate();
         using var bytes = CreateInputBuffer(input, limits, cancellationToken);
-        int expected = bytes.Capacity > 0 ? bytes.Capacity : limits.MaxInputBytes;
-        var buffer = new byte[Math.Min(81920, expected + 1)];
-        int count;
-        while ((count = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, limits.MaxInputBytes - bytes.Length + 1)), cancellationToken).ConfigureAwait(false)) > 0)
+        // A seekable stream normally fits the preallocated document buffer exactly.
+        // Read into it directly, then probe for EOF in case the reported length changed.
+        int capacity = bytes.Capacity;
+        if (capacity > 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (bytes.Length + count > limits.MaxInputBytes) throw new InvalidDataException("PDF input exceeds the byte limit.");
-            bytes.Write(buffer, 0, count);
+            bytes.SetLength(capacity);
+            int read = 0;
+            var storage = bytes.GetBuffer();
+            while (read < capacity)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = await input.ReadAsync(storage.AsMemory(read, Math.Min(81920, capacity - read)), cancellationToken).ConfigureAwait(false);
+                if (count == 0) break;
+                read += count;
+            }
+            bytes.SetLength(read);
+            bytes.Position = read;
+            if (read < capacity) return new PdfRasterizer(Parse(bytes, limits, cancellationToken));
         }
+        int bufferSize = (int)Math.Min(capacity > 0 ? 4096 : 81920, limits.MaxInputBytes - bytes.Length + 1);
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
+        {
+            int count;
+            while ((count = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length,
+                       limits.MaxInputBytes - bytes.Length + 1)), cancellationToken).ConfigureAwait(false)) > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (bytes.Length + count > limits.MaxInputBytes) throw new InvalidDataException("PDF input exceeds the byte limit.");
+                bytes.Write(buffer, 0, count);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
         return new PdfRasterizer(Parse(bytes, limits, cancellationToken));
     }
 

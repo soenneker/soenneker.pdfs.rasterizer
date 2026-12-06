@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
 
@@ -119,13 +120,26 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                 }
                 for (int c=0;c<channels;c++)
                 {
-                    long start=(offset+c)*bits;
-                    uint v=0;
-                    for (int j=0;j<bits;j++) v=(v<<1)|(uint)((bytes[(start+j)/8]>>(7-(int)((start+j)%8)))&1);
-                    output[c]+=weight*v/divisor;
+                    uint sample = ReadSample(bytes, offset + c, bits);
+                    output[c] += weight * sample / divisor;
                 }
             }
             for (int i=0;i<channels;i++) output[i]=Math.Clamp(decode[2*i]+output[i]*(decode[2*i+1]-decode[2*i]),range[2*i],range[2*i+1]);
+        };
+    }
+
+    private static uint ReadSample(byte[] bytes, long index, int bits)
+    {
+        long bitOffset = index * bits;
+        int pos = (int)(bitOffset >> 3);
+        return bits switch
+        {
+            8 => bytes[pos],
+            16 => BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(pos)),
+            32 => BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(pos)),
+            24 => (uint)(bytes[pos] << 16 | bytes[pos + 1] << 8 | bytes[pos + 2]),
+            12 => (uint)(BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan(pos)) >> ((index & 1) == 0 ? 4 : 0)) & 4095,
+            _ => (uint)(bytes[pos] >> (8 - bits - (int)(bitOffset & 7))) & ((1u << bits) - 1)
         };
     }
 
@@ -160,11 +174,7 @@ internal sealed class PdfShadingFunction(Func<object, byte[]> readStream)
                 if (((long)size * channels * bits + 7) / 8 != samples.Length) throw new InvalidDataException("Invalid sampled function stream length.");
                 double Sample(int index, int component)
                 {
-                    long offset = ((long)index * channels + component) * bits;
-                    uint sample = 0;
-                    for (int i = 0; i < bits; i++, offset++)
-                        sample = sample << 1 | (uint)((samples[offset / 8] >> (7 - (int)(offset % 8))) & 1);
-                    return sample / (double)((1UL << bits) - 1);
+                    return ReadSample(samples, (long)index * channels + component, bits) / (double)((1UL << bits) - 1);
                 }
                 double[]? table = null;
                 if ((long)size * channels <= 1024)

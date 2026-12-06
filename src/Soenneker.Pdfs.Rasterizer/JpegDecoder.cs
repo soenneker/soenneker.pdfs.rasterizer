@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
+using System.Runtime.Intrinsics;
 using System.Threading;
 
 namespace Soenneker.Pdfs.Rasterizer;
@@ -10,7 +11,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int height, int channels, long budget, CancellationToken cancellation, bool blockAverage = false)
 {
     private static readonly int[] Zigzag = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
-    private static readonly double[,] Basis = CreateBasis();
+    private static readonly Vector512<double>[] Basis = CreateBasis();
     private readonly int[][] _quant = new int[4][];
     private readonly JpegHuffmanTable?[,] _tables = new JpegHuffmanTable?[2, 4];
     private JpegComponent[] _components = [];
@@ -267,12 +268,12 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
         if (bits.Bit() != 0) block[index] = checked((short)(block[index] + (block[index] < 0 ? -1 : 1) * (1 << low)));
     }
 
-    private static double[,] CreateBasis()
+    private static Vector512<double>[] CreateBasis()
     {
-        var basis = new double[8, 8];
-        for (int x = 0; x < 8; x++)
-            for (int u = 0; u < 8; u++)
-                basis[x, u] = .5 * (u == 0 ? 1 / Math.Sqrt(2) : 1) * Math.Cos((2 * x + 1) * u * Math.PI / 16);
+        var basis = new Vector512<double>[8];
+        for (int u = 0; u < 8; u++)
+            for (int x = 0; x < 8; x++)
+                basis[u] = basis[u].WithElement(x, .5 * (u == 0 ? 1 / Math.Sqrt(2) : 1) * Math.Cos((2 * x + 1) * u * Math.PI / 16));
         return basis;
     }
 
@@ -339,21 +340,24 @@ internal sealed class JpegDecoder(ReadOnlyMemory<byte> input, int width, int hei
             for (int y = 0; y < 8; y++) c.Samples.AsSpan((row * 8 + y) * c.BlocksWide * 8 + col * 8, 8).Fill(value);
             return;
         }
-        Span<double> temp = stackalloc double[64];
+        Span<Vector512<double>> rows = stackalloc Vector512<double>[8];
         for (int v = 0; v < 8; v++)
-            for (int x = 0; x < 8; x++)
+        {
+            var sum = Vector512<double>.Zero;
+            for (int u = 0; u < 8; u++)
             {
-                double sum = 0;
-                for (int u = 0; u < 8; u++) sum += Basis[x, u] * block[v * 8 + u] * quant[v * 8 + u];
-                temp[v * 8 + x] = sum;
+                int i = v * 8 + u;
+                if (block[i] != 0) sum += Basis[u] * (double)block[i] * quant[i];
             }
+            rows[v] = sum;
+        }
         for (int y = 0; y < 8; y++)
-            for (int x = 0; x < 8; x++)
-            {
-                double sum = 128;
-                for (int v = 0; v < 8; v++) sum += Basis[y, v] * temp[v * 8 + x];
-                c.Samples[(row * 8 + y) * c.BlocksWide * 8 + col * 8 + x] = Clamp(sum);
-            }
+        {
+            var sum = Vector512.Create(128d);
+            for (int v = 0; v < 8; v++) sum += rows[v] * Basis[v][y];
+            int offset = (row * 8 + y) * c.BlocksWide * 8 + col * 8;
+            for (int x = 0; x < 8; x++) c.Samples[offset + x] = Clamp(sum[x]);
+        }
     }
 
     private byte Sample(JpegComponent c, int x, int y)

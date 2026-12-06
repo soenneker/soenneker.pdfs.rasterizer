@@ -21,7 +21,9 @@ internal sealed class PdfSampledImage
     internal int Width { get; private set; }
     internal int Height { get; private set; }
     internal int Channels { get; }
-    internal byte[]? PackedRgb => _directRgb && !_interpolate && _profile == null && _opacity == null && _matte == null ? _samples : null;
+    internal bool CanCopyOpaqueRows => !_interpolate && !HasShapeMask && _opacity == null && _matte == null;
+    internal byte[]? PackedRgb => _directRgb && _profile == null ? _samples : null;
+    internal int OpaqueTexel(int x, int y) => Texel(x, y, out _);
     internal bool Stencil { get; }
     internal bool HasShapeMask => Stencil || _keyMask!=null || _tint?.Invisible==true;
     private readonly bool _interpolate;

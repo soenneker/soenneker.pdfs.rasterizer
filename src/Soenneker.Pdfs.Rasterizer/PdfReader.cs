@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Buffers;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -16,6 +17,9 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
 
     private static bool Space(byte c) => c is 0 or 9 or 10 or 12 or 13 or 32;
     private static bool Delimiter(byte c) => Space(c) || "()<>[]{}/%".Contains((char)c);
+
+    private static readonly SearchValues<byte> TokenDelimiters = SearchValues.Create("\0\t\n\f\r ()<>[]{}/%"u8);
+    private static readonly SearchValues<byte> StringSpecials = SearchValues.Create("()\\\r"u8);
 
     internal string Token()
     {
@@ -36,10 +40,12 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
         byte first = data[Position++];
         if ((first is 60 or 62) && Position < _end && data[Position] == first) Position++;
         else if (first == '/' || !Delimiter(first))
-            while (Position < _end && !Delimiter(data[Position]))
-            {
-                if (++Position - start > 65536) throw new InvalidDataException("PDF token exceeds 64 KiB.");
-            }
+        {
+            int available = Math.Min(_end - Position, 65536);
+            int delimiter = data.AsSpan(Position, available).IndexOfAny(TokenDelimiters);
+            Position += delimiter < 0 ? available : delimiter;
+            if (Position - start > 65536) throw new InvalidDataException("PDF token exceeds 64 KiB.");
+        }
         budget.Scan(Position - entry);
         string token = Encoding.Latin1.GetString(data, start, Position - start);
         return first == '/' && token.Contains('#') ? DecodeName(token) : token;
@@ -62,6 +68,20 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
     internal string ReadString(string token)
     {
         int start = Position;
+        // Plain literal strings can be decoded directly from the PDF. Keep
+        // lookahead local so the normal scan accounting still applies to long strings.
+        if (token == "(")
+        {
+            int untilBudgetCheck = 4096 - (Position & 4095);
+            var prefix = data.AsSpan(Position, Math.Min(untilBudgetCheck, _end - Position));
+            int special = prefix.IndexOfAny(StringSpecials);
+            if (special >= 0 && prefix[special] == ')')
+            {
+                if ((Position & 4095) == 0) budget.Scan(4096);
+                Position += special + 1;
+                return Encoding.Latin1.GetString(prefix[..special]);
+            }
+        }
         using var bytes = new MemoryStream();
         if (token == "<")
         {

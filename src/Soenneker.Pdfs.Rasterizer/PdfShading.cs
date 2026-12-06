@@ -61,6 +61,9 @@ internal sealed class PdfShading
         _function = new PdfShadingFunction(readStream).Parse(doc, shading["/Function"], channels);
     }
 
+    internal bool IsHorizontalAxial => _box == null && _coordinates.Length == 4 && _coordinates[1] == _coordinates[3];
+    internal bool IsVerticalAxial => _box == null && _coordinates.Length == 4 && _coordinates[0] == _coordinates[2];
+
     internal int? At(Vector2 point)
     {
         if (_tint?.Invisible==true) return null;

@@ -141,6 +141,30 @@ public sealed class PdfRasterizerTests
     }
 
     [Test]
+    public void TwiceSampledRgbMatchesBoxAverageAtOddEdges()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "color-overlap.pdf"));
+        var pdf = new PdfRasterizer(input);
+        var source = pdf.RenderPage(dpi: 158);
+        var result = pdf.RenderAntialiasedPage(dpi: 79, samplesPerAxis: 2);
+        if (source.Width % 2 != 1 || source.Height % 2 != 1 ||
+            result.Width != (source.Width + 1) / 2 || result.Height != (source.Height + 1) / 2)
+            throw new Exception("Expected odd source dimensions.");
+
+        for (int y = 0; y < result.Height; y++)
+        for (int x = 0; x < result.Width; x++)
+        for (int channel = 0; channel < 3; channel++)
+        {
+            int sum = 0;
+            for (int sy = 2 * y; sy < 2 * y + 2; sy++)
+            for (int sx = 2 * x; sx < 2 * x + 2; sx++)
+                sum += sx < source.Width && sy < source.Height ? source.Pixels.Span[(sy * source.Width + sx) * 3 + channel] : 255;
+            if (result.Pixels.Span[(y * result.Width + x) * 3 + channel] != (sum + 2) / 4)
+                throw new Exception($"Incorrect box average at ({x}, {y}), channel {channel}.");
+        }
+    }
+
+    [Test]
     public void PngPayloadMatchesRaster()
     {
         using var input = File.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));

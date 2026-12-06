@@ -93,21 +93,26 @@ internal sealed class PdfRgbProfile
             return;
         }
         bool srgb = true;
+        Span<double> gains = stackalloc double[3];
         for (int c = 0; c < 3; c++)
         {
             string key = "rgb"[c].ToString();
             if (!tags.TryGetValue(key + "TRC", out var trc) || !tags.TryGetValue(key + "XYZ", out var xyz))
                 throw new NotSupportedException("Expected an ICC matrix/TRC profile.");
             if (!xyz.Span.StartsWith("XYZ "u8)) throw new InvalidDataException("Invalid ICC colorant.");
+            for (int to = 0; to < 3; to++)
+            {
+                double gain = 0;
+                for (int axis = 0; axis < 3; axis++) gain += ToSrgb[to, axis] * Fixed(xyz.Span, 8 + axis * 4);
+                gains[to] = gain;
+            }
             for (int sample = 0; sample < 256; sample++)
             {
                 double light = Curve(trc.Span, sample / 255d);
                 if (!double.IsFinite(light)) throw new InvalidDataException("Invalid ICC tone response.");
                 for (int to = 0; to < 3; to++)
                 {
-                    double gain = 0;
-                    for (int axis = 0; axis < 3; axis++) gain += ToSrgb[to, axis] * Fixed(xyz.Span, 8 + axis * 4);
-                    double contribution = light * gain;
+                    double contribution = light * gains[to];
                     _linear[(c*256+sample)*3+to] = contribution;
                     // Compare all entries in the three separable 8-bit transfer tables.
                     srgb &= Math.Abs(contribution - (c == to ? SrgbLinear[sample] : 0)) <= .001;

@@ -28,6 +28,14 @@ internal static class PdfBlendMode
 
     internal static int Apply(string mode, ReadOnlySpan<byte> backdrop, int source)
     {
+        if (mode == "/Multiply")
+        {
+            // Byte products divided by 255 never land on a half-integer.
+            int red = (backdrop[0] * ((source >> 16) & 255) + 127) / 255;
+            int green = (backdrop[1] * ((source >> 8) & 255) + 127) / 255;
+            int blue = (backdrop[2] * (source & 255) + 127) / 255;
+            return red << 16 | green << 8 | blue;
+        }
         var b = new Vector3(backdrop[0], backdrop[1], backdrop[2]) / 255;
         var s = new Vector3((source >> 16) & 255, (source >> 8) & 255, source & 255) / 255;
         var result = mode switch
@@ -44,7 +52,6 @@ internal static class PdfBlendMode
 
     private static float Component(string mode, float b, float s) => mode switch
     {
-        "/Multiply" => b * s,
         "/Screen" => b + s - b * s,
         "/Overlay" => HardLight(s, b),
         "/HardLight" => HardLight(b, s),

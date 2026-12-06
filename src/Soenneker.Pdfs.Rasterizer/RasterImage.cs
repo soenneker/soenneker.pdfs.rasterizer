@@ -1,6 +1,6 @@
 using System;
-using System.Buffers.Binary;
-using System.Collections.Generic;
+using System.Buffers;
+using System.Runtime.Intrinsics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,24 +16,25 @@ public sealed class RasterImage
     public int Height { get; }
     public ReadOnlyMemory<byte> Pixels => Buffer;
 
-    internal RasterImage(int width, int height)
+    internal RasterImage(int width, int height, bool whiteBackground = true)
     {
         if (width < 1 || height < 1 || (long)width * height > 16_777_216)
             throw new InvalidDataException("Page must contain between 1 and 16,777,216 pixels.");
         Width = width;
         Height = height;
         Buffer = GC.AllocateUninitializedArray<byte>(checked(width * height * 3));
-        Array.Fill(Buffer, (byte)255);
+        if (whiteBackground) Array.Fill(Buffer, (byte)255);
     }
 
     internal RasterImage Downsample(int factor, System.Threading.CancellationToken cancellation)
     {
-        var result = new RasterImage((Width + factor - 1) / factor, (Height + factor - 1) / factor);
+        var result = new RasterImage((Width + factor - 1) / factor, (Height + factor - 1) / factor, whiteBackground: false);
         int count = factor * factor;
         for (int y = 0; y < result.Height; y++)
         {
             cancellation.ThrowIfCancellationRequested();
-            for (int x = 0; x < result.Width; x++)
+            int firstColumn = factor == 2 && y * 2 + 1 < Height ? DownsamplePairs(result, y) : 0;
+            for (int x = firstColumn; x < result.Width; x++)
             {
                 int right = Math.Min((x + 1) * factor, Width), bottom = Math.Min((y + 1) * factor, Height);
                 int white = 255 * (count - (right - x * factor) * (bottom - y * factor));
@@ -55,12 +56,50 @@ public sealed class RasterImage
         return result;
     }
 
+    private int DownsamplePairs(RasterImage result, int y)
+    {
+        int stride = Width * 3;
+        int source = y * 2 * stride;
+        int dest = y * result.Width * 3;
+        int pairs = Width / 2;
+        int x = 0;
+        if (Vector128.IsHardwareAccelerated)
+        {
+            // Each six input bytes contain two RGB pixels. Sum the four
+            // samples, then retain RGB triplets starting at bytes 0, 6 and 12.
+            var select = Vector128.Create((byte)0, 1, 2, 6, 7, 8, 12, 13, 14, 0, 0, 0, 0, 0, 0, 0);
+            for (; x + 6 <= pairs; x += 3, source += 18, dest += 9)
+            {
+                var upper = Vector128.LoadUnsafe(ref Buffer[source]);
+                var upperNext = Vector128.LoadUnsafe(ref Buffer[source + 3]);
+                var lower = Vector128.LoadUnsafe(ref Buffer[source + stride]);
+                var lowerNext = Vector128.LoadUnsafe(ref Buffer[source + stride + 3]);
+                var low = Vector128.WidenLower(upper) + Vector128.WidenLower(upperNext) +
+                          Vector128.WidenLower(lower) + Vector128.WidenLower(lowerNext);
+                var high = Vector128.WidenUpper(upper) + Vector128.WidenUpper(upperNext) +
+                           Vector128.WidenUpper(lower) + Vector128.WidenUpper(lowerNext);
+                var rounding = Vector128.Create((ushort)2);
+                var average = Vector128.Narrow((low + rounding) >> 2, (high + rounding) >> 2);
+                Vector128.Shuffle(average, select).StoreUnsafe(ref result.Buffer[dest]);
+            }
+        }
+        for (; x < pairs; x++, source += 6, dest += 3)
+        {
+            for (int channel = 0; channel < 3; channel++)
+            {
+                int i = source + channel;
+                result.Buffer[dest + channel] = (byte)((Buffer[i] + Buffer[i + 3] +
+                    Buffer[i + stride] + Buffer[i + stride + 3] + 2) >> 2);
+            }
+        }
+        return pairs;
+    }
+
     /// <summary>Writes a lossless 8-bit RGB PNG and leaves the destination open.</summary>
     public void WritePng(Stream destination)
     {
         ArgumentNullException.ThrowIfNull(destination);
-        foreach (var packet in EncodePng(default))
-            destination.Write(packet.Span);
+        WritePngCore(destination, false, default).GetAwaiter().GetResult();
     }
 
     /// <summary>Writes a lossless RGB PNG in bounded chunks and leaves the destination open.</summary>
@@ -68,95 +107,59 @@ public sealed class RasterImage
     public async Task WritePngAsync(Stream destination, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(destination);
-        foreach (var packet in EncodePng(cancellationToken))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await destination.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
-        }
+        await WritePngCore(destination, true, cancellationToken).ConfigureAwait(false);
     }
 
-    private IEnumerable<ReadOnlyMemory<byte>> EncodePng(CancellationToken cancellationToken)
+    private async ValueTask WritePngCore(Stream destination, bool asynchronous, CancellationToken cancellation)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        const int chunkSize = 32768;
-        using var packet = new MemoryStream();
-        packet.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
-        var header = new byte[13];
-        BinaryPrimitives.WriteInt32BigEndian(header, Width);
-        BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), Height);
-        header[8] = 8;
-        header[9] = 2;
-        Chunk(packet, "IHDR"u8, header);
-        yield return packet.GetBuffer().AsMemory(0, (int)packet.Length);
-
-        using var compressed = new MemoryStream();
-        using (var compressor = new ZLibStream(compressed, CompressionLevel.Fastest, true))
+        cancellation.ThrowIfCancellationRequested();
+        // Include each row's filter byte in the same compressor input as its pixels.
+        const int batchSize = 32768;
+        var batch = ArrayPool<byte>.Shared.Rent(batchSize);
+        try
         {
-            int stride = Width * 3;
-            for (int y = 0; y < Height; y++)
+            using var output = new PngChunkStream(destination, asynchronous, cancellation);
+            await output.WriteHeader(Width, Height).ConfigureAwait(false);
+            var compressor = new ZLibStream(output, CompressionLevel.Fastest, leaveOpen: true);
+            try
             {
-                compressor.WriteByte(0);
-                for (int x = 0; x < stride; x += chunkSize)
+                int stride = Width * 3, position = 0, rowOffset = -1;
+                while (position < Buffer.Length)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    compressor.Write(Buffer.AsSpan(y * stride + x, Math.Min(chunkSize, stride - x)));
-                    if (compressed.Length >= chunkSize)
+                    cancellation.ThrowIfCancellationRequested();
+                    int used = 0;
+                    while (used < batchSize && position < Buffer.Length)
                     {
-                        foreach (var data in DataChunks()) yield return data;
+                        if (rowOffset < 0)
+                        {
+                            batch[used++] = 0;
+                            rowOffset = 0;
+                        }
+                        int count = Math.Min(stride - rowOffset, batchSize - used);
+                        Buffer.AsSpan(position, count).CopyTo(batch.AsSpan(used));
+                        position += count;
+                        used += count;
+                        rowOffset += count;
+                        if (rowOffset == stride) rowOffset = -1;
                     }
+                    if (asynchronous) await compressor.WriteAsync(batch.AsMemory(0, used), cancellation).ConfigureAwait(false);
+                    else compressor.Write(batch.AsSpan(0, used));
                 }
             }
-        }
-        foreach (var data in DataChunks()) yield return data;
-        packet.SetLength(0);
-        Chunk(packet, "IEND"u8, []);
-        yield return packet.GetBuffer().AsMemory(0, (int)packet.Length);
-
-        IEnumerable<ReadOnlyMemory<byte>> DataChunks()
-        {
-            int length = (int)compressed.Length;
-            for (int offset = 0; offset < length; offset += chunkSize)
+            catch
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                packet.SetLength(0);
-                Chunk(packet, "IDAT"u8, compressed.GetBuffer().AsSpan(offset, Math.Min(chunkSize, length - offset)));
-                yield return packet.GetBuffer().AsMemory(0, (int)packet.Length);
+                // Disposing zlib can produce more data after a failed write.
+                output.Aborted = true;
+                throw;
             }
-            compressed.SetLength(0);
+            finally
+            {
+                // Zlib emits its trailer during disposal.
+                if (asynchronous) await compressor.DisposeAsync().ConfigureAwait(false);
+                else compressor.Dispose();
+            }
+            await output.Finish().ConfigureAwait(false);
         }
-    }
-
-    private static void Chunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
-    {
-        Span<byte> word = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(word, data.Length);
-        output.Write(word);
-        output.Write(type);
-        output.Write(data);
-        uint crc = UpdateCrc(UpdateCrc(uint.MaxValue, type), data);
-        BinaryPrimitives.WriteUInt32BigEndian(word, ~crc);
-        output.Write(word);
-    }
-
-    private static readonly uint[] CrcTable = CreateCrcTable();
-
-    private static uint[] CreateCrcTable()
-    {
-        var table = new uint[256];
-        for (uint i = 0; i < table.Length; i++)
-        {
-            uint crc = i;
-            for (int bit = 0; bit < 8; bit++)
-                crc = (crc >> 1) ^ ((crc & 1) == 0 ? 0 : 0xedb88320u);
-            table[i] = crc;
-        }
-        return table;
-    }
-
-    private static uint UpdateCrc(uint crc, ReadOnlySpan<byte> bytes)
-    {
-        foreach (byte value in bytes)
-            crc = CrcTable[(byte)(crc ^ value)] ^ (crc >> 8);
-        return crc;
+        finally { ArrayPool<byte>.Shared.Return(batch); }
     }
 }

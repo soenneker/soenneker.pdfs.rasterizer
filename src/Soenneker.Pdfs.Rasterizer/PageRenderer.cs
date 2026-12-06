@@ -814,7 +814,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var shading = new PdfShading(document, settings, f => ReadStream(f).Bytes);
         if (!Matrix3x2.Invert(_transform, out var inverse)) return;
         int left = _clip?.Left ?? 0, right = _clip?.Right ?? _image.Width;
-        for (int y = _clip?.Top ?? 0; y < (_clip?.Bottom ?? _image.Height); y++)
+        int top = _clip?.Top ?? 0, bottom = _clip?.Bottom ?? _image.Height;
+        if (right <= left || bottom <= top) return;
+        if ((shading.IsHorizontalAxial || shading.IsVerticalAxial) && inverse.M12 == 0 && inverse.M21 == 0 &&
+            _clip?.Mask == null && _softMask == null && _alpha is (255, _, "/Normal") && !_grayBlend &&
+            !_knockout && _groupOpacity == null && _groupContribution == null && _groupShape == null &&
+            Finite(Vector2.Transform(new(left + .5f, top + .5f), inverse)) &&
+            Finite(Vector2.Transform(new(right - .5f, bottom - .5f), inverse)))
+        {
+            PaintAxialRows(shading, inverse, left, top, right, bottom);
+            return;
+        }
+        for (int y = top; y < bottom; y++)
         {
             Spend(right - left);
             for (int x = left; x < right; x++)
@@ -823,6 +834,41 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 var point = Vector2.Transform(new(x + .5f, y + .5f), inverse);
                 if (shading.At(point) is int color) Pixel(x, y, color);
             }
+        }
+    }
+
+    private static bool Finite(Vector2 point) => float.IsFinite(point.X) && float.IsFinite(point.Y);
+
+    private void PaintAxialRows(PdfShading shading, Matrix3x2 inverse, int left, int top, int right, int bottom)
+    {
+        if (shading.IsVerticalAxial)
+        {
+            for (int y = top; y < bottom; y++)
+            {
+                Spend(right - left);
+                if (shading.At(Vector2.Transform(new(left + .5f, y + .5f), inverse)) is int color)
+                    FillRgb(_image.Buffer.AsSpan((y * _image.Width + left) * 3, (right - left) * 3), color);
+            }
+            return;
+        }
+
+        // Without a bounding box, an axial shading covers one continuous interval.
+        // Copy only the painted interval so unextended ends keep their backdrop.
+        Spend(right - left);
+        int first = right, end = left;
+        for (int x = left; x < right; x++)
+        {
+            if (shading.At(Vector2.Transform(new(x + .5f, top + .5f), inverse)) is not int color) continue;
+            Pixel(x, top, color);
+            first = Math.Min(first, x);
+            end = x + 1;
+        }
+        int length = Math.Max(0, end - first) * 3;
+        var row = _image.Buffer.AsSpan((top * _image.Width + first) * 3, length);
+        for (int y = top + 1; y < bottom; y++)
+        {
+            Spend(right - left);
+            row.CopyTo(_image.Buffer.AsSpan((y * _image.Width + first) * 3, length));
         }
     }
 
@@ -948,10 +994,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void Pixel(int x, int y, int color, int maskAlpha = 255)
     {
-        int i = (y * _image.Width + x) * 3;
+        int pixel = y * _image.Width + x;
+        int i = pixel * 3;
         int alpha = (_alpha.Fill * maskAlpha + 127) / 255;
         if (_grayBlend) color=Luma((color>>16)&255,(color>>8)&255,color&255)*0x010101;
-        int pixel = i / 3;
         if (_softMask != null) alpha = (alpha * _softMask[pixel] + 127) / 255;
         if (_groupShape != null) _groupShape[pixel] = 1;
         if (_knockout)
@@ -971,20 +1017,29 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (alpha == 0) return;
         if (_groupContribution != null)
         {
-            int index = i / 3;
-            _groupContribution[index] = (byte)(alpha + ((255 - alpha) * _groupContribution[index] + 127) / 255);
+            _groupContribution[pixel] = (byte)(alpha + ((255 - alpha) * _groupContribution[pixel] + 127) / 255);
         }
         if (alpha == 255 && _alpha.Blend == "/Normal")
         {
             _image.Buffer[i] = (byte)(color >> 16);
             _image.Buffer[i + 1] = (byte)(color >> 8);
             _image.Buffer[i + 2] = (byte)color;
-            if (_groupOpacity != null) _groupOpacity[i / 3] = 255;
+            if (_groupOpacity != null) _groupOpacity[pixel] = 255;
             return;
         }
-        int backdropAlpha = _groupOpacity?[i / 3] ?? 255;
+        int backdropAlpha = _groupOpacity?[pixel] ?? 255;
         int blended = _alpha.Blend == "/Normal" || backdropAlpha == 0 ? color :
             PdfBlendMode.Apply(_alpha.Blend, _image.Buffer.AsSpan(i, 3), color);
+        if (backdropAlpha == 255)
+        {
+            for (int channel = 0; channel < 3; channel++)
+            {
+                int mixed = (byte)(blended >> (16 - 8 * channel));
+                int backdrop = _image.Buffer[i + channel];
+                _image.Buffer[i + channel] = (byte)((alpha * mixed + (255 - alpha) * backdrop + 127) / 255);
+            }
+            return;
+        }
         int coverage = alpha * 255 + backdropAlpha * (255 - alpha);
         for (int channel = 0; channel < 3; channel++)
         {
@@ -994,7 +1049,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             int premultiplied = alpha * ((255 - backdropAlpha) * source + backdropAlpha * mixed) + (255 - alpha) * backdropAlpha * backdrop;
             _image.Buffer[i + channel] = (byte)((premultiplied + coverage / 2) / coverage);
         }
-        if (_groupOpacity != null) _groupOpacity[i / 3] = (byte)((coverage + 127) / 255);
+        if (_groupOpacity != null) _groupOpacity[pixel] = (byte)((coverage + 127) / 255);
     }
 
     private void SetDash(List<object> items, float phase)
@@ -2314,7 +2369,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (_streamBudget < bytes) throw new InvalidDataException("Transparency group exceeds render budget.");
         _streamBudget -= bytes;
         Spend(pixels);
-        var surface = new RasterImage(width, height);
+        var surface = new RasterImage(width, height, whiteBackground: baseImage == null);
         var opacity = new byte[pixels];
         var shape = needShape ? new byte[pixels] : null;
         _groupShape = shape;
@@ -2597,17 +2652,22 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 image.SetMatte(PdfShadingFunction.Numbers(document,matte,image.Channels),mask);
         }
         if (!Matrix3x2.Invert(_transform, out var inverse)) return;
-        Vector2[] corners = [Point(0, 0), Point(1, 0), Point(0, 1), Point(1, 1)];
+        var origin = Point(0, 0);
+        var across = Point(1, 0);
+        var down = Point(0, 1);
+        var opposite = Point(1, 1);
         // TeX and printer drivers use a stretched one-pixel stencil for table borders.
         if (image.Width == 1 && image.Height == 1 && mask == null && _transform.M12 == 0 && _transform.M21 == 0 &&
             (Math.Abs(_transform.M11) < 1 || Math.Abs(_transform.M22) < 1))
         {
             int solid = image.Color(.5f, .5f, out int coverage);
-            if (coverage == 0 || FillThinRectangle(Vector2.Min(corners[0], corners[3]), Vector2.Max(corners[0], corners[3]),
+            if (coverage == 0 || FillThinRectangle(Vector2.Min(origin, opposite), Vector2.Max(origin, opposite),
                     image.Stencil ? _color : solid, coverage)) return;
         }
-        int left = Boundary(corners.Min(p => p.X), _image.Width), right = Boundary(corners.Max(p => p.X), _image.Width);
-        int top = Boundary(corners.Min(p => p.Y), _image.Height), bottom = Boundary(corners.Max(p => p.Y), _image.Height);
+        var lo = Vector2.Min(Vector2.Min(origin, opposite), Vector2.Min(across, down));
+        var hi = Vector2.Max(Vector2.Max(origin, opposite), Vector2.Max(across, down));
+        int left = Boundary(lo.X, _image.Width), right = Boundary(hi.X, _image.Width);
+        int top = Boundary(lo.Y, _image.Height), bottom = Boundary(hi.Y, _image.Height);
         if (_clip != null)
         {
             left = Math.Max(left, _clip.Left);
@@ -2620,12 +2680,12 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (mask == null && _transform.M12 == 0 && _transform.M21 == 0 &&
             left == 0 && top == 0 && right == _image.Width && bottom == _image.Height)
             image.ReduceForDisplay(Math.Abs(_transform.M11), Math.Abs(_transform.M22), _streamBudget, _budget, cancellation, Spend);
-        if (image.PackedRgb is { } rgb && mask == null && _softMask == null && _clip?.Mask == null &&
+        if (image.CanCopyOpaqueRows && mask == null && _softMask == null && _clip?.Mask == null &&
             _alpha is (255, _, "/Normal") && !_grayBlend && _groupOpacity == null && _groupShape == null &&
             _groupContribution == null && _transform.M12 == 0 && _transform.M21 == 0 &&
             _transform.M11 > 0 && _transform.M22 < 0 && right - left <= 16384)
         {
-            CopyRgbRows(image, rgb, inverse, left, top, right, bottom);
+            CopyOpaqueRows(image, inverse, left, top, right, bottom);
             return;
         }
         for (int y = top; y < bottom; y++)
@@ -2649,7 +2709,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
     }
 
-    private void CopyRgbRows(PdfSampledImage image, byte[] rgb, Matrix3x2 inverse, int left, int top, int right, int bottom)
+    private void CopyOpaqueRows(PdfSampledImage image, Matrix3x2 inverse, int left, int top, int right, int bottom)
     {
         // For an axis-aligned image the source column is independent of the destination row.
         // Use the same pixel centers and rounding as the general sampler.
@@ -2667,21 +2727,49 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         bool contiguous = true;
         for (int x = first + 1; x < end; x++)
             if (columns[x] != columns[first] + x - first) { contiguous = false; break; }
+        var rgb = image.PackedRgb;
+        int previousRow = -1, previousTarget = 0;
+        int rowBytes = (end - first) * 3;
         for (int y = top; y < bottom; y++)
         {
             cancellation.ThrowIfCancellationRequested();
             float v = Vector2.Transform(new(left + .5f, y + .5f), inverse).Y;
             if (!(v >= 0 && v < 1)) continue;
-            int sourceRow = Math.Min((int)((1 - v) * image.Height), image.Height - 1) * image.Width * 3;
+            int sourceRow = Math.Min((int)((1 - v) * image.Height), image.Height - 1);
             int target = (y * _image.Width + left + first) * 3;
+            if (sourceRow == previousRow)
+            {
+                _image.Buffer.AsSpan(previousTarget, rowBytes).CopyTo(_image.Buffer.AsSpan(target));
+                continue;
+            }
+            previousRow = sourceRow;
+            previousTarget = target;
+            if (rgb == null)
+            {
+                int lastSource = -1, color = 0;
+                for (int x = first; x < end; x++, target += 3)
+                {
+                    int source = columns[x];
+                    if (source != lastSource)
+                    {
+                        color = image.OpaqueTexel(source, sourceRow);
+                        lastSource = source;
+                    }
+                    _image.Buffer[target] = (byte)(color >> 16);
+                    _image.Buffer[target + 1] = (byte)(color >> 8);
+                    _image.Buffer[target + 2] = (byte)color;
+                }
+                continue;
+            }
+            int rowOffset = sourceRow * image.Width * 3;
             if (contiguous)
             {
-                rgb.AsSpan(sourceRow + columns[first] * 3, (end - first) * 3).CopyTo(_image.Buffer.AsSpan(target));
+                rgb.AsSpan(rowOffset + columns[first] * 3, rowBytes).CopyTo(_image.Buffer.AsSpan(target));
                 continue;
             }
             for (int x = first; x < end; x++, target += 3)
             {
-                int source = sourceRow + columns[x] * 3;
+                int source = rowOffset + columns[x] * 3;
                 _image.Buffer[target] = rgb[source];
                 _image.Buffer[target + 1] = rgb[source + 1];
                 _image.Buffer[target + 2] = rgb[source + 2];
