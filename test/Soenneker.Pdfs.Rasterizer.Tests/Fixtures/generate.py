@@ -309,6 +309,17 @@ def geometric_annotation_fixtures():
         "<< /FT /Tx /T (Company) /V (ACME) /Kids [5 0 R] /Q 1 >>",
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
     write("widget-text",widget)
+    for name,field in [
+        ("combo","/FT /Ch /Ff 131072 /Opt [[(X) (ACME)] (Other)] /V (X)"),
+        ("combo-edit","/FT /Ch /Ff 393216 /Opt [(Other)] /V (ACME)"),
+        ("comb","/FT /Tx /Ff 16777216 /MaxLen 6 /V (ACME)")]:
+        case=widget.copy()
+        case[5]=f"<< {field} /T (Company) /Kids [5 0 R] /Q 1 >>"
+        write("widget-text-"+name,case)
+    case=widget.copy()
+    case[4]=case[4].replace("[6 16 90 48]","[6 3 90 61]")
+    case[5]="<< /FT /Ch /Ff 2097152 /TI 1 /Opt [(Hidden) [(B) (Bravo)] (Charlie) (Delta)] /V [(B) (Delta)] /I [1 3] /Kids [5 0 R] /Q 0 >>"
+    write("widget-text-list",case)
     for name,flags,value in [("utf16",0,"<FEFF00410043004D0045>"),("password",8192,"(ACME)"),("multiline",4096,"(ONE\\rTWO)")]:
         case = widget.copy()
         case[5] = case[5].replace("/V (ACME)",f"/Ff {flags} /V {value}")
@@ -562,6 +573,15 @@ def jbig2_symbol_fixture():
     raw=segment(1,48,1,[],info)+segment(2,0,1,[],second)+segment(3,7,1,[0,2],region)
     single("jbig2-huffman-symbols","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
            objects=[stream(raw,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(segment(0,0,0,[],common))])
+
+    # User-supplied equivalent of standard table A for collective bitmap sizes.
+    bits="".join(f"{p:02b}{q:05b}" for p,q in [(1,4),(2,8),(3,16)])+"0011"
+    table=bytes([0x42])+struct.pack(">ii",0,65808)+int(bits.ljust((len(bits)+7)//8*8,"0"),2).to_bytes((len(bits)+7)//8,"big")
+    common=bytes([0,65])+common[2:]
+    globals=segment(0,53,0,[],table)+segment(1,0,0,[0],common)
+    local=segment(2,48,1,[],info)+segment(3,0,1,[],second)+segment(4,7,1,[1,3],region)
+    single("jbig2-custom-huffman","q 64 0 0 56 4 4 cm /Im Do Q",extra="/Resources << /XObject << /Im 5 0 R >> >>",
+           objects=[stream(local,"/Type /XObject /Subtype /Image /Width 64 /Height 56 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>"),stream(globals)])
 
 def jpx_component_fixtures():
     import struct

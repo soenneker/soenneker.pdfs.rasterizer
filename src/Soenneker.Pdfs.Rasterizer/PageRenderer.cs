@@ -909,8 +909,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 Rect(lo + new Vector2(border / 2), hi - new Vector2(border / 2)); Stroke();
             }
         }
-        string text = field.Text;
-        if (text.Length == 0) return;
+        string text = field.IsList ? "" : field.Text;
+        if (text.Length == 0 && !field.IsList) return;
         var (fontName, size, color) = field.Appearance();
         _color = Color(color);
         var previousResources = _resources;
@@ -920,13 +920,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var encoding = PdfFontEncoding.Map(document, fontSettings.GetValueOrDefault("/Encoding"));
         var codeMap = new Dictionary<int, char>(256);
         for (int i = 0; i < encoding.Length; i++) codeMap.TryAdd(encoding[i], (char)i);
-        var codes = new char[text.Length];
-        for (int i = 0; i < text.Length; i++)
+        char[] Encode(string label)
         {
-            if ((i & 255) == 0) Spend(Math.Min(256, text.Length - i));
-            if (field.Multiline && text[i] == '\n') codes[i] = '\n';
-            else if (!codeMap.TryGetValue(text[i], out codes[i])) throw new NotSupportedException("Character missing from widget font encoding.");
+            var encoded = new char[label.Length];
+            for (int i=0; i<label.Length; i++)
+            {
+                if ((i & 255) == 0) Spend(Math.Min(256, label.Length - i));
+                if (field.Multiline && label[i] == '\n') encoded[i] = '\n';
+                else if (!codeMap.TryGetValue(label[i], out encoded[i])) throw new NotSupportedException("Character missing from widget font encoding.");
+            }
+            return encoded;
         }
+        var codes = Encode(text);
         _style = new(fontName, size, 0, 0, 0, 1, 0);
         _inText = true;
         var font = CurrentFont();
@@ -937,7 +942,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             float ems = 0;
             foreach (char c in codes) ems += font.Width(c) / 1000;
-            size = field.Multiline ? Math.Min(height, 12) : Math.Min(height, ems > 0 ? available / ems : height);
+            size = field.Multiline || field.IsList ? Math.Min(height, 12) : Math.Min(height, ems > 0 ? available / ems : height);
         }
         if (size > 0 && available > 0 && height > 0)
         {
@@ -951,6 +956,45 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             _style = _style with { Size = size };
             float baseline = field.Multiline ? hi.Y - margin - size - border : (hi.Y + lo.Y) / 2 - .375f * size;
             int start = 0;
+            if (field.IsList)
+            {
+                int normal = _color;
+                float top = hi.Y - border - margin, rowHeight = 1.1f * size;
+                foreach (var item in field.ListItems())
+                {
+                    if (top <= lo.Y + border) break;
+                    if (item.Selected)
+                    {
+                        _color = 0;
+                        Rect(new(lo.X + border, top - rowHeight), new(hi.X-border, top));
+                        Fill(false);
+                        ClearPath();
+                    }
+                    _color = item.Selected ? 0xffffff : normal;
+                    var label = new string(Encode(item.Text));
+                    float width = 0;
+                    foreach (char c in label) width += font.Width(c)*size/1000;
+                    float x = field.Alignment switch { 0 => lo.X + margin + border, 1 => (lo.X + hi.X-width)/2,
+                        2 => hi.X-margin-border-width, _ => throw new InvalidDataException("Invalid list field alignment.") };
+                    _textMatrix = Matrix3x2.CreateTranslation(x,top - .9f*size);
+                    ShowText(label);
+                    top -= rowHeight;
+                }
+            }
+            if (field.Cells > 0)
+            {
+                float cell = (hi.X - lo.X - 2 * border) / field.Cells;
+                int visible = Math.Min(field.Cells, codes.Length);
+                int first = field.Alignment switch { 0 => 0, 1 => (field.Cells-visible)/2, 2 => field.Cells-visible,
+                    _ => throw new InvalidDataException("Invalid comb field alignment.") };
+                for (int i = 0; i < visible; i++)
+                {
+                    float center = lo.X + border + (first + i + .5f) * cell;
+                    _textMatrix = Matrix3x2.CreateTranslation(center - font.Width(codes[i])*size/2000, baseline);
+                    ShowText(codes[i].ToString());
+                }
+                start = codes.Length;
+            }
             while (start < codes.Length && baseline + size >= lo.Y)
             {
                 int end = start, space = -1;

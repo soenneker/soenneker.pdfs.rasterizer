@@ -12,6 +12,9 @@ internal sealed class PdfTextField
     private readonly Dictionary<string, object> _form, _fields;
     private readonly int _flags;
     internal bool Multiline => (_flags & (1 << 12)) != 0;
+    private readonly bool _choice;
+    internal bool IsList => _choice && (_flags & (1 << 17)) == 0;
+    internal int Cells { get; }
     internal int Alignment { get; }
     internal Dictionary<string, object> Resources => _document.Dictionary(_form["/DR"]);
 
@@ -28,15 +31,24 @@ internal sealed class PdfTextField
             foreach (var key in InheritableKeys)
                 if (node.TryGetValue(key, out var value)) _fields.TryAdd(key, value);
         }
-        if (!Equals(document.Resolve(_fields["/FT"]), "/Tx")) throw new NotSupportedException("Unsupported widget field type.");
+        object type = document.Resolve(_fields["/FT"]);
         _flags = _fields.TryGetValue("/Ff", out var ff) ? checked((int)document.Number(ff)) : 0;
-        if ((_flags & ((1 << 20) | (1 << 24) | (1 << 25))) != 0)
-            throw new NotSupportedException("File, comb or rich text widget appearance.");
+        _choice = Equals(type, "/Ch");
+        if (type is not ("/Tx" or "/Ch"))
+            throw new NotSupportedException("Unsupported widget field type.");
+        if (!_choice && (_flags & (1 << 25)) != 0)
+            throw new NotSupportedException("Rich text widget appearance.");
+        if (!_choice && (_flags & (1 << 24)) != 0)
+        {
+            Cells = checked((int)document.Number(_fields["/MaxLen"]));
+            if (Cells < 1 || Multiline || (_flags & ((1 << 13) | (1 << 20))) != 0)
+                throw new InvalidDataException("Invalid comb text field.");
+        }
         if ((_fields.GetValueOrDefault("/Q") ?? _form.GetValueOrDefault("/Q")) is {} q)
             Alignment = checked((int)document.Number(q));
     }
 
-    private static readonly string[] InheritableKeys = ["/FT", "/V", "/Ff", "/DA", "/Q"];
+    private static readonly string[] InheritableKeys = ["/FT", "/V", "/Ff", "/DA", "/Q", "/Opt", "/MaxLen", "/TI", "/I"];
 
     private string Bytes(object value)
     {
@@ -51,29 +63,81 @@ internal sealed class PdfTextField
         {
             if (!_fields.TryGetValue("/V", out var value)) return "";
             string raw = Bytes(value);
-            string text;
-            if (raw.StartsWith("\u00fe\u00ff", StringComparison.Ordinal))
-                text = new UnicodeEncoding(true, false, true).GetString(Encoding.Latin1.GetBytes(raw[2..]));
-            else if (raw.StartsWith("\u00ef\u00bb\u00bf", StringComparison.Ordinal))
-                text = new UTF8Encoding(false, true).GetString(Encoding.Latin1.GetBytes(raw[3..]));
-            else
+            if (_choice && _fields.TryGetValue("/Opt", out var choices))
             {
-                const string special = "\u2022\u2020\u2021\u2026\u2014\u2013\u0192\u2044\u2039\u203a\u2212\u2030\u201e\u201c\u201d\u2018\u2019\u201a\u2122\ufb01\ufb02\u0141\u0152\u0160\u0178\u017d\u0131\u0142\u0153\u0161\u017e";
-                text = string.Create(raw.Length, raw, static (span, input) =>
+                foreach (var option in _document.ArrayValue(choices))
                 {
-                    for (int i = 0; i < span.Length; i++)
-                        span[i] = input[i] switch
-                        {
-                            >= '\x18' and <= '\x1f' => "\u02d8\u02c7\u02c6\u02d9\u02dd\u02db\u02da\u02dc"[input[i] - 24],
-                            >= '\x80' and <= '\x9e' => special[input[i] - 128],
-                            '\xa0' => '\u20ac', '\x7f' or '\x9f' or '\xad' => '\ufffd', _ => input[i]
-                        };
-                });
+                    _document.Budget.Value();
+                    if (_document.Resolve(option) is not List<object> pair) continue;
+                    if (pair.Count != 2) throw new InvalidDataException("Invalid choice field option.");
+                    if (Bytes(pair[0]) != raw) continue;
+                    raw = Bytes(pair[1]);
+                    break;
+                }
             }
-            text = text.Replace("\r\n", "\n").Replace('\r', '\n');
+            string text = Decode(raw).Replace("\r\n", "\n").Replace('\r', '\n');
             if ((_flags & (1 << 13)) != 0) return new string('*', text.Length);
             return Multiline ? text : text.Replace('\n', ' ');
         }
+    }
+
+    internal IEnumerable<(string Text, bool Selected)> ListItems()
+    {
+        var options = _fields.TryGetValue("/Opt", out var opt) ? _document.ArrayValue(opt) : [];
+        int top = _fields.TryGetValue("/TI", out var ti) ? checked((int)_document.Number(ti)) : 0;
+        if ((uint)top > options.Count) throw new InvalidDataException("Invalid list field top index.");
+        var selected = new HashSet<int>();
+        var values = new HashSet<string>(StringComparer.Ordinal);
+        if (_fields.TryGetValue("/I", out var indices))
+        {
+            foreach (var value in _document.ArrayValue(indices))
+            {
+                int index = checked((int)_document.Number(value));
+                if ((uint)index >= options.Count) throw new InvalidDataException("Invalid list field selection.");
+                selected.Add(index);
+            }
+        }
+        else if (_fields.TryGetValue("/V", out var entry))
+        {
+            if (_document.Resolve(entry) is List<object> list)
+                foreach (var value in list) values.Add(Decode(Bytes(value)));
+            else values.Add(Decode(Bytes(entry)));
+        }
+        for (int i=top; i<options.Count; i++)
+        {
+            _document.Budget.Value();
+            object export=options[i], label=export;
+            if (_document.Resolve(export) is List<object> pair)
+            {
+                if (pair.Count!=2) throw new InvalidDataException("Invalid list option.");
+                export=pair[0]; label=pair[1];
+            }
+            yield return (Decode(Bytes(label)), selected.Contains(i) || values.Count>0 && values.Contains(Decode(Bytes(export))));
+        }
+    }
+
+    private static string Decode(string raw)
+    {
+        string text;
+        if (raw.StartsWith("\u00fe\u00ff", StringComparison.Ordinal))
+            text = new UnicodeEncoding(true, false, true).GetString(Encoding.Latin1.GetBytes(raw[2..]));
+        else if (raw.StartsWith("\u00ef\u00bb\u00bf", StringComparison.Ordinal))
+            text = new UTF8Encoding(false, true).GetString(Encoding.Latin1.GetBytes(raw[3..]));
+        else
+        {
+            const string special = "\u2022\u2020\u2021\u2026\u2014\u2013\u0192\u2044\u2039\u203a\u2212\u2030\u201e\u201c\u201d\u2018\u2019\u201a\u2122\ufb01\ufb02\u0141\u0152\u0160\u0178\u017d\u0131\u0142\u0153\u0161\u017e";
+            text = string.Create(raw.Length, raw, static (span, input) =>
+            {
+                for (int i = 0; i < span.Length; i++)
+                    span[i] = input[i] switch
+                    {
+                        >= '\x18' and <= '\x1f' => "\u02d8\u02c7\u02c6\u02d9\u02dd\u02db\u02da\u02dc"[input[i] - 24],
+                        >= '\x80' and <= '\x9e' => special[input[i] - 128],
+                        '\xa0' => '\u20ac', '\x7f' or '\x9f' or '\xad' => '\ufffd', _ => input[i]
+                    };
+            });
+        }
+        return text;
     }
 
     internal (string Font, float Size, float[] Color) Appearance()

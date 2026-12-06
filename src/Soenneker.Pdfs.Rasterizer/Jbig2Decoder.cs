@@ -23,6 +23,7 @@ internal static class Jbig2Decoder
         int pageFlags = 0, association = 0;
         var patterns = new Dictionary<uint,Jbig2Patterns>();
         var intermediates = new Dictionary<uint,(byte[] Pixels,int Width,int Height,int X,int Y,int Op)>();
+        var huffmanTables = new Dictionary<uint,Jbig2HuffmanTable>();
         var dictionaries = new Dictionary<uint,Jbig2Symbol[]>();
         long dictionaryBytes = 0;
         if (!globals.IsEmpty) Parse(globals,true);
@@ -54,12 +55,14 @@ internal static class Jbig2Decoder
                 int refSize = number <= 256 ? 1 : number <= 65536 ? 2 : 4;
                 uint reference = 0;
                 List<Jbig2Symbol>? symbols = type is 0 or 4 or 6 or 7 ? [] : null;
+                var tables = new Queue<Jbig2HuffmanTable>();
                 for (int i=0; i<refs; i++,offset+=refSize)
                 {
                     reference = refSize switch { 1=>header[offset], 2=>BinaryPrimitives.ReadUInt16BigEndian(header[offset..]),
                         _=>BinaryPrimitives.ReadUInt32BigEndian(header[offset..]) };
                     if (reference >= number) throw new InvalidDataException("Invalid forward JBIG2 reference.");
                     if (symbols == null) continue;
+                    if (huffmanTables.TryGetValue(reference,out var table)) { tables.Enqueue(table); continue; }
                     if (!dictionaries.TryGetValue(reference,out var imported)) throw new NotSupportedException("Expected JBIG2 symbol dictionary reference.");
                     if (symbols.Count + imported.Length > 65536 || (symbols.Count+imported.Length)*8L > budget-length-dictionaryBytes)
                         throw new InvalidDataException("Too many imported JBIG2 symbols.");
@@ -74,11 +77,20 @@ internal static class Jbig2Decoder
                 var bytes = segment.Span;
                 pos += size;
                 if (type == 51 && size == 0 && pos == input.Length) break;
+                if (type == 53)
+                {
+                    if (refs!=0 || ended || global && pageNumber!=0 || initialized && pageNumber!=0 && pageNumber!=association)
+                        throw new InvalidDataException("Invalid JBIG2 Huffman table association.");
+                    huffmanTables.Add(number,Jbig2HuffmanTable.Parse(segment,budget-length-dictionaryBytes,out long retained));
+                    dictionaryBytes+=retained;
+                    if (dictionaryBytes>budget-length) throw new InvalidDataException("JBIG2 tables exceed budget.");
+                    continue;
+                }
                 if (type == 0)
                 {
                     if ((global ? pageNumber != 0 : initialized && pageNumber != 0 && pageNumber != association) || ended)
                         throw new InvalidDataException("Invalid JBIG2 dictionary association.");
-                    var exported = Jbig2SymbolDictionary.Decode(segment,symbols!,ref remainingPixels,budget-length-dictionaryBytes,out long retained,cancellation);
+                    var exported = Jbig2SymbolDictionary.Decode(segment,symbols!,tables,ref remainingPixels,budget-length-dictionaryBytes,out long retained,cancellation);
                     dictionaryBytes += retained;
                     if (dictionaryBytes > budget - length) throw new InvalidDataException("JBIG2 dictionaries exceed budget.");
                     dictionaries.Add(number,exported);
@@ -119,7 +131,7 @@ internal static class Jbig2Decoder
                 long available = budget - length - dictionaryBytes;
                 byte[] region;
                 if (type is 4 or 6 or 7)
-                    region = Jbig2TextRegion.Decode(segment,symbols!,w,h,available,ref remainingPixels,cancellation);
+                    region = Jbig2TextRegion.Decode(segment,symbols!,tables,w,h,available,ref remainingPixels,cancellation);
                 else if (type is 20 or 22 or 23)
                 {
                     if (refs != 1 || !patterns.TryGetValue(reference, out var pattern))

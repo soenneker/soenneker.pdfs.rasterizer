@@ -8,12 +8,12 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal static class Jbig2SymbolDictionary
 {
-    internal static Jbig2Symbol[] Decode(ReadOnlyMemory<byte> segment, List<Jbig2Symbol> symbols, ref long pixels,
+    internal static Jbig2Symbol[] Decode(ReadOnlyMemory<byte> segment, List<Jbig2Symbol> symbols, Queue<Jbig2HuffmanTable> tables, ref long pixels,
         long budget, out long retained, CancellationToken cancellation)
     {
         var data = segment.Span;
         int flags = BinaryPrimitives.ReadUInt16BigEndian(data);
-        if ((flags & 1)!=0) return Huffman(segment,symbols,ref pixels,budget,out retained,cancellation);
+        if ((flags & 1)!=0) return Huffman(segment,symbols,tables,ref pixels,budget,out retained,cancellation);
         if ((flags & ~0x0c00) != 0) throw new NotSupportedException("Unsupported JBIG2 symbol dictionary coding flags.");
         int template = flags >> 10, pos = 2;
         var adaptive = new (int,int)[template == 0 ? 4 : 1];
@@ -53,17 +53,18 @@ internal static class Jbig2SymbolDictionary
         return Export(symbols,exports,runs.Required,out retained);
     }
 
-    private static Jbig2Symbol[] Huffman(ReadOnlyMemory<byte> segment,List<Jbig2Symbol> symbols,ref long pixels,
+    private static Jbig2Symbol[] Huffman(ReadOnlyMemory<byte> segment,List<Jbig2Symbol> symbols,Queue<Jbig2HuffmanTable> tables,ref long pixels,
         long budget,out long retained,CancellationToken cancellation)
     {
         int flags=BinaryPrimitives.ReadUInt16BigEndian(segment.Span);
-        if ((flags & ~0x15)!=0) throw new NotSupportedException("Unsupported Huffman symbol dictionary flags.");
+        if ((flags & ~0x7d)!=0 || ((flags>>2)&3)==2 || ((flags>>4)&3)==2) throw new NotSupportedException("Unsupported Huffman symbol dictionary flags.");
         int exports=BinaryPrimitives.ReadInt32BigEndian(segment.Span[2..]), count=BinaryPrimitives.ReadInt32BigEndian(segment.Span[6..]);
         if ((uint)count>65536-symbols.Count || (uint)exports>symbols.Count+count) throw new InvalidDataException("Invalid JBIG2 dictionary size.");
         var bits=new Jbig2BitReader(segment[10..]);
         var table=Jbig2StandardTables.All;
-        var heights=table[(flags & 4)!=0?4:3];
-        var widths=table[(flags & 16)!=0?2:1];
+        var heights=((flags>>2)&3)==3?Jbig2HuffmanTable.Take(tables):table[(flags & 4)!=0?4:3];
+        var widths=((flags>>4)&3)==3?Jbig2HuffmanTable.Take(tables):table[(flags & 16)!=0?2:1];
+        var bitmapSize=(flags&64)!=0?Jbig2HuffmanTable.Take(tables):table[0];
         int total=symbols.Count+count,height=0;
         long reserve=64L*total+8L*exports;
         if (reserve>budget) throw new InvalidDataException("JBIG2 dictionary exceeds budget.");
@@ -83,7 +84,7 @@ internal static class Jbig2SymbolDictionary
                 sizes.Add(width);
             }
             if (sizes.Count==0) throw new InvalidDataException("Empty Huffman height class.");
-            int bytes=table[0].Required(bits),stride=(combined+7)/8;
+            int bytes=bitmapSize.Required(bits),stride=(combined+7)/8;
             long size=(long)height*stride;
             if (size*2+reserve>budget) throw new InvalidDataException("JBIG2 collective bitmap exceeds budget.");
             ReadOnlyMemory<byte> bitmap=bytes==0?bits.Bytes(checked((int)size)):

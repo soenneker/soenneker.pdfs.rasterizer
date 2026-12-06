@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Linq;
 
 namespace Soenneker.Pdfs.Rasterizer;
@@ -31,6 +33,30 @@ internal sealed class Jbig2HuffmanTable
         _offsets[max+1]=offset;
     }
 
+    internal static Jbig2HuffmanTable Parse(ReadOnlyMemory<byte> data,long budget,out long retained)
+    {
+        int flags=data.Span[0], prefixBits=((flags>>1)&7)+1, rangeBits=((flags>>4)&7)+1;
+        int low=BinaryPrimitives.ReadInt32BigEndian(data.Span[1..]), high=BinaryPrimitives.ReadInt32BigEndian(data.Span[5..]);
+        if ((flags&128)!=0 || high<low) throw new InvalidDataException("Invalid JBIG2 table range.");
+        var reader=new Jbig2BitReader(data[9..]);
+        var rows=new List<(int,int,int)>();
+        for (long start=low;start<high;)
+        {
+            int width=(int)reader.Read(prefixBits), suffix=(int)reader.Read(rangeBits);
+            if (width>32 || suffix>32 || rows.Count>=65536 || (rows.Count+4L)*64>budget)
+                throw new InvalidDataException("Invalid JBIG2 Huffman table dimensions.");
+            rows.Add((width,suffix,(int)start));
+            start+=1L<<suffix;
+            if (start>high) throw new InvalidDataException("JBIG2 Huffman range exceeds upper bound.");
+        }
+        int lower=(int)reader.Read(prefixBits);
+        if (lower!=0) rows.Add((lower,-32,checked(low-1)));
+        rows.Add(((int)reader.Read(prefixBits),32,high));
+        if ((flags&1)!=0) rows.Add(((int)reader.Read(prefixBits),-1,0));
+        retained=rows.Count*16L+512;
+        return new(rows.ToArray());
+    }
+
     internal int? Read(Jbig2BitReader bits)
     {
         ulong code=0;
@@ -46,6 +72,9 @@ internal sealed class Jbig2HuffmanTable
         }
         throw new InvalidDataException("Invalid JBIG2 Huffman code.");
     }
+
+    internal static Jbig2HuffmanTable Take(Queue<Jbig2HuffmanTable> tables) =>
+        tables.TryDequeue(out var table) ? table : throw new InvalidDataException("Missing JBIG2 user-supplied Huffman table.");
 
     internal int Required(Jbig2BitReader bits) => Read(bits) ?? throw new InvalidDataException("Unexpected JBIG2 Huffman out-of-band value.");
 }

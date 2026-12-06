@@ -9,7 +9,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal static class Jbig2TextRegion
 {
-    internal static byte[] Decode(ReadOnlyMemory<byte> segment, List<Jbig2Symbol> symbols, int width, int height,
+    internal static byte[] Decode(ReadOnlyMemory<byte> segment, List<Jbig2Symbol> symbols, Queue<Jbig2HuffmanTable> customTables, int width, int height,
         long budget, ref long work, CancellationToken cancellation)
     {
         int flags = BinaryPrimitives.ReadUInt16BigEndian(segment.Span[17..]);
@@ -31,13 +31,16 @@ internal static class Jbig2TextRegion
         {
             int selectors=BinaryPrimitives.ReadUInt16BigEndian(segment.Span[19..]);
             int fs=selectors&3, dsTable=(selectors>>2)&3, dt=(selectors>>4)&3;
-            if (fs>=2 || dsTable==3 || dt==3) throw new NotSupportedException("Custom JBIG2 text Huffman table.");
+            if (fs==2) throw new InvalidDataException("Invalid JBIG2 strip table.");
             var reader=new Jbig2BitReader(segment[25..]);
             var labels=SymbolCodes(reader,symbols.Count);
             var tables=Jbig2StandardTables.All;
-            deltaT=()=>tables[10+dt].Required(reader);
-            first=()=>tables[5+fs].Required(reader);
-            deltaS=()=>tables[7+dsTable].Read(reader);
+            var firstTable=fs==3?Jbig2HuffmanTable.Take(customTables):tables[5+fs];
+            var nextTable=dsTable==3?Jbig2HuffmanTable.Take(customTables):tables[7+dsTable];
+            var stripTable=dt==3?Jbig2HuffmanTable.Take(customTables):tables[10+dt];
+            deltaT=()=>stripTable.Required(reader);
+            first=()=>firstTable.Required(reader);
+            deltaS=()=>nextTable.Read(reader);
             withinStrip=()=>(int)reader.Read((flags>>2)&3);
             symbolId=()=>labels.Required(reader);
         }
