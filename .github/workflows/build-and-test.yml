@@ -32,7 +32,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 11.0.100
+          dotnet-version: 11.0.101
 
       - name: Restore tests
         run: dotnet restore test/Soenneker.Pdfs.Rasterizer.Tests/Soenneker.Pdfs.Rasterizer.Tests.csproj --verbosity minimal
@@ -69,7 +69,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 11.0.100
+          dotnet-version: 11.0.101
       - name: Pack library
         run: dotnet pack src/Soenneker.Pdfs.Rasterizer -c Release -p:BUILD_VERSION=11.0.0-smoke -o artifacts/packages
       - name: Publish Native AOT consumer
@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 11.0.100
+          dotnet-version: 11.0.101
       - name: Install browser build tools
         run: dotnet workload install wasm-tools
       - name: Pack library
