@@ -128,6 +128,31 @@ public sealed class PdfRasterizerTests
     }
 
     [Test]
+    public void DefaultTextCoverageApproachesSupersampledInvoice()
+    {
+        using var input = File.OpenRead(Path.Combine(Fixtures, "standard-helvetica.pdf"));
+        var pdf = new PdfRasterizer(input);
+        var page = pdf.RenderPage();
+        var fitted = pdf.RenderPageToSize(0, page.Width);
+        var preview = pdf.RenderPagePreview().Image;
+        if (preview == null || !preview.Pixels.Span.SequenceEqual(page.Pixels.Span) ||
+            !fitted.Pixels.Span.SequenceEqual(page.Pixels.Span))
+            throw new Exception("Expected the same text coverage for equal-size renders.");
+
+        var singleSample = pdf.RenderAntialiasedPage(samplesPerAxis: 1);
+        var reference = pdf.RenderAntialiasedPage(samplesPerAxis: 4);
+        long singleError = 0, defaultError = 0;
+        for (int i = 0; i < page.Pixels.Length; i += 3)
+        {
+            int expected = reference.Pixels.Span[i];
+            singleError += Math.Abs(singleSample.Pixels.Span[i] - expected);
+            defaultError += Math.Abs(page.Pixels.Span[i] - expected);
+        }
+        if (defaultError * 2 >= singleError)
+            throw new Exception($"Expected smoother text edges. Default error {defaultError}, single-sample error {singleError}.");
+    }
+
+    [Test]
     public void AntialiasPreservesSizeAndAddsEdgeCoverage()
     {
         using var input = File.OpenRead(Path.Combine(Fixtures, "triangle.pdf"));

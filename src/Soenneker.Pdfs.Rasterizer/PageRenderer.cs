@@ -8,7 +8,7 @@ using System.Threading;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
-internal sealed class PageRenderer(PdfDocument document, CancellationToken cancellation)
+internal sealed class PageRenderer(PdfDocument document, CancellationToken cancellation, bool antialiasText = true)
 {
     private byte[]? _groupOpacity;
     private byte[]? _groupContribution, _groupShape;
@@ -32,7 +32,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly List<List<Vector2>> _paths = new();
     private readonly Stack<List<Vector2>> _glyphContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
-    private float[]? _strokeCoverage;
+    private float[]? _outlineCoverage;
     private Dictionary<string, object> _resources = new();
     private PdfClip? _clip;
     private byte[]? _textClip, _softMask;
@@ -945,7 +945,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         long bytes = 4L * pixels;
         if (bytes > _streamBudget) throw new InvalidDataException("Soft mask exceeds render budget.");
         Spend(pixels);
-        var child = new PageRenderer(document, cancellation)
+        var child = new PageRenderer(document, cancellation, antialiasText)
         {
             _image = new RasterImage(_image.Width, _image.Height), _transform = _transform, _resources = _resources,
             _formDepth = _formDepth, _budget = _budget, _streamBudget = _streamBudget - bytes,
@@ -1259,7 +1259,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         else if (width is > 0 and < 1 && _visible && !_components.Fill.IsPattern &&
             _components.Fill.Tint?.Invisible != true && _paths.Count > 0 && _image.Width <= 32768)
-            FillFineStroke();
+            FillAntialiasedOutline();
         else if (!(cappedSegment && _paths.Count == 3 && _visible && !_components.Fill.IsPattern &&
               _components.Fill.Tint?.Invisible != true && FillThinRectangle(_paths[0])))
             Fill(false);
@@ -1270,7 +1270,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     }
 
     // Integrate horizontal coverage of the complete outline so overlapping caps and joins paint only once.
-    private void FillFineStroke()
+    private void FillAntialiasedOutline()
     {
         const int samples = 8;
         int left = _clip?.Left ?? 0, right = _clip?.Right ?? _image.Width;
@@ -1287,8 +1287,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (first >= end) return;
         Spend(_pathPoints * (1L + BitOperations.Log2((uint)_pathPoints)));
         var edges = new PdfScanEdges(_paths);
-        var area = _strokeCoverage;
-        if (area == null || area.Length < right) area = _strokeCoverage = new float[right];
+        var area = _outlineCoverage;
+        if (area == null || area.Length < right) area = _outlineCoverage = new float[right];
         for (int y = first; y < end; y++)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -1410,7 +1410,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 Fill(false,_textClip);
             }
             int paint=_style.Mode&3;
-            if (paint is 0 or 2) Fill(false);
+            if (paint is 0 or 2)
+            {
+                if (antialiasText && _visible && !_components.Fill.IsPattern && _components.Fill.Tint?.Invisible != true &&
+                    !_knockout && _paths.Count > 0 && _image.Width <= 32768)
+                    FillAntialiasedOutline();
+                else
+                    Fill(false);
+            }
             if (paint is 1 or 2)
             {
                 foreach (var path in _paths)

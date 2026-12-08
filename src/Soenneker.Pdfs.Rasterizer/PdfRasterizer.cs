@@ -126,15 +126,18 @@ public sealed class PdfRasterizer
         }
     }
 
-    /// <summary>Renders a zero-based page at the requested dots per inch.</summary>
+    /// <summary>Renders a zero-based page at the requested dots per inch with antialiased filled text.</summary>
     /// <exception cref="NotSupportedException">The page uses a feature outside the supported PDF subset.</exception>
-    public RasterImage RenderPage(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default)
+    public RasterImage RenderPage(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default) =>
+        RenderPageCore(pageIndex, dpi, true, cancellationToken);
+
+    private RasterImage RenderPageCore(int pageIndex, int dpi, bool antialiasText, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(pageIndex, PageCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpi);
         cancellationToken.ThrowIfCancellationRequested();
-        try { return new PageRenderer(_document.ForRender(cancellationToken), cancellationToken).Render(pageIndex, dpi); }
+        try { return new PageRenderer(_document.ForRender(cancellationToken), cancellationToken, antialiasText).Render(pageIndex, dpi); }
         catch (Exception error) when (IsSyntaxError(error)) { throw new InvalidDataException("Invalid PDF page.", error); }
     }
 
@@ -154,11 +157,14 @@ public sealed class PdfRasterizer
     /// If the requested raster exceeds the pixel ceiling, the preview fits within that ceiling and a 2048-pixel longest edge.
     /// Cancellation and invalid arguments propagate to the caller.</summary>
     public PdfPagePreview RenderPagePreview(int pageIndex = 0, int dpi = 72, CancellationToken cancellationToken = default) =>
-        RenderPagePreview(pageIndex, dpi, 1, cancellationToken);
+        RenderPagePreviewCore(pageIndex, dpi, 1, true, cancellationToken);
 
     /// <summary>Previews a page with one to four samples per pixel axis. Oversized intermediate rasters are fitted to
     /// the pixel ceiling and a 2048-pixel longest edge before downsampling. Inspect ReducedPageSize on the result.</summary>
-    public PdfPagePreview RenderPagePreview(int pageIndex, int dpi, int samplesPerAxis, CancellationToken cancellationToken = default)
+    public PdfPagePreview RenderPagePreview(int pageIndex, int dpi, int samplesPerAxis, CancellationToken cancellationToken = default) =>
+        RenderPagePreviewCore(pageIndex, dpi, samplesPerAxis, false, cancellationToken);
+
+    private PdfPagePreview RenderPagePreviewCore(int pageIndex, int dpi, int samplesPerAxis, bool antialiasText, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(samplesPerAxis, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(samplesPerAxis, 4);
@@ -172,7 +178,7 @@ public sealed class PdfRasterizer
         try
         {
             var document = _document.ForRender(cancellationToken, substitutions);
-            var renderer = new PageRenderer(document, cancellationToken);
+            var renderer = new PageRenderer(document, cancellationToken, antialiasText);
             var image = renderer.Render(pageIndex, dpi * samplesPerAxis, fitPreview: true);
             if (samplesPerAxis > 1) image = image.Downsample(samplesPerAxis, cancellationToken);
             return new PdfPagePreview(pageIndex, image, null, diagnostics, renderer.ReducedPageSize, renderer.UsesRgbGroupApproximation);
@@ -191,7 +197,7 @@ public sealed class PdfRasterizer
         ArgumentOutOfRangeException.ThrowIfGreaterThan(samplesPerAxis, 4);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dpi);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(dpi, int.MaxValue / samplesPerAxis);
-        var image = RenderPage(pageIndex, dpi * samplesPerAxis, cancellationToken);
+        var image = RenderPageCore(pageIndex, dpi * samplesPerAxis, false, cancellationToken);
         return samplesPerAxis == 1 ? image : image.Downsample(samplesPerAxis, cancellationToken);
     }
 

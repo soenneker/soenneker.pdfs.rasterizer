@@ -27,10 +27,11 @@ internal static class ReferenceRaster
             font.CopyTo(data);
             pdf = pdf.WithTrueTypeFont("Anchors", data.ToArray());
         }
+        // The Poppler reference files use single-sample text rasterization.
         RasterImage rendered;
         if (name.StartsWith("preview-substitute-", StringComparison.Ordinal))
         {
-            var preview = pdf.RenderPagePreview(page, dpi);
+            var preview = pdf.RenderPagePreview(page, dpi, samplesPerAxis: 1);
             if (preview.FontSubstitutions["/AbsentFace"] != (name.EndsWith("serif", StringComparison.Ordinal) ? "/Times-Italic" : "/Courier-Bold"))
                 throw new Exception("Unexpected substitute font.");
             rendered = preview.Image ?? throw new Exception(preview.Failure);
@@ -47,7 +48,7 @@ internal static class ReferenceRaster
             var second = pdf.RenderPagePreview(page, dpi, samplesPerAxis: 3);
             rendered = second.Image ?? throw new Exception(second.Failure);
         }
-        else rendered = pdf.RenderPage(page, dpi);
+        else rendered = pdf.RenderAntialiasedPage(page, dpi, samplesPerAxis: 1);
         using var golden = open(reference);
         using var unzip = new GZipStream(golden, CompressionMode.Decompress);
         using var ppm = new MemoryStream();
