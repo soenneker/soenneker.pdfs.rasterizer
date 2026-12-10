@@ -12,7 +12,7 @@
         <None Update="Fixtures/**/*.ttf;Fixtures/**/*.pdf;Fixtures/**/*.gz" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
-    <ItemGroup><PackageReference Include="TUnit" Version="1.90.6" />
+    <ItemGroup><PackageReference Include="TUnit" Version="1.91.0" />
     </ItemGroup>
 
     <ItemGroup>
