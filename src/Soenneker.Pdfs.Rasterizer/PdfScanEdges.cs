@@ -10,8 +10,11 @@ internal sealed class PdfScanEdges
     private readonly List<int> _active = [];
     private int _next;
 
-    internal PdfScanEdges(List<List<Vector2>> paths)
+    internal void Reset(List<List<Vector2>> paths)
     {
+        _next = 0;
+        _edges.Clear();
+        _active.Clear();
         foreach (var path in paths)
         {
             if (path.Count == 0) continue;

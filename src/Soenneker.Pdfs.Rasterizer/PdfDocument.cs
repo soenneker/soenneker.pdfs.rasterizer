@@ -8,6 +8,7 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class PdfDocument
 {
+    private static readonly string[] _inheritedPageKeys = ["/MediaBox", "/CropBox", "/Resources", "/Rotate"];
     private readonly byte[] _data;
     private readonly int _offsetBase;
     private readonly HashSet<int> _indexed = new();
@@ -329,14 +330,14 @@ internal sealed class PdfDocument
         }
         if (!Equals(page["/Type"], "/Pages")) throw new InvalidDataException("Unknown page tree node.");
         var defaults = new Dictionary<string, object>();
-        foreach (string key in new[] { "/MediaBox", "/CropBox", "/Resources", "/Rotate" })
+        foreach (string key in _inheritedPageKeys)
             if (page.TryGetValue(key, out var value)) defaults.Add(key, value);
         foreach (object child in ArrayValue(page["/Kids"])) Visit(child, defaults, visited, depth + 1);
     }
 
     internal Dictionary<string, object> Page(int index) => _xfaPages == null ? _pages[index] : _xfaPages[index].Page;
 
-    internal static void Reject(Dictionary<string, object> dict, params string[] keys)
+    internal static void Reject(Dictionary<string, object> dict, params ReadOnlySpan<string> keys)
     {
         foreach (string key in keys)
             if (dict.ContainsKey(key)) throw new NotSupportedException($"Unsupported PDF feature {key}.");

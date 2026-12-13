@@ -32,6 +32,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly List<List<Vector2>> _paths = new();
     private readonly Stack<List<Vector2>> _glyphContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
+    private PdfScanEdges? _scanEdges;
     private float[]? _outlineCoverage;
     private Dictionary<string, object> _resources = new();
     private PdfClip? _clip;
@@ -541,6 +542,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private static int Boundary(float coordinate, int limit) => (int)Math.Clamp(MathF.Ceiling(coordinate - .5f), 0, limit);
 
+    private PdfScanEdges PrepareScanEdges()
+    {
+        // Glyphs share the scan buffers within a page. Keep unusually large paths transient.
+        PdfScanEdges edges = _pathPoints <= 4096 ? _scanEdges ??= new PdfScanEdges() : new PdfScanEdges();
+        edges.Reset(_paths);
+        return edges;
+    }
+
     private void Fill(bool evenOdd, byte[]? coverage = null, PdfClip? target = null)
     {
         if (_paths.Count == 0 || (!_visible || _components.Fill.Tint?.Invisible==true) && coverage==null) return;
@@ -583,7 +592,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (_pathPoints >= 32 && visits > 8192)
         {
             Spend(_pathPoints * (1L + BitOperations.Log2((uint)_pathPoints)));
-            edges = new PdfScanEdges(_paths);
+            edges = PrepareScanEdges();
         }
         else Spend(visits);
         for (int row = first; row < end; row++)
@@ -1054,18 +1063,29 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
 
     private void SetDash(List<object> items, float phase)
     {
-        var pattern = items.Select(document.Number).ToArray();
-        if (pattern.Length > 256 || phase < 0 || pattern.Any(x => x < 0) || pattern.Length > 0 && pattern.All(x => x == 0))
+        if (items.Count > 256 || phase < 0)
             throw new InvalidDataException("Invalid PDF dash pattern.");
-        if ((pattern.Length & 1) != 0) pattern = [.. pattern, .. pattern];
+        bool repeat = (items.Count & 1) != 0;
+        float[] pattern = items.Count == 0 ? [] : new float[repeat ? items.Count * 2 : items.Count];
+        bool nonzero = false;
+        for (int i = 0; i < items.Count; i++)
+        {
+            float length = document.Number(items[i]);
+            if (length < 0)
+                throw new InvalidDataException("Invalid PDF dash pattern.");
+            nonzero |= length != 0;
+            pattern[i] = length;
+        }
+        if (!nonzero && items.Count != 0)
+            throw new InvalidDataException("Invalid PDF dash pattern.");
+        if (repeat) pattern.AsSpan(0, items.Count).CopyTo(pattern.AsSpan(items.Count));
         _stroke = _stroke with { Dash = pattern, Phase = phase };
     }
 
-    private IEnumerable<List<Vector2>> DashedPaths(List<Vector2> path, float[] pattern, Matrix3x2 inverse)
+    private List<List<Vector2>> DashedPaths(List<Vector2> path, float[] pattern, Matrix3x2 inverse, double phase)
     {
         if (path.Count < 2) return [];
         var pieces = new List<List<Vector2>>();
-        double phase = _stroke.Phase % pattern.Sum(x => (double)x);
         int index = 0;
         while (phase > 0 && phase >= pattern[index]) { phase -= pattern[index]; index = (index + 1) % pattern.Length; }
         double remaining = pattern[index] - phase;
@@ -1107,6 +1127,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         if (_stroke.Width < 0 || _stroke.MiterLimit < 1 || _stroke.Cap is < 0 or > 2 || _stroke.Join is < 0 or > 2)
             throw new InvalidDataException("Invalid line style.");
+        if (_paths.Count == 0)
+            return;
         var outlines = _paths.ToArray();
         ClearPath();
         // A zero-width hairline occupies one device pixel even under a scaled CTM.
@@ -1114,7 +1136,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (!Matrix3x2.Invert(matrix, out var inverse)) return;
         float radius = _stroke.Width == 0 ? .5f : _stroke.Width / 2;
 
-        void Polygon(params Vector2[] points)
+        void Polygon(params ReadOnlySpan<Vector2> points)
         {
             if (_pathPoints > 240_000) flush?.Invoke();
             Spend(points.Length);
@@ -1124,8 +1146,13 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 Vector2 a = points[i], b = points[(i + 1) % points.Length];
                 area += (double)a.X * b.Y - (double)a.Y * b.X;
             }
-            if (area < 0) Array.Reverse(points);
-            AddSubpath(points.Select(p => Vector2.Transform(p, matrix)).ToList());
+            var vertices = new List<Vector2>(points.Length);
+            for (int i = 0; i < points.Length; i++)
+            {
+                int index = area < 0 ? points.Length - 1 - i : i;
+                vertices.Add(Vector2.Transform(points[index], matrix));
+            }
+            AddSubpath(vertices);
         }
 
         float deviceRadius = radius * (new Vector2(matrix.M11, matrix.M12).Length() + new Vector2(matrix.M21, matrix.M22).Length());
@@ -1134,7 +1161,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int steps = (int)Math.Clamp(MathF.Ceiling(MathF.PI * MathF.Sqrt(deviceRadius * 2)), minimum, 512);
         void Disk(Vector2 center)
         {
-            var vertices = new Vector2[steps];
+            Span<Vector2> vertices = stackalloc Vector2[steps];
             for (int i = 0; i < steps; i++)
             {
                 var (sine, cosine) = MathF.SinCos(2 * MathF.PI * i / steps);
@@ -1143,29 +1170,48 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             Polygon(vertices);
         }
 
-        IEnumerable<List<Vector2>> strokes = outlines;
-        if (_stroke.Dash is { Length: > 0 } pattern)
+        var pattern = _stroke.Dash;
+        Matrix3x2 userSpace = default;
+        double phase = 0;
+        if (pattern is { Length: > 0 })
         {
-            if (!Matrix3x2.Invert(_transform, out var userSpace)) return;
-            strokes = outlines.SelectMany(path => DashedPaths(path, pattern, userSpace));
+            if (!Matrix3x2.Invert(_transform, out userSpace)) return;
+            double period = 0;
+            foreach (float length in pattern) period += length;
+            phase = _stroke.Phase % period;
         }
-        foreach (var path in strokes)
+        // Round joins span at most half a circle. Reuse the scratch space for every join.
+        Span<Vector2> fanBuffer = _stroke.Join == 1 ? stackalloc Vector2[(steps + 1) / 2 + 3] : default;
+        foreach (var outline in outlines)
         {
-            if (path.Count < 2) continue;
-            var points = new List<Vector2>(path.Count);
+            if (pattern is { Length: > 0 })
+            {
+                foreach (var piece in DashedPaths(outline, pattern, userSpace, phase))
+                    StrokePath(piece, fanBuffer);
+            }
+            else
+                StrokePath(outline, fanBuffer);
+        }
+
+        void StrokePath(List<Vector2> path, Span<Vector2> fanBuffer)
+        {
+            if (path.Count < 2) return;
+            Span<Vector2> points = path.Count <= 64 ? stackalloc Vector2[path.Count] : new Vector2[path.Count];
+            int count = 0;
             foreach (var device in path)
             {
                 var p = Vector2.Transform(device, inverse);
-                if (points.Count == 0 || p != points[^1]) points.Add(p);
+                if (count == 0 || p != points[count - 1]) points[count++] = p;
             }
-            if (points.Count == 1)
+            points = points[..count];
+            if (count == 1)
             {
                 if (_stroke.Cap == 1) Disk(points[0]);
-                continue;
+                return;
             }
             bool closed = points[0] == points[^1];
-            int segments = points.Count - 1;
-            var normals = new Vector2[segments];
+            int segments = points.Length - 1;
+            Span<Vector2> normals = segments <= 64 ? stackalloc Vector2[segments] : new Vector2[segments];
             for (int i = 0; i < segments; i++)
             {
                 var a = points[i];
@@ -1194,7 +1240,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     if (cross == 0) { Disk(p); continue; }
                     float sweep = MathF.Atan2(cross, Vector2.Dot(before, after));
                     int pieces = Math.Max(1, (int)MathF.Ceiling(Math.Abs(sweep) * steps / MathF.Tau));
-                    var fan = new Vector2[pieces + 2];
+                    Span<Vector2> fan = fanBuffer[..(pieces + 2)];
                     fan[0] = p;
                     fan[1] = p + before;
                     for (int j = 1; j < pieces; j++)
@@ -1286,7 +1332,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         int end = (int)Math.Clamp(MathF.Ceiling(maxY), _clip?.Top ?? 0, _clip?.Bottom ?? _image.Height);
         if (first >= end) return;
         Spend(_pathPoints * (1L + BitOperations.Log2((uint)_pathPoints)));
-        var edges = new PdfScanEdges(_paths);
+        var edges = PrepareScanEdges();
         var area = _outlineCoverage;
         if (area == null || area.Length < right) area = _outlineCoverage = new float[right];
         for (int y = first; y < end; y++)
