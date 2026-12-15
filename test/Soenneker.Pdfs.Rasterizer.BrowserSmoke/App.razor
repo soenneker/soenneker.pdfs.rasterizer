@@ -43,14 +43,6 @@
         {
             result = error.ToString();
         }
-        try
-        {
-            await JavaScript.InvokeVoidAsync("reportResult", result);
-        }
-        catch (Microsoft.JSInterop.JSException ex)
-        {
-            ex.Data["JSIdentifier"] = "reportResult";
-            throw;
-        }
+        await JavaScript.InvokeVoidAsync("reportResult", result);
     }
 }
