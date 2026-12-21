@@ -30,7 +30,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     private readonly Stack<(Matrix3x2 Matrix, int Color, PdfTextStyle Style, PdfStrokeStyle Stroke, PdfClip? Clip, byte[]? Mask, (int, int, string) Alpha, (PdfPaintSpace, PdfPaintSpace) Components, float Flatness)> _states = new();
     private int _pathPoints;
     private readonly List<List<Vector2>> _paths = new();
-    private readonly Stack<List<Vector2>> _glyphContours = new();
+    private readonly Stack<List<Vector2>> _freeContours = new();
     private readonly List<(float X, int Direction)> _fillHits = new();
     private PdfScanEdges? _scanEdges;
     private float[]? _outlineCoverage;
@@ -169,14 +169,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             else if (mark is XfaSegment segment)
             {
-                AddSubpath([Point(segment.X, y), Point(segment.X + segment.Dx, y - segment.Dy)]);
+                StartSubpath([Point(segment.X, y), Point(segment.X + segment.Dx, y - segment.Dy)]);
                 _stroke = _stroke with { Width = segment.Thickness, Color = segment.Color };
                 Stroke();
             }
             else if (mark is XfaRectangle rect)
             {
                 float right = rect.X + rect.Width, bottom = y - rect.Height;
-                AddSubpath([Point(rect.X,y), Point(right,y), Point(right,bottom), Point(rect.X,bottom), Point(rect.X,y)]);
+                StartSubpath([Point(rect.X,y), Point(right,y), Point(right,bottom), Point(rect.X,bottom), Point(rect.X,y)]);
                 if (rect.Fill is int fill) { _color = fill; Fill(false); }
                 if (rect.Thickness > 0)
                 {
@@ -217,11 +217,11 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         var args = new List<string>(6);
         string? literal = null;
         int compatibilityDepth = 0;
-        var marked=new Stack<bool>();
+        Stack<bool>? marked = null;
         void BeginMarked(object? layer)
         {
-            if (marked.Count>=256) throw new InvalidDataException("Excessive marked-content nesting.");
-            marked.Push(_visible);
+            if (marked?.Count>=256) throw new InvalidDataException("Excessive marked-content nesting.");
+            (marked ??= new()).Push(_visible);
             _visible=_visible && (layer==null || LayerVisible(layer));
         }
         float N(int i) => PdfDocument.ParseNumber(args[i]);
@@ -369,7 +369,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     if (op is "BDC" or "BMC")
                         BeginMarked(op=="BDC" && args[0]=="/OC"?document.Dictionary(_resources["/Properties"])[args[1]]:null);
                     break;
-                case "EMC": Count(0); if (!marked.TryPop(out _visible)) throw new InvalidDataException("Unbalanced marked content."); break;
+                case "EMC": Count(0); if (marked == null || !marked.TryPop(out _visible)) throw new InvalidDataException("Unbalanced marked content."); break;
                 case "q": Count(0); if (_states.Count >= 256) throw new InvalidDataException("Graphics state nesting limit exceeded."); _states.Push((_transform, _color, _style, _stroke, _clip, _softMask, _alpha, _components, _flatnessSquared)); break;
                 case "Q": Count(0); if (_states.Count <= _stateFloor || !_states.TryPop(out var state)) throw new InvalidDataException("Unbalanced Q."); (_transform, _color, _style, _stroke, _clip, _softMask, _alpha, _components, _flatnessSquared) = state; break;
                 case "cm": Count(6); _transform = new Matrix3x2(N(0), N(1), N(2), N(3), N(4), N(5)) * _transform; break;
@@ -420,9 +420,9 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 case "re":
                     Count(4);
                     float x = N(0), y = N(1), right = x + N(2), top = y + N(3);
-                    AddSubpath([Point(x, y), Point(right, y), Point(right, top), Point(x, top), Point(x, y)]);
+                    StartSubpath([Point(x, y), Point(right, y), Point(right, top), Point(x, top), Point(x, y)]);
                     break;
-                case "m": Count(2); AddSubpath([P(0)]); break;
+                case "m": Count(2); StartSubpath([P(0)]); break;
                 case "l": Count(2); LineTo(P(0)); break;
                 case "h": Count(0); LineTo(Current[0]); break;
                 case "c": Count(6); Curve(Current[^1], P(0), P(2), P(4), 0); break;
@@ -495,7 +495,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         }
         Count(0);
         if (compatibilityDepth != 0) throw new InvalidDataException("Unterminated compatibility section.");
-        if (marked.Count != 0) throw new InvalidDataException("Unbalanced marked content.");
+        if (marked is { Count: > 0 }) throw new InvalidDataException("Unbalanced marked content.");
         if (literal != null) throw new InvalidDataException("Unconsumed text operand.");
     }
 
@@ -505,6 +505,28 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         _pathPoints += count;
         if (_pathPoints > 250_000) throw new InvalidDataException("Path geometry exceeds the vertex limit.");
+    }
+
+    private List<Vector2> RentContour(int capacity)
+    {
+        if (!_freeContours.TryPop(out var vertices))
+            return new List<Vector2>(Math.Max(4, capacity));
+        vertices.EnsureCapacity(capacity);
+        return vertices;
+    }
+
+    private void ReturnContour(List<Vector2> vertices)
+    {
+        if (_freeContours.Count >= 32 || vertices.Capacity > 256) return;
+        vertices.Clear();
+        _freeContours.Push(vertices);
+    }
+
+    private void StartSubpath(ReadOnlySpan<Vector2> points)
+    {
+        var vertices = RentContour(points.Length);
+        vertices.AddRange(points);
+        AddSubpath(vertices);
     }
 
     private void AddSubpath(List<Vector2> vertices)
@@ -520,6 +542,14 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     }
 
     private void ClearPath()
+    {
+        foreach (var path in _paths)
+            ReturnContour(path);
+        ResetPath();
+    }
+
+    // Saved patterns and stroke outlines retain their vertices until consumed.
+    private void ResetPath()
     {
         _paths.Clear();
         _pathPoints = 0;
@@ -808,7 +838,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             {
                 var (lo,hi)=Box(bbox);
                 if (_paths.Count!=0) throw new InvalidDataException("Mesh clipping inside an unfinished path.");
-                AddSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y),Point(hi.X,hi.Y),Point(lo.X,hi.Y)]);
+                StartSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y),Point(hi.X,hi.Y),Point(lo.X,hi.Y)]);
                 _clipRule=false;
                 _clip=MakePendingClip();
                 ClearPath();
@@ -1130,7 +1160,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (_paths.Count == 0)
             return;
         var outlines = _paths.ToArray();
-        ClearPath();
+        ResetPath();
         // A zero-width hairline occupies one device pixel even under a scaled CTM.
         Matrix3x2 matrix = _stroke.Width == 0 ? Matrix3x2.Identity : transform;
         if (!Matrix3x2.Invert(matrix, out var inverse)) return;
@@ -1146,7 +1176,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 Vector2 a = points[i], b = points[(i + 1) % points.Length];
                 area += (double)a.X * b.Y - (double)a.Y * b.X;
             }
-            var vertices = new List<Vector2>(points.Length);
+            var vertices = RentContour(points.Length);
             for (int i = 0; i < points.Length; i++)
             {
                 int index = area < 0 ? points.Length - 1 - i : i;
@@ -1191,6 +1221,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
             else
                 StrokePath(outline, fanBuffer);
+            ReturnContour(outline);
         }
 
         void StrokePath(List<Vector2> path, Span<Vector2> fanBuffer)
@@ -1421,7 +1452,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 void Move(Vector2 p)
                 {
                     Spend(1);
-                    if (!_glyphContours.TryPop(out var contour)) contour = new List<Vector2>(8);
+                    var contour = RentContour(8);
                     contour.Add(Map(p));
                     AddSubpath(contour);
                 }
@@ -1469,12 +1500,6 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 foreach (var path in _paths)
                     if (path.Count>1 && path[^1]!=path[0]) path.Add(path[0]);
                 Stroke();
-            }
-            else foreach (var path in _paths)
-            {
-                if (_glyphContours.Count >= 32 || path.Capacity > 256) continue;
-                path.Clear();
-                _glyphContours.Push(path);
             }
             ClearPath();
             float advance = (font.Vertical ? vertical.Advance : font.Width(code)) / 1000 * _style.Size + _style.CharacterSpacing;
@@ -1589,7 +1614,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             if (alignment!=Vector2.Clamp(alignment,Vector2.Zero,Vector2.One)) throw new InvalidDataException("Invalid icon alignment.");
         }
         var saved=(_transform,_clip);
-        AddSubpath([Point(lower.X,lower.Y),Point(upper.X,lower.Y),Point(upper.X,upper.Y),Point(lower.X,upper.Y)]);
+        StartSubpath([Point(lower.X,lower.Y),Point(upper.X,lower.Y),Point(upper.X,upper.Y),Point(lower.X,upper.Y)]);
         _clipRule=false;
         _clip=MakePendingClip();
         ClearPath();
@@ -1662,7 +1687,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (widget.TryGetValue("/CA",out var opacity)) _alpha.Fill=_alpha.Stroke=(int)Math.Round(255*Math.Clamp(document.Number(opacity),0,1));
         _components = (new(1), new(1));
         void Rect(Vector2 min, Vector2 max) =>
-            AddSubpath([Point(min.X,min.Y), Point(max.X,min.Y), Point(max.X,max.Y), Point(min.X,max.Y), Point(min.X,min.Y)]);
+            StartSubpath([Point(min.X,min.Y), Point(max.X,min.Y), Point(max.X,max.Y), Point(min.X,max.Y), Point(min.X,min.Y)]);
         Rect(lo,hi);
         _clipRule = false;
         _clip = MakePendingClip();
@@ -1696,7 +1721,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             Vector2 At(float x,float y)=>Point(center.X+x*radius,center.Y+y*radius);
             const float k=.55228475f;
-            AddSubpath([At(1,0)]);
+            StartSubpath([At(1,0)]);
             Curve(Current[^1],At(1,k),At(k,1),At(0,1),0);
             Curve(Current[^1],At(-k,1),At(-1,k),At(-1,0),0);
             Curve(Current[^1],At(-1,-k),At(-k,-1),At(0,-1),0);
@@ -1735,7 +1760,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 _stroke = new(Color(bc.Select(document.Number).ToArray()), border, 0, 0, 10);
                 if (dash!=null) SetDash(dash,0);
                 if (borderKind=="/U")
-                    AddSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y)]);
+                    StartSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y)]);
                 else if (borderKind is "/S" or "/D")
                     Outline(lo + new Vector2(border / 2), hi - new Vector2(border / 2));
                 else if (borderKind is not ("/B" or "/I")) throw new InvalidDataException("Invalid widget border style.");
@@ -1748,10 +1773,10 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     int light=dark+0x808080;
                     bool inset=borderKind=="/I";
                     _color=inset?dark:light;
-                    AddSubpath([Point(a.X,a.Y),Point(a.X,b.Y),Point(b.X,b.Y),Point(b.X-w,b.Y-w),Point(a.X+w,b.Y-w),Point(a.X+w,a.Y+w)]);
+                    StartSubpath([Point(a.X,a.Y),Point(a.X,b.Y),Point(b.X,b.Y),Point(b.X-w,b.Y-w),Point(a.X+w,b.Y-w),Point(a.X+w,a.Y+w)]);
                     Fill(false);ClearPath();
                     _color=inset?light:dark;
-                    AddSubpath([Point(a.X,a.Y),Point(b.X,a.Y),Point(b.X,b.Y),Point(b.X-w,b.Y-w),Point(b.X-w,a.Y+w),Point(a.X+w,a.Y+w)]);
+                    StartSubpath([Point(a.X,a.Y),Point(b.X,a.Y),Point(b.X,b.Y),Point(b.X-w,b.Y-w),Point(b.X-w,a.Y+w),Point(a.X+w,a.Y+w)]);
                     Fill(false);ClearPath();
                     border*=2;
                 }
@@ -1984,7 +2009,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             }
         }
         _clipRule=false;
-        AddSubpath([Point(lo.X+border,lo.Y+border),Point(hi.X-border,lo.Y+border),Point(hi.X-border,hi.Y-border),Point(lo.X+border,hi.Y-border)]);
+        StartSubpath([Point(lo.X+border,lo.Y+border),Point(hi.X-border,lo.Y+border),Point(hi.X-border,hi.Y-border),Point(lo.X+border,hi.Y-border)]);
         _clip=MakePendingClip();
         ClearPath();
         float top=hi.Y-margin-border;
@@ -2019,7 +2044,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 void Decorate(float offset)
                 {
                     float bottom=y+offset,upper=bottom+g.Size*.06f;
-                    AddSubpath([Point(x,bottom),Point(x+g.Width,bottom),Point(x+g.Width,upper),Point(x,upper)]);
+                    StartSubpath([Point(x,bottom),Point(x+g.Width,bottom),Point(x+g.Width,upper),Point(x,upper)]);
                     Fill(false);ClearPath();
                 }
                 if (g.Style.Underline) Decorate(-g.Size*.13f);
@@ -2049,7 +2074,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _alpha = (255, 255, "/Normal");
         if (annotation.TryGetValue("/CA", out var opacity))
             _alpha.Fill = _alpha.Stroke = (int)MathF.Round(255 * Math.Clamp(document.Number(opacity), 0, 1));
-        AddSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y)]);
+        StartSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y)]);
         _clipRule = false;
         _clip = MakePendingClip();
         ClearPath();
@@ -2097,7 +2122,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             var coords = document.ArrayValue(entry);
             if (coords.Count < 4 || coords.Count % 2 != 0) throw new InvalidDataException("Invalid annotation vertices.");
-            AddSubpath([Point(document.Number(coords[0]), document.Number(coords[1]))]);
+            StartSubpath([Point(document.Number(coords[0]), document.Number(coords[1]))]);
             for (int i = 2; i < coords.Count; i += 2) LineTo(Point(document.Number(coords[i]), document.Number(coords[i + 1])));
             if (closed) LineTo(Current[0]);
         }
@@ -2123,7 +2148,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 if (Equals(subtype,"/Highlight"))
                 {
                     var cap=direction*(height*.25f);
-                    AddSubpath([Map(a),Map(b)]);
+                    StartSubpath([Map(a),Map(b)]);
                     Curve(Current[^1],Map(b+cap),Map(d+cap),Map(d),0);
                     LineTo(Map(c));
                     Curve(Current[^1],Map(c-cap),Map(a-cap),Map(a),0);
@@ -2135,7 +2160,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                     if (step<=0 || length/step>100000) throw new InvalidDataException("Markup wave exceeds path limit.");
                     int segments=(int)MathF.Ceiling(length/step);
                     Vector2 up=(a-c)*.15f;
-                    AddSubpath([Map(c+up)]);
+                    StartSubpath([Map(c+up)]);
                     for (int j=1; j<=segments; j++)
                     {
                         float position=Math.Min(j*step,length);
@@ -2147,7 +2172,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 else
                 {
                     bool middle=Equals(subtype,"/StrikeOut");
-                    AddSubpath([Map(middle?(a+c)/2:c), Map(middle?(b+d)/2:d)]);
+                    StartSubpath([Map(middle?(a+c)/2:c), Map(middle?(b+d)/2:d)]);
                     Stroke();
                 }
                 ClearPath();
@@ -2176,18 +2201,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 var radius = (hi - lo) / 2;
                 Vector2 At(float x, float y) => Point(center.X + x * radius.X, center.Y + y * radius.Y);
                 const float k = .55228475f;
-                AddSubpath([At(1, 0)]);
+                StartSubpath([At(1, 0)]);
                 Curve(Current[^1], At(1, k), At(k, 1), At(0, 1), 0);
                 Curve(Current[^1], At(-k, 1), At(-1, k), At(-1, 0), 0);
                 Curve(Current[^1], At(-1, -k), At(-k, -1), At(0, -1), 0);
                 Curve(Current[^1], At(k, -1), At(1, -k), At(1, 0), 0);
             }
-            else if (underline) AddSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y)]);
+            else if (underline) StartSubpath([Point(lo.X,lo.Y),Point(hi.X,lo.Y)]);
             else if (radiusX>0 && radiusY>0)
             {
                 float rx=Math.Min(radiusX,(hi.X-lo.X)/2),ry=Math.Min(radiusY,(hi.Y-lo.Y)/2);
                 const float k=.55228475f;
-                AddSubpath([Point(lo.X+rx,lo.Y),Point(hi.X-rx,lo.Y)]);
+                StartSubpath([Point(lo.X+rx,lo.Y),Point(hi.X-rx,lo.Y)]);
                 Curve(Current[^1],Point(hi.X-rx+k*rx,lo.Y),Point(hi.X,lo.Y+ry-k*ry),Point(hi.X,lo.Y+ry),0);
                 LineTo(Point(hi.X,hi.Y-ry));
                 Curve(Current[^1],Point(hi.X,hi.Y-ry+k*ry),Point(hi.X-rx+k*rx,hi.Y),Point(hi.X-rx,hi.Y),0);
@@ -2196,7 +2221,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
                 LineTo(Point(lo.X,lo.Y+ry));
                 Curve(Current[^1],Point(lo.X,lo.Y+ry-k*ry),Point(lo.X+rx-k*rx,lo.Y),Current[0],0);
             }
-            else AddSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y), Point(lo.X, lo.Y)]);
+            else StartSubpath([Point(lo.X, lo.Y), Point(hi.X, lo.Y), Point(hi.X, hi.Y), Point(lo.X, hi.Y), Point(lo.X, lo.Y)]);
         }
         else if (subtype is "/Ink")
         {
@@ -2216,8 +2241,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             normal*=Math.Sign(leader);
             float length=Math.Abs(leader);
             Vector2 Map(Vector2 pt)=>Vector2.Transform(pt,_transform);
-            AddSubpath([Map(a+normal*(length+offset)),Map(b+normal*(length+offset))]);
-            foreach (var pt in new[]{a,b}) AddSubpath([Map(pt+normal*offset),Map(pt+normal*(length+extension+offset))]);
+            StartSubpath([Map(a+normal*(length+offset)),Map(b+normal*(length+offset))]);
+            foreach (var pt in new[]{a,b}) StartSubpath([Map(pt+normal*offset),Map(pt+normal*(length+extension+offset))]);
         }
         else Path(annotation[subtype is "/Line" ? "/L" : "/Vertices"], subtype is "/Polygon");
         if (fill.HasValue && subtype is ("/Circle" or "/Square" or "/Polygon")) { _color = fill.Value; Fill(false); }
@@ -2257,18 +2282,18 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         {
             case "/OpenArrow": case "/ROpenArrow": closed=false;goto case "/ClosedArrow";
             case "/ClosedArrow": case "/RClosedArrow":
-                AddSubpath([P(2,-1.1547f),P(0,0),P(2,1.1547f)]);break;
-            case "/Square": AddSubpath([P(-1,-1),P(1,-1),P(1,1),P(-1,1)]);break;
-            case "/Diamond": AddSubpath([P(-1,0),P(0,-1),P(1,0),P(0,1)]);break;
+                StartSubpath([P(2,-1.1547f),P(0,0),P(2,1.1547f)]);break;
+            case "/Square": StartSubpath([P(-1,-1),P(1,-1),P(1,1),P(-1,1)]);break;
+            case "/Diamond": StartSubpath([P(-1,0),P(0,-1),P(1,0),P(0,1)]);break;
             case "/Circle":
                 const float k=.55228475f;
-                AddSubpath([P(1,0)]);
+                StartSubpath([P(1,0)]);
                 Curve(Current[^1],P(1,k),P(k,1),P(0,1),0);
                 Curve(Current[^1],P(-k,1),P(-1,k),P(-1,0),0);
                 Curve(Current[^1],P(-1,-k),P(-k,-1),P(0,-1),0);
                 Curve(Current[^1],P(k,-1),P(1,-k),P(1,0),0);break;
-            case "/Butt": closed=false;AddSubpath([P(0,-1),P(0,1)]);break;
-            case "/Slash": closed=false;AddSubpath([P(-.55f,-1),P(.55f,1)]);break;
+            case "/Butt": closed=false;StartSubpath([P(0,-1),P(0,1)]);break;
+            case "/Slash": closed=false;StartSubpath([P(-.55f,-1),P(.55f,1)]);break;
             default: throw new InvalidDataException("Invalid line ending style.");
         }
         if (closed)
@@ -2358,7 +2383,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         if (!glyph)
         {
             var (min, max) = Box(header["/BBox"]);
-            AddSubpath([Point(min.X, min.Y), Point(max.X, min.Y), Point(max.X, max.Y), Point(min.X, max.Y)]);
+            StartSubpath([Point(min.X, min.Y), Point(max.X, min.Y), Point(max.X, max.Y), Point(min.X, max.Y)]);
             _clipRule = false;
             _clip = MakePendingClip();
             ClearPath();
@@ -2535,7 +2560,7 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
         _stroke = _stroke with { Color = _color };
         _inText = false;
         _clipRule = null;
-        ClearPath();
+        ResetPath();
         for (int y = y0; y < y1; y++)
             for (int x = x0; x < x1; x++)
             {
@@ -2766,7 +2791,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
     {
         // For an axis-aligned image the source column is independent of the destination row.
         // Use the same pixel centers and rounding as the general sampler.
-        var columns = new int[right - left];
+        int columnCount = right - left;
+        Span<int> columns = (uint)columnCount <= 256 ? stackalloc int[columnCount] : new int[columnCount];
         for (int x = left; x < right; x++)
         {
             float u = Vector2.Transform(new(x + .5f, top + .5f), inverse).X;

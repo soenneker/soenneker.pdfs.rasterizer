@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Frozen;
+using System.Linq;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -8,6 +10,10 @@ namespace Soenneker.Pdfs.Rasterizer;
 
 internal sealed class PdfCalculator
 {
+    private static readonly FrozenDictionary<string, CalculatorOp> Operators = Enum.GetValues<CalculatorOp>()
+        .Where(static op => op >= CalculatorOp.Abs)
+        .ToFrozenDictionary(static op => op.ToString().ToLowerInvariant(), StringComparer.Ordinal);
+
     private readonly CalculatorInstruction[] _instructions;
     private readonly PdfParseBudget _budget;
 
@@ -64,8 +70,7 @@ internal sealed class PdfCalculator
                 else if (double.TryParse(token, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
                              CultureInfo.InvariantCulture, out double number) && double.IsFinite(number))
                     instructions.Add(new(CalculatorOp.Real, number));
-                else if (Enum.TryParse<CalculatorOp>(token, true, out var op) && op >= CalculatorOp.Abs &&
-                         token == op.ToString().ToLowerInvariant()) instructions.Add(new(op));
+                else if (Operators.TryGetValue(token, out var op)) instructions.Add(new(op));
                 else throw new InvalidDataException("Invalid calculator instruction.");
             }
         }

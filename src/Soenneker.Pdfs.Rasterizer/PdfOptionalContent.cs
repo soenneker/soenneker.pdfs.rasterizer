@@ -11,6 +11,12 @@ internal sealed class PdfOptionalContent
     internal static PdfOptionalContent Unconfigured { get; } = new();
     private PdfOptionalContent() { }
 
+    private static ReadOnlySpan<char> PrimaryLanguage(string tag)
+    {
+        int separator = tag.IndexOf('-');
+        return separator < 0 ? tag.AsSpan() : tag.AsSpan(0, separator);
+    }
+
     internal PdfOptionalContent(PdfDocument document,Dictionary<string,object> properties,PdfLayerView context)
     {
         var config=document.Dictionary(properties["/D"]);
@@ -98,7 +104,7 @@ internal sealed class PdfOptionalContent
                         case "/Language" when context.Language!=null:
                             var language=languages[id];
                             recommendation=exact?string.Equals(language.Tag,context.Language,StringComparison.OrdinalIgnoreCase):
-                                language.Preferred && string.Equals(language.Tag.Split('-')[0],context.Language.Split('-')[0],StringComparison.OrdinalIgnoreCase);
+                                language.Preferred && PrimaryLanguage(language.Tag).Equals(PrimaryLanguage(context.Language), StringComparison.OrdinalIgnoreCase);
                             break;
                         case "/User":
                             string? subject=spec.GetValueOrDefault("/Type") switch

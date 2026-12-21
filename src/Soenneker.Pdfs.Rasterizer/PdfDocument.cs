@@ -309,7 +309,9 @@ internal sealed class PdfDocument
     internal List<object> ArrayValue(object value) => (List<object>)Resolve(value);
     internal float Number(object value) => ParseNumber((string)Resolve(value));
 
-    internal static float ParseNumber(string token)
+    internal static float ParseNumber(string token) => ParseNumber(token.AsSpan());
+
+    internal static float ParseNumber(ReadOnlySpan<char> token)
     {
         float number = float.Parse(token, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture);
         if (!float.IsFinite(number)) throw new InvalidDataException("Expected a finite PDF number.");

@@ -11,10 +11,11 @@ namespace Soenneker.Pdfs.Rasterizer;
 /// <summary>Opens a PDF and rasterizes supported graphical page content into RGB images.</summary>
 public sealed class PdfRasterizer
 {
+    private static readonly PdfRasterizerLimits DefaultLimits = new();
     private readonly PdfDocument _document;
 
     /// <summary>Reads a PDF from the current stream position. The caller retains ownership of the stream.</summary>
-    public PdfRasterizer(Stream input) : this(input, new PdfRasterizerLimits()) { }
+    public PdfRasterizer(Stream input) : this(input, DefaultLimits) { }
 
     /// <summary>Opens a document with explicit resource ceilings and cooperative cancellation.</summary>
     public PdfRasterizer(Stream input, PdfRasterizerLimits limits, CancellationToken cancellationToken = default)
@@ -33,7 +34,7 @@ public sealed class PdfRasterizer
     public static async Task<PdfRasterizer> OpenAsync(Stream input, PdfRasterizerLimits? limits = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
-        limits ??= new PdfRasterizerLimits();
+        limits ??= DefaultLimits;
         limits.Validate();
         using var bytes = CreateInputBuffer(input, limits, cancellationToken);
         // A seekable stream normally fits the preallocated document buffer exactly.

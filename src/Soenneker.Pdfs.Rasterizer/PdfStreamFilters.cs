@@ -20,32 +20,36 @@ internal static class PdfStreamFilters
             Charge(ref remaining, data.Length);
             return data.ToArray();
         }
-        var filters = document.Resolve(entry) as List<object> ?? [entry];
-        if (filters.Count is 0 or > 4) throw new NotSupportedException("Unsupported PDF filter chain length.");
-        var parameters = new List<object>();
+        var filters = document.Resolve(entry) as List<object>;
+        int filterCount = filters?.Count ?? 1;
+        if (filterCount is 0 or > 4) throw new NotSupportedException("Unsupported PDF filter chain length.");
+
+        List<object>? parameters = null;
         if (header.TryGetValue("/DecodeParms", out var options))
         {
-            parameters = document.Resolve(options) as List<object> ?? [options];
-            if (parameters.Count != filters.Count) throw new InvalidDataException("Filter parameter count mismatch.");
+            parameters = document.Resolve(options) as List<object>;
+            if ((parameters?.Count ?? 1) != filterCount) throw new InvalidDataException("Filter parameter count mismatch.");
         }
 
         byte[] decoded = [];
-        foreach (var (index, filter) in System.Linq.Enumerable.Index(filters))
+        for (int index = 0; index < filterCount; index++)
         {
             cancellation.ThrowIfCancellationRequested();
+            object filter = filters == null ? entry : filters[index];
+            object? parameter = parameters == null ? options : parameters[index];
             switch (document.Resolve(filter))
             {
                 case "/ASCIIHexDecode": decoded = PdfLegacyFilters.Hex(data.Span, remaining, cancellation); break;
                 case "/RunLengthDecode": decoded = PdfLegacyFilters.RunLength(data.Span, remaining, cancellation); break;
                 case "/LZWDecode":
                     int earlyChange = 1;
-                    if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
-                        document.Dictionary(parameters[index]).TryGetValue("/EarlyChange", out var early))
+                    if (parameter != null && document.Resolve(parameter) is not "null" &&
+                        document.Dictionary(parameter).TryGetValue("/EarlyChange", out var early))
                         earlyChange = int.Parse((string)document.Resolve(early), System.Globalization.CultureInfo.InvariantCulture);
                     decoded = PdfLegacyFilters.Lzw(data.Span, earlyChange, remaining, cancellation);
                     break;
                 case "/FlateDecode" when index == 0 && decodedFirstFilter != null:
-                case "/CCITTFaxDecode" when filters.Count == 1 && decodedFirstFilter != null:
+                case "/CCITTFaxDecode" when filterCount == 1 && decodedFirstFilter != null:
                     decoded = decodedFirstFilter;
                     break;
                 case "/FlateDecode":
@@ -54,8 +58,8 @@ internal static class PdfStreamFilters
                     using (var inflater = new ZLibStream(source, CompressionMode.Decompress))
                     {
                         int? expected = null;
-                        if (index == filters.Count - 1 && Equals(header.GetValueOrDefault("/Subtype"), "/Image") &&
-                            (parameters.Count == 0 || document.Resolve(parameters[index]) is "null"))
+                        if (index == filterCount - 1 && Equals(header.GetValueOrDefault("/Subtype"), "/Image") &&
+                            (parameter == null || document.Resolve(parameter) is "null"))
                         {
                             expected = ImageSampleLength(document, header);
                         }
@@ -63,11 +67,11 @@ internal static class PdfStreamFilters
                     }
                     break;
                 case "/JBIG2Decode":
-                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filterCount - 1)
                         throw new NotSupportedException("JBIG2 decoding requires a final image filter.");
                     byte[] globals = [];
-                    if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
-                        document.Dictionary(parameters[index]).TryGetValue("/JBIG2Globals", out var shared))
+                    if (parameter != null && document.Resolve(parameter) is not "null" &&
+                        document.Dictionary(parameter).TryGetValue("/JBIG2Globals", out var shared))
                     {
                         var globalHeader = document.Dictionary(shared);
                         if (globalHeader.ContainsKey("/Subtype")) throw new InvalidDataException("Invalid JBIG2 global stream subtype.");
@@ -77,14 +81,14 @@ internal static class PdfStreamFilters
                         checked((int)document.Number(header["/Height"])), remaining, cancellation, globals);
                     break;
                 case "/CCITTFaxDecode":
-                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filterCount - 1)
                         throw new NotSupportedException("Fax decoding requires an image XObject.");
-                    var faxOptions = parameters.Count == 0 || document.Resolve(parameters[index]) is "null"
-                        ? new Dictionary<string, object>() : document.Dictionary(parameters[index]);
+                    var faxOptions = parameter == null || document.Resolve(parameter) is "null"
+                        ? new Dictionary<string, object>() : document.Dictionary(parameter);
                     decoded = new FaxDecoder(data, cancellation).Decode(document, header, faxOptions, remaining);
                     break;
                 case "/JPXDecode":
-                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filterCount - 1)
                         throw new NotSupportedException("JPX decoding requires a final image filter.");
                     var jpx = new JpxDecoder(checked((int)document.Number(header["/Width"])), checked((int)document.Number(header["/Height"])), remaining, cancellation);
                     int maskMode=header.TryGetValue("/SMaskInData",out var embeddedMask)?checked((int)document.Number(embeddedMask)):0;
@@ -103,13 +107,13 @@ internal static class PdfStreamFilters
                     header["/BitsPerComponent"] = jpx.SampleBits.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     break;
                 case "/DCTDecode":
-                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filters.Count - 1)
+                    if (!Equals(header.GetValueOrDefault("/Subtype"), "/Image") || index != filterCount - 1)
                         throw new NotSupportedException("DCTDecode is supported as the final image filter.");
                     int width = checked((int)document.Number(header["/Width"])), height = checked((int)document.Number(header["/Height"]));
                     int channels = PdfSampledImage.ChannelCount(document, document.Resolve(header["/ColorSpace"]));
                     int? transform = null;
-                    if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null" &&
-                        document.Dictionary(parameters[index]).TryGetValue("/ColorTransform", out var colorTransform))
+                    if (parameter != null && document.Resolve(parameter) is not "null" &&
+                        document.Dictionary(parameter).TryGetValue("/ColorTransform", out var colorTransform))
                         transform = checked((int)document.Number(colorTransform));
                     var jpeg = new JpegDecoder(data, width, height, channels, remaining, cancellation, reduceJpeg);
                     decoded = jpeg.Decode(transform);
@@ -125,8 +129,8 @@ internal static class PdfStreamFilters
                 default: throw new NotSupportedException($"Unsupported PDF stream filter {filter}.");
             }
             Charge(ref remaining, decoded.Length);
-            if (parameters.Count > 0 && document.Resolve(parameters[index]) is not "null")
-                decoded = Predictor(document, document.Dictionary(parameters[index]), decoded, cancellation);
+            if (parameter != null && document.Resolve(parameter) is not "null")
+                decoded = Predictor(document, document.Dictionary(parameter), decoded, cancellation);
             data = decoded;
         }
         return decoded;

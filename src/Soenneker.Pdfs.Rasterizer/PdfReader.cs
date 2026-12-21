@@ -21,6 +21,16 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
     private static readonly SearchValues<byte> TokenDelimiters = SearchValues.Create("\0\t\n\f\r ()<>[]{}/%"u8);
     private static readonly SearchValues<byte> StringSpecials = SearchValues.Create("()\\\r"u8);
 
+    private static readonly string[] SingleTokens = CreateSingleTokens();
+
+    private static string[] CreateSingleTokens()
+    {
+        var tokens = new string[128];
+        for (int i = 0; i < tokens.Length; i++)
+            tokens[i] = ((char)i).ToString();
+        return tokens;
+    }
+
     internal string Token()
     {
         int entry = Position;
@@ -47,7 +57,23 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
             if (Position - start > 65536) throw new InvalidDataException("PDF token exceeds 64 KiB.");
         }
         budget.Scan(Position - entry);
-        string token = Encoding.Latin1.GetString(data, start, Position - start);
+        int length = Position - start;
+        if (length == 1 && first < SingleTokens.Length) return SingleTokens[first];
+        if (length == 2)
+        {
+            byte second = data[start + 1];
+            if (first is >= (byte)'1' and <= (byte)'9' && char.IsAsciiDigit((char)second))
+                return ((first - '0') * 10 + second - '0').ToString(CultureInfo.InvariantCulture);
+            string? common = ((char)first, (char)second) switch
+            {
+                ('<', '<') => "<<", ('>', '>') => ">>", ('r', 'e') => "re", ('r', 'g') => "rg",
+                ('B', 'T') => "BT", ('E', 'T') => "ET", ('T', 'f') => "Tf", ('T', 'j') => "Tj",
+                ('T', 'J') => "TJ", ('T', 'd') => "Td", ('T', 'm') => "Tm", ('D', 'o') => "Do",
+                ('c', 'm') => "cm", ('g', 's') => "gs", _ => null
+            };
+            if (common != null) return common;
+        }
+        string token = Encoding.Latin1.GetString(data, start, length);
         return first == '/' && token.Contains('#') ? DecodeName(token) : token;
     }
 
@@ -201,10 +227,9 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
             var items = new List<object>();
             while (true)
             {
-                int mark = Position;
-                if (Token() == "]") return items;
-                Position = mark;
-                items.Add(Value(depth + 1));
+                string item = Token();
+                if (item == "]") return items;
+                items.Add(Value(depth + 1, item));
             }
         }
         if (token is "(" or "<")
