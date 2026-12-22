@@ -2003,8 +2003,8 @@ internal sealed class PageRenderer(PdfDocument document, CancellationToken cance
             else
             {
                 int length=char.IsSurrogatePair(text,i)?2:1;
-                char token=face.Encoding.Encode(text.Substring(i,length),false)[0];
-                glyphs[i]=(style,face.Name,size,face.Encoding.Bytes(token.ToString()),face.Encoding.Width(token)*size/1000);
+                char token=face.Encoding.EncodeGlyph(text.AsSpan(i,length));
+                glyphs[i]=(style,face.Name,size,face.Encoding.Bytes(token),face.Encoding.Width(token)*size/1000);
                 if (length==2) glyphs[++i]=(style,face.Name,size,"",0);
             }
         }
