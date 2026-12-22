@@ -203,7 +203,7 @@ internal static class PdfStreamFilters
 
     private static byte[] Ascii85(ReadOnlySpan<byte> data, long limit, CancellationToken cancellation)
     {
-        using var output = new MemoryStream();
+        using var output = new PdfByteBuffer(stackalloc byte[512]);
         ulong value = 0;
         int digits = 0;
         for (int i = 0; i < data.Length; i++)
@@ -217,28 +217,21 @@ internal static class PdfStreamFilters
                 if (digits > 1)
                 {
                     for (int j = digits; j < 5; j++) value = value * 85 + 84;
-                    WriteGroup(output, value, digits - 1, limit);
+                    output.WriteAscii85Group(value, digits - 1, limit);
                 }
-                return output.ToArray();
+                return output.Written.ToArray();
             }
-            if (c == 'z' && digits == 0) { WriteGroup(output, 0, 4, limit); continue; }
+            if (c == 'z' && digits == 0) { output.WriteAscii85Group(0, 4, limit); continue; }
             if (c < '!' || c > 'u') throw new InvalidDataException("Invalid ASCII85 character.");
             value = value * 85 + c - 33u;
             if (++digits == 5)
             {
-                WriteGroup(output, value, 4, limit);
+                output.WriteAscii85Group(value, 4, limit);
                 value = 0;
                 digits = 0;
             }
         }
         throw new InvalidDataException("Missing ASCII85 end marker.");
-    }
-
-    private static void WriteGroup(Stream output, ulong value, int count, long limit)
-    {
-        if (output.Length + count > Math.Min(limit, 64 * 1024 * 1024)) throw new InvalidDataException("ASCII85 stream exceeds limit.");
-        if (value > uint.MaxValue) throw new InvalidDataException("Invalid ASCII85 group.");
-        for (int i = 0; i < count; i++) output.WriteByte((byte)(value >> (24 - i * 8)));
     }
 
     private static byte[] Predictor(PdfDocument document, Dictionary<string, object> values, byte[] input, CancellationToken cancellation)

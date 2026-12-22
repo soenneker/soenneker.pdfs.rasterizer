@@ -93,7 +93,6 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
 
     internal string ReadString(string token)
     {
-        int start = Position;
         // Plain literal strings can be decoded directly from the PDF. Keep
         // lookahead local so the normal scan accounting still applies to long strings.
         if (token == "(")
@@ -108,9 +107,25 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
                 return Encoding.Latin1.GetString(prefix[..special]);
             }
         }
-        using var bytes = new MemoryStream();
+        return ReadEncodedString(token);
+    }
+
+    private string ReadEncodedString(string token)
+    {
+        int start = Position;
+        using var bytes = new PdfByteBuffer(stackalloc byte[256]);
         if (token == "<")
         {
+            // Decode contiguous pairs in blocks. Resume scalar parsing at the first
+            // block containing whitespace, a terminator, or a malformed digit.
+            const int block = 256;
+            while (_end - Position >= block && Position - start <= 4 * 1024 * 1024 - block &&
+                   bytes.TryWriteHexBlock(data.AsSpan(Position, block)))
+            {
+                if (4096 - (Position & 4095) < block || (Position & 4095) == 0) budget.Scan(4096);
+                Position += block;
+            }
+
             int high = -1;
             while (Position < _end)
             {
@@ -120,7 +135,7 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
                 if (c == '>')
                 {
                     if (high >= 0) bytes.WriteByte((byte)(high << 4));
-                    return Encoding.Latin1.GetString(bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
+                    return Encoding.Latin1.GetString(bytes.Written);
                 }
                 if (Space(c)) continue;
                 int digit = System.Uri.FromHex((char)c);
@@ -137,7 +152,7 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
                 if ((Position & 4095) == 0) budget.Scan(4096);
                 byte c = data[Position++];
                 if (c == '(') level++;
-                else if (c == ')' && --level == 0) return Encoding.Latin1.GetString(bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
+                else if (c == ')' && --level == 0) return Encoding.Latin1.GetString(bytes.Written);
                 if (c == '\\')
                 {
                     if (Position == _end) break;
