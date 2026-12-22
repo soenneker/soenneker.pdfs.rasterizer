@@ -5,7 +5,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
-using System.Text;
 
 namespace Soenneker.Pdfs.Rasterizer;
 
@@ -215,6 +214,34 @@ internal sealed class CffFont
         return result;
     }
 
+    private static double ReadReal(ReadOnlySpan<byte> data, ref int index)
+    {
+        // Each byte can expand to two E- sequences before the length check.
+        Span<char> text = stackalloc char[64 + 4];
+        int length = 0;
+        while (true)
+        {
+            int pair = data[index++];
+            for (int shift = 4; shift >= 0; shift -= 4)
+            {
+                int digit = (pair >> shift) & 15;
+                if (digit == 15)
+                    break;
+                if (digit == 13)
+                    throw new InvalidDataException("Invalid CFF real.");
+
+                text[length++] = digit switch { 10 => '.', 11 or 12 => 'E', 14 => '-', _ => (char)('0' + digit) };
+                if (digit == 12)
+                    text[length++] = '-';
+            }
+
+            if (length > 64)
+                throw new InvalidDataException("Oversized CFF real.");
+            if ((pair >> 4) == 15 || (pair & 15) == 15)
+                return double.Parse(text[..length], CultureInfo.InvariantCulture);
+        }
+    }
+
     private static Dictionary<int, double[]> Dictionary(ReadOnlySpan<byte> data)
     {
         var values = new List<double>();
@@ -230,20 +257,7 @@ internal sealed class CffFont
             if (values.Count >= 48) throw new InvalidDataException("CFF DICT stack overflow.");
             if (op == 30)
             {
-                var text = new StringBuilder();
-                bool end = false;
-                while (!end)
-                {
-                    int pair = data[i++];
-                    for (int shift = 4; shift >= 0; shift -= 4)
-                    {
-                        int n = (pair >> shift) & 15;
-                        if (n == 15) { end = true; break; }
-                        text.Append(n switch { 10 => ".", 11 => "E", 12 => "E-", 14 => "-", 13 => throw new InvalidDataException("Invalid CFF real."), _ => n.ToString(CultureInfo.InvariantCulture) });
-                    }
-                    if (text.Length > 64) throw new InvalidDataException("Oversized CFF real.");
-                }
-                values.Add(double.Parse(text.ToString(), CultureInfo.InvariantCulture));
+                values.Add(ReadReal(data, ref i));
             }
             else if (op == 29) { values.Add(BinaryPrimitives.ReadInt32BigEndian(data[i..])); i += 4; }
             else values.Add(Number(op, data, ref i));

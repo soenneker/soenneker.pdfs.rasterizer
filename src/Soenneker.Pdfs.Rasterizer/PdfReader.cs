@@ -73,22 +73,59 @@ internal sealed class PdfReader(byte[] data, PdfParseBudget budget, int position
             };
             if (common != null) return common;
         }
-        string token = Encoding.Latin1.GetString(data, start, length);
-        return first == '/' && token.Contains('#') ? DecodeName(token) : token;
+        if (first == '/')
+        {
+            ReadOnlySpan<byte> token = data.AsSpan(start, length);
+            int escape = token.IndexOf((byte)'#');
+            if (escape >= 0)
+                return DecodeName(token, escape);
+        }
+
+        return Encoding.Latin1.GetString(data, start, length);
     }
 
-    private static string DecodeName(string value)
+    private static string DecodeName(ReadOnlySpan<byte> value, int escape)
     {
-        var decoded = new StringBuilder(value.Length);
-        for (int i = 0; i < value.Length; i++)
+        static int HexDigit(byte digit)
         {
-            if (value[i] != '#') { decoded.Append(value[i]); continue; }
-            if (i + 2 >= value.Length || !byte.TryParse(value.AsSpan(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte escaped))
-                throw new InvalidDataException("Invalid escape in PDF name.");
-            decoded.Append((char)escaped);
-            i += 2;
+            int number = digit - '0';
+            if ((uint)number <= 9)
+                return number;
+            int letter = (digit | 0x20) - 'a';
+            return (uint)letter <= 5 ? letter + 10 : -1;
         }
-        return decoded.ToString();
+
+        byte[]? rented = null;
+        Span<byte> decoded = value.Length <= 256 ? stackalloc byte[256] : (rented = ArrayPool<byte>.Shared.Rent(value.Length));
+        try
+        {
+            value[..escape].CopyTo(decoded);
+            int written = escape;
+            for (int i = escape; i < value.Length; i++)
+            {
+                byte current = value[i];
+                if (current == '#')
+                {
+                    if (i + 2 >= value.Length)
+                        throw new InvalidDataException("Invalid escape in PDF name.");
+
+                    int high = HexDigit(value[++i]);
+                    int low = HexDigit(value[++i]);
+                    if ((high | low) < 0)
+                        throw new InvalidDataException("Invalid escape in PDF name.");
+                    current = (byte)((high << 4) | low);
+                }
+
+                decoded[written++] = current;
+            }
+
+            return Encoding.Latin1.GetString(decoded[..written]);
+        }
+        finally
+        {
+            if (rented != null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     internal string ReadString(string token)
