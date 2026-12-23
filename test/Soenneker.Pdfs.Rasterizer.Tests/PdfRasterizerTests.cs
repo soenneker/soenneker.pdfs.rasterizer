@@ -1,3 +1,6 @@
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
@@ -11,6 +14,8 @@ namespace Soenneker.Pdfs.Rasterizer.Tests;
 
 public sealed class PdfRasterizerTests
 {
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     private static string Fixtures => Path.Combine(AppContext.BaseDirectory, "Fixtures");
 
     public static IEnumerable<string> References() => Directory.GetFiles(Fixtures, "*.ppm.gz").Select(path => Path.GetFileName(path)!);
@@ -34,7 +39,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void PreviewKeepsCancellationAndArgumentErrorsDistinctFromPageFailures()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "preview-page-recovery.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "preview-page-recovery.pdf"));
         var pdf = new PdfRasterizer(input);
         bool cancelled = false;
         try { pdf.RenderPagePreview(1, cancellationToken: new System.Threading.CancellationToken(true)); }
@@ -48,7 +53,7 @@ public sealed class PdfRasterizerTests
     [Test, Arguments("invalid-state"), Arguments("invalid-incremental-cycle"), Arguments("invalid-jpeg-truncated"), Arguments("invalid-q-depth"), Arguments("invalid-content-length"), Arguments("invalid-form-cycle"), Arguments("oversized-page"), Arguments("invalid-image"), Arguments("cyclic-tree")]
     public void RejectsInvalidInput(string name)
     {
-        using var file = File.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
+        using var file = _files.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
         try { new PdfRasterizer(file).RenderPage(); }
         catch (InvalidDataException) { return; }
         throw new Exception("Expected invalid PDF to fail.");
@@ -57,7 +62,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void CancellationDoesNotAffectSubsequentRenders()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "color-overlap.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "color-overlap.pdf"));
         var pdf = new PdfRasterizer(input);
         try { pdf.RenderPage(cancellationToken: new System.Threading.CancellationToken(true)); }
         catch (OperationCanceledException) { if (pdf.RenderPage().Width == 96) return; }
@@ -67,7 +72,7 @@ public sealed class PdfRasterizerTests
     [Test, Arguments("unsupported-shading", "sh"), Arguments("unsupported-type1", "unembedded"), Arguments("unsupported-transparency", "/BM")]
     public void RejectsUnsupportedOperator(string name, string message)
     {
-        using var file = File.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
+        using var file = _files.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
         try { new PdfRasterizer(file).RenderPage(); }
         catch (NotSupportedException e) when (e.Message.Contains(message, StringComparison.Ordinal)) { return; }
         throw new Exception("Expected an unsupported shading error.");
@@ -76,7 +81,7 @@ public sealed class PdfRasterizerTests
     [Test, Arguments("nested-pages", 2), Arguments("blank", 1)]
     public void DefaultRenderReturnsOneImagePerPageInOrder(string name, int count)
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, name + ".pdf"));
         var pdf = new PdfRasterizer(input);
         var images = pdf.Render().ToArray();
         if (images.Length != count) throw new Exception("Unexpected image count.");
@@ -92,7 +97,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void CancelsBetweenPages()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "nested-pages.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "nested-pages.pdf"));
         var pdf = new PdfRasterizer(input);
         using var cancellation = new System.Threading.CancellationTokenSource();
         using var pages = pdf.Render(dpi: 144, cancellationToken: cancellation.Token).GetEnumerator();
@@ -106,7 +111,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void SupportsRepeatedAndConcurrentPageSelection()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "nested-pages.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "nested-pages.pdf"));
         var pdf = new PdfRasterizer(input);
         if (pdf.PageCount != 2 || !input.CanRead) throw new Exception("Page count or stream ownership incorrect.");
         input.Close();
@@ -120,7 +125,7 @@ public sealed class PdfRasterizerTests
     [Test, Arguments(-1, 72), Arguments(1, 72), Arguments(0, 0)]
     public void ValidatesPageAndResolution(int page, int dpi)
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "blank.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "blank.pdf"));
         var pdf = new PdfRasterizer(input);
         try { pdf.RenderPage(page, dpi); }
         catch (ArgumentOutOfRangeException) { return; }
@@ -130,7 +135,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void DefaultTextCoverageApproachesSupersampledInvoice()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "standard-helvetica.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "standard-helvetica.pdf"));
         var pdf = new PdfRasterizer(input);
         var page = pdf.RenderPage();
         var fitted = pdf.RenderPageToSize(0, page.Width);
@@ -155,7 +160,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void AntialiasPreservesSizeAndAddsEdgeCoverage()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "triangle.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "triangle.pdf"));
         var pdf = new PdfRasterizer(input);
         var nearest = pdf.RenderPage();
         var smooth = pdf.RenderAntialiasedPage(samplesPerAxis: 4);
@@ -168,7 +173,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void TwiceSampledRgbMatchesBoxAverageAtOddEdges()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "color-overlap.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "color-overlap.pdf"));
         var pdf = new PdfRasterizer(input);
         var source = pdf.RenderPage(dpi: 158);
         var result = pdf.RenderAntialiasedPage(dpi: 79, samplesPerAxis: 2);
@@ -192,7 +197,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public void PngPayloadMatchesRaster()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));
         var page = new PdfRasterizer(input).RenderPage();
         using var png = new MemoryStream();
         page.WritePng(png);
@@ -202,7 +207,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public async System.Threading.Tasks.Task AsyncPngStreamsAndPreservesPixels()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "chrome-photo-record.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "chrome-photo-record.pdf"));
         var page = new PdfRasterizer(input).RenderPage(dpi: 288);
         using var output = new GatedPngStream();
         var writing = page.WritePngAsync(output);
@@ -217,7 +222,7 @@ public sealed class PdfRasterizerTests
     [Test]
     public async System.Threading.Tasks.Task AsyncPngCancelsBlockedDestination()
     {
-        using var input = File.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));
+        using var input = _files.OpenRead(Path.Combine(Fixtures, "rgb-image.pdf"));
         var page = new PdfRasterizer(input).RenderPage();
         using var output = new GatedPngStream();
         using var cancellation = new System.Threading.CancellationTokenSource();
